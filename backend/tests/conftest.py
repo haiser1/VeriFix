@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+from fakeredis.aioredis import FakeRedis
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from app.config import Settings
+from app.db import Base, SessionFactory
+from app.main import create_app
+from app.models import Incident  # noqa: F401 - register ORM mappings
+
+SAMPLE_STACK = (
+    "Traceback (most recent call last):\n"
+    '  File "app/main.py", line 18, in create_order_endpoint\n'
+    "    return orders.create_order(request)\n"
+    '  File "app/orders.py", line 42, in create_order\n'
+    '    promo_code = request.promo["code"]\n'
+    '  File "app/billing.py", line 77, in apply_promo\n'
+    "    return _percentage(subtotal, promo_code)\n"
+    "TypeError: 'NoneType' object is not subscriptable"
+)
+
+SENTRY_SECRETS = {
+    "email": "alice.customer@example.com",
+    "password": "SuperSecret!42",
+    "database_password": "db-passw0rd",
+    "api_key": "sk_live_4f9a8b7c6d5e",
+    "github_token": "ghp_1234567890abcdefghijklmnopqrstuvwx",
+    "jwt": (
+        "eyJhbGciOiJIUzI1NiJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    ),
+}
+
+
+def make_sentry_payload() -> dict[str, Any]:
+    secrets = SENTRY_SECRETS
+    return {
+        "action": "created",
+        "data": {
+            "event": {
+                "event_id": "a" * 32,
+                "timestamp": "2026-12-07T10:15:30Z",
+                "platform": "python",
+                "level": "error",
+                "culprit": "app.orders.create_order",
+                "transaction": "POST /api/orders",
+                "environment": "production",
+                "release": "orders-api@1.4.2",
+                "exception": {
+                    "values": [
+                        {
+                            "type": "TypeError",
+                            "value": "'NoneType' object is not subscriptable",
+                            "stacktrace": {
+                                "frames": [
+                                    {
+                                        "filename": "app/main.py",
+                                        "function": "create_order_endpoint",
+                                        "lineno": 18,
+                                        "in_app": True,
+                                        "context_line": "return orders.create_order(request)",
+                                    },
+                                    {
+                                        "filename": "app/orders.py",
+                                        "function": "create_order",
+                                        "lineno": 42,
+                                        "in_app": True,
+                                        "context_line": 'promo_code = request.promo["code"]',
+                                    },
+                                    {
+                                        "filename": "app/billing.py",
+                                        "function": "apply_promo",
+                                        "lineno": 77,
+                                        "in_app": True,
+                                        "context_line": "return _percentage(subtotal, promo_code)",
+                                    },
+                                ]
+                            },
+                        }
+                    ]
+                },
+                "tags": {
+                    "service": "orders-api",
+                    "environment": "production",
+                    "api_key": secrets["api_key"],
+                },
+                "contexts": {
+                    "trace": {
+                        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+                        "span_id": "00f067aa0ba902b7",
+                    }
+                },
+                "request": {
+                    "url": "http://orders-api:8001/api/orders",
+                    "method": "POST",
+                    "headers": {
+                        "Authorization": f"Bearer {secrets['jwt']}",
+                        "X-Api-Key": secrets["api_key"],
+                    },
+                    "data": {
+                        "email": secrets["email"],
+                        "password": secrets["password"],
+                    },
+                },
+                "user": {"email": secrets["email"]},
+                "extra": {
+                    "database_url": (
+                        "postgresql://orders:"
+                        f"{secrets['database_password']}@db.internal:5432/orders"
+                    ),
+                    "github_token": secrets["github_token"],
+                    "jwt": secrets["jwt"],
+                },
+            }
+        },
+    }
+
+
+def make_otel_payload() -> dict[str, Any]:
+    start = datetime(2026, 12, 7, 10, 15, 30, tzinfo=UTC)
+    return {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {
+                            "key": "service.name",
+                            "value": {"stringValue": "orders-api"},
+                        },
+                        {
+                            "key": "deployment.environment",
+                            "value": {"stringValue": "production"},
+                        },
+                    ]
+                },
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "opentelemetry.instrumentation.fastapi"},
+                        "spans": [
+                            {
+                                "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                                "spanId": "00f067aa0ba902b7",
+                                "name": "POST /api/orders",
+                                "startTimeUnixNano": str(int(start.timestamp() * 1_000_000_000)),
+                                "status": {"code": 2, "message": "TypeError"},
+                                "events": [
+                                    {
+                                        "name": "exception",
+                                        "attributes": [
+                                            {
+                                                "key": "exception.type",
+                                                "value": {"stringValue": "TypeError"},
+                                            },
+                                            {
+                                                "key": "exception.message",
+                                                "value": {
+                                                    "stringValue": (
+                                                        "'NoneType' object is not subscriptable"
+                                                    )
+                                                },
+                                            },
+                                            {
+                                                "key": "exception.stacktrace",
+                                                "value": {"stringValue": SAMPLE_STACK},
+                                            },
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+@pytest.fixture
+def sentry_payload() -> dict[str, Any]:
+    return make_sentry_payload()
+
+
+@pytest.fixture
+def otel_payload() -> dict[str, Any]:
+    return make_otel_payload()
+
+
+@pytest_asyncio.fixture
+async def test_app() -> AsyncIterator[FastAPI]:
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    fake_redis = FakeRedis(decode_responses=True)
+    settings = Settings(
+        database_url="sqlite+aiosqlite://",
+        redis_url="redis://fake:6379/0",
+        webhook_api_key=None,
+        create_tables_on_startup=False,
+    )
+    application = create_app(
+        settings=settings,
+        session_factory=factory,
+        redis_client=fake_redis,
+    )
+    try:
+        yield application
+    finally:
+        await fake_redis.aclose()
+        await engine.dispose()
+
+
+@pytest.fixture
+def session_factory(test_app: FastAPI) -> SessionFactory:
+    factory: SessionFactory = test_app.state.session_factory
+    return factory
+
+
+@pytest_asyncio.fixture
+async def client(test_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=test_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        yield http_client
