@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import docker
 import httpx
 import pytest
 import pytest_asyncio
+from docker.errors import DockerException, ImageNotFound
 from fakeredis.aioredis import FakeRedis
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -15,7 +18,11 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import Base, SessionFactory
 from app.main import create_app
-from app.models import Incident  # noqa: F401 - register ORM mappings
+from app.models import Incident, ProjectIntegration  # noqa: F401 - register ORM mappings
+from app.sandbox.runner import SandboxRunner
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SANDBOX_IMAGE = "verifix-sandbox:latest"
 
 SAMPLE_STACK = (
     "Traceback (most recent call last):\n"
@@ -235,3 +242,45 @@ async def client(test_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=test_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client
+
+
+@pytest.fixture(scope="session")
+def docker_client() -> Iterator[Any]:
+    try:
+        client = docker.from_env()
+        client.ping()
+    except (DockerException, OSError) as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    yield client
+    client.close()
+
+
+@pytest.fixture(scope="session")
+def sandbox_image(docker_client: Any) -> str:
+    try:
+        docker_client.images.get(SANDBOX_IMAGE)
+    except ImageNotFound:
+        docker_client.images.build(
+            path=str(REPO_ROOT / "backend" / "sandbox"),
+            tag=SANDBOX_IMAGE,
+            rm=True,
+        )
+    return SANDBOX_IMAGE
+
+
+@pytest.fixture(scope="session")
+def sandbox_settings(sandbox_image: str) -> Settings:
+    return Settings(
+        sandbox_image=sandbox_image,
+        sandbox_timeout_seconds=30,
+        workspace_root="/tmp/verifix-tests",
+    )
+
+
+@pytest.fixture(scope="session")
+def sandbox_runner(
+    sandbox_settings: Settings,
+    docker_client: Any,
+) -> Iterator[SandboxRunner]:
+    runner = SandboxRunner(sandbox_settings, client=docker_client)
+    yield runner
