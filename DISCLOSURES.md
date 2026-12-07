@@ -6,7 +6,7 @@ AI Hackathon. This file records every third-party library, SDK, API, Docker
 image, and foundation model used by the project, as required by the hackathon
 compliance rules.
 
-_Last updated: Phase 1 (December 2026)._
+_Last updated: Phase 2 hybrid integration refactor (December 2026)._
 
 ## Python packages (backend + demo target service)
 
@@ -21,6 +21,8 @@ _Last updated: Phase 1 (December 2026)._
 | redis | >=5.0 | Async Redis client (dedup, rate limits) | MIT | https://github.com/redis/redis-py |
 | httpx | >=0.27 | Async HTTP client | BSD-3-Clause | https://github.com/encode/httpx |
 | tenacity | >=8.5 | Exponential-backoff retries | Apache-2.0 | https://github.com/jd/tenacity |
+| docker | >=7.0 | Docker Engine SDK for ephemeral sandboxes | Apache-2.0 | https://github.com/docker/docker-py |
+| cryptography | >=42.0 | Fernet encryption for project integration secrets | Apache-2.0 OR BSD-3-Clause | https://github.com/pyca/cryptography |
 
 ## Python dev/test packages
 
@@ -57,12 +59,26 @@ FastAPI's bundled test client comes from Starlette (BSD-3-Clause).
 | python:3.12-slim | Backend / demo service runtime base | Python Software Foundation License and Debian OSS licenses |
 | postgres:16-alpine | Primary datastore | PostgreSQL License |
 | redis:7-alpine | Deduplication / rate-limit state | BSD-3-Clause (Redis 7.2 and earlier) |
+| verifix-sandbox:latest | Ephemeral test sandbox, built from `backend/sandbox/Dockerfile` (Python 3.12 slim + pytest/FastAPI/Pydantic/httpx) | Python Software Foundation License and Debian OSS licenses |
+
+The backend image additionally installs the Debian `git` and `ca-certificates`
+packages for repository operations, and installs the `cryptography` wheel through
+`pip`/`uv`. The sandbox image installs only Python packages and is run with
+`network_mode=none`; it never receives GitHub, observability, or LLM secrets.
 
 ## External APIs and foundation models
 
-- **None integrated in Phase 1.** The ingestion path is fully deterministic and
-  local.
+- **GitHub REST API** (`https://api.github.com`, version `2022-11-28`) is used in
+  Phase 2 to create audited Draft/Ready pull requests and to test repository
+  access from the integrations API. Authentication uses a user-supplied
+  `GITHUB_TOKEN` from the environment or a per-project token stored
+  Fernet-encrypted in PostgreSQL. Raw tokens are never logged or returned by the
+  API; responses only contain masked values.
+- **Observability and LLM integration settings** can be stored encrypted through
+  `ProjectIntegration`. No observability enrichment API or foundation-model API
+  is called yet; these fields are configuration for Phase 3.
+- **No foundation-model APIs are integrated yet.** Ingestion, sandbox execution,
+  patch validation, and Git operations are deterministic and local.
 - Planned for later phases (must be re-disclosed before submission): one or more
-  hosted foundation-model APIs for triage/patch generation, GitHub REST API for
-  Draft PR creation, Sentry-compatible API for span/log enrichment, and an
-  OpenTelemetry-compatible trace backend.
+  hosted foundation-model APIs for triage/patch generation, Sentry-compatible API
+  for span/log enrichment, and an OpenTelemetry-compatible trace backend.

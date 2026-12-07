@@ -40,8 +40,25 @@ services:
       CORS_ORIGINS: http://localhost:3000
       LOG_LEVEL: INFO
       CREATE_TABLES_ON_STARTUP: "true"
+      SANDBOX_IMAGE: verifix-sandbox:latest
+      WORKSPACE_ROOT: /var/lib/verifix/workspaces
+      ALLOWED_GIT_HOSTS: github.com
+      DEFAULT_REPO_URL: ${DEFAULT_REPO_URL:-}
+      WEBHOOK_API_KEY: ${WEBHOOK_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_PR_BASE_BRANCH: ${GITHUB_PR_BASE_BRANCH:-main}
+      VERIFIX_ENCRYPTION_KEY: ${VERIFIX_ENCRYPTION_KEY:-}
+      OBSERVABILITY_PROVIDER: ${OBSERVABILITY_PROVIDER:-sentry}
+      OBSERVABILITY_API_URL: ${OBSERVABILITY_API_URL:-}
+      OBSERVABILITY_TOKEN: ${OBSERVABILITY_TOKEN:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
     ports:
       - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - workspace_data:/var/lib/verifix/workspaces
     depends_on:
       postgres:
         condition: service_healthy
@@ -83,3 +100,4 @@ services:
 
 volumes:
   postgres_data:
+  workspace_data:

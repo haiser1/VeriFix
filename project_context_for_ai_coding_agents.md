@@ -81,9 +81,10 @@ All LangGraph nodes MUST read and return partial updates conforming to this type
    - Reject patches modifying more than `5` files.
    - Never push to `main`/`master`. Always create branch `fix/sre-copilot-{incident_id[:8]}`. Open as Draft PR if `confidence_score < 0.85` or if auth/migration files are touched.
 6. **Observability Event Emission:** Every node entry, tool call, retry, and sandbox `stdout/stderr` chunk MUST emit a structured `TraceEvent` to the incident's async pub/sub channel so the frontend updates live.
+7. **Hybrid Integration Configuration:** Resolve every GitHub, observability, webhook, and LLM setting through `app.core.config_resolver.resolve_project_config()` (encrypted PostgreSQL first, `.env` fallback). Agents and Phase 3/4 tools MUST consume `ResolvedProjectConfig` and MUST NOT read `settings.github_token`, `settings.default_repo_url`, or other integration credentials directly. Persist secrets only with `app.core.security.encrypt_secret`; mask them in API responses and retain existing ciphertext when updates send an empty or masked value. Sandbox containers never receive database sessions or integration secrets. See `AGENTS.md` for the full contract.
 
 ## 6. Coding Conventions
 - Use strict type hints everywhere (`mypy`-clean) and Pydantic `BaseModel` for all LLM structured outputs.
 - Wrap all external HTTP/LLM/GitHub calls with exponential backoff retry (`tenacity`).
-- Never hardcode API keys, repo URLs, or model names; load via `app/config.py`.
+- Never hardcode API keys, repo URLs, or model names; load via `app/config.py` and resolve per-project integration values through the hybrid resolver.
 - Whenever adding a new dependency to `pyproject.toml` or `package.json`, append it to `DISCLOSURES.md`.
