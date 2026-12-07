@@ -11,8 +11,9 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.api import incidents, webhooks
+from app.api import incidents, integrations, webhooks
 from app.config import Settings, get_settings
+from app.core.security import configure_encryption
 from app.db import Base, SessionFactory, build_engine
 from app.schemas import HealthResponse
 
@@ -63,6 +64,7 @@ def create_app(
         app.state.redis = redis_client
 
     logging.basicConfig(level=app_settings.log_level.upper())
+    configure_encryption(app_settings)
 
     app.add_middleware(
         CORSMiddleware,
@@ -74,6 +76,7 @@ def create_app(
 
     app.include_router(webhooks.router, prefix="/api/v1")
     app.include_router(incidents.router, prefix="/api/v1")
+    app.include_router(integrations.router, prefix="/api/v1")
 
     @app.get("/healthz", response_model=HealthResponse)
     async def healthz(request: Request) -> JSONResponse:
