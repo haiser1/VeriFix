@@ -1,0 +1,204 @@
+"""Ephemeral Docker sandbox execution.
+
+Non-negotiable guardrails (AGENTS.md):
+- ``network_mode="none"``
+- ``mem_limit="512m"``
+- ``nano_cpus=1_000_000_000``
+- ``read_only=False`` with ephemeral container filesystem / tmpfs
+- hard execution timeout of 30 seconds (configurable downward, never upward)
+- guaranteed ``container.remove(force=True)`` in a ``finally`` block
+
+The workspace is streamed into the container with ``put_archive`` rather than
+bind-mounted from the host. This keeps host paths and credentials out of the
+sandbox and works when the backend itself runs inside Docker.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import tarfile
+import time
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import docker
+from docker.errors import DockerException, ImageNotFound
+
+from app.config import Settings
+from app.ingestion.scrubber import scrub_text
+
+logger = logging.getLogger(__name__)
+
+_SANDBOX_WORKDIR = "/workspace"
+_EXCLUDED_WORKSPACE_PARTS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".next",
+    }
+)
+
+
+class SandboxError(RuntimeError):
+    """Raised when the sandbox cannot be prepared or executed safely."""
+
+
+class SandboxImageMissing(SandboxError):
+    """Raised when the configured sandbox image has not been built."""
+
+
+@dataclass(frozen=True)
+class SandboxResult:
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    duration_seconds: float
+    container_id: str
+
+
+def _workspace_archive(workspace: Path) -> io.BytesIO:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for path in sorted(workspace.rglob("*")):
+            relative = path.relative_to(workspace)
+            if any(part in _EXCLUDED_WORKSPACE_PARTS for part in relative.parts):
+                continue
+            if path.is_file():
+                archive.add(path, arcname=relative.as_posix(), recursive=False)
+    buffer.seek(0)
+    return buffer
+
+
+class SandboxRunner:
+    def __init__(self, settings: Settings, client: Any | None = None) -> None:
+        self._settings = settings
+        self._owns_client = client is None
+        self._client: Any = client or docker.from_env()
+
+    def close(self) -> None:
+        if not self._owns_client:
+            return
+        try:
+            self._client.close()
+        except DockerException as exc:
+            logger.warning("Failed to close Docker client: %s", exc)
+
+    def run(
+        self,
+        workspace: str | Path,
+        command: Sequence[str],
+        timeout_seconds: int | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> SandboxResult:
+        workspace_path = Path(workspace).resolve()
+        if not workspace_path.is_dir():
+            raise SandboxError(f"Sandbox workspace is not a directory: {workspace_path}")
+        if not command or any(not isinstance(part, str) or not part for part in command):
+            raise SandboxError("Sandbox command must be a non-empty sequence of strings")
+
+        timeout = self._settings.sandbox_timeout_seconds
+        if timeout_seconds is not None:
+            timeout = max(1, min(timeout_seconds, self._settings.sandbox_timeout_seconds))
+
+        image = self._settings.sandbox_image
+        try:
+            self._client.images.get(image)
+        except ImageNotFound as exc:
+            raise SandboxImageMissing(
+                f"Sandbox image '{image}' is missing. "
+                "Build it with: docker build -t verifix-sandbox:latest backend/sandbox"
+            ) from exc
+
+        archive = _workspace_archive(workspace_path)
+        sandbox_labels = {"verifix.sandbox": "true", **dict(labels or {})}
+        container: Any | None = None
+        started_at = time.monotonic()
+
+        try:
+            container = self._client.containers.create(
+                image,
+                command=list(command),
+                working_dir=_SANDBOX_WORKDIR,
+                network_mode="none",
+                mem_limit=self._settings.sandbox_mem_limit,
+                nano_cpus=self._settings.sandbox_nano_cpus,
+                read_only=False,
+                pids_limit=self._settings.sandbox_pids_limit,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
+                tmpfs={"/tmp": "rw,size=64m"},
+                environment={
+                    "PYTHONUNBUFFERED": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "CI": "1",
+                },
+                labels=sandbox_labels,
+            )
+            if not container.put_archive(_SANDBOX_WORKDIR, archive):
+                raise SandboxError("Failed to copy workspace into the sandbox container")
+
+            container.start()
+            timed_out = False
+            exit_code: int | None = None
+            executor = ThreadPoolExecutor(max_workers=1)
+            wait_future = executor.submit(container.wait)
+            try:
+                wait_result = wait_future.result(timeout=timeout)
+                exit_code = int(wait_result.get("StatusCode", -1))
+            except FuturesTimeoutError:
+                timed_out = True
+                try:
+                    container.kill()
+                except DockerException as exc:
+                    logger.warning("Failed to kill timed-out sandbox container: %s", exc)
+                try:
+                    wait_result = wait_future.result(timeout=5)
+                    exit_code = int(wait_result.get("StatusCode", -1))
+                except Exception:  # noqa: BLE001 - kill already attempted
+                    exit_code = None
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            stdout = _decode_and_scrub(
+                container.logs(stdout=True, stderr=False),
+                self._settings.sandbox_max_output_chars,
+            )
+            stderr = _decode_and_scrub(
+                container.logs(stdout=False, stderr=True),
+                self._settings.sandbox_max_output_chars,
+            )
+            return SandboxResult(
+                exit_code=exit_code,
+                stdout=stdout,
+                stderr=stderr,
+                timed_out=timed_out,
+                duration_seconds=round(time.monotonic() - started_at, 3),
+                container_id=str(container.id),
+            )
+        finally:
+            if container is not None:
+                try:
+                    container.remove(force=True)
+                except DockerException as exc:
+                    logger.warning(
+                        "Failed to remove sandbox container %s: %s",
+                        getattr(container, "id", "unknown"),
+                        exc,
+                    )
+
+
+def _decode_and_scrub(raw: Any, max_chars: int) -> str:
+    data = raw if isinstance(raw, bytes) else b""
+    return scrub_text(data.decode("utf-8", errors="replace"))[:max_chars]

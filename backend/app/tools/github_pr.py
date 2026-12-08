@@ -1,0 +1,311 @@
+"""Minimal GitHub REST client for audit-friendly Draft/Ready PR creation.
+
+Safety policy (AGENTS.md):
+- head branches must match ``fix/sre-copilot-*`` and never be ``main``/``master``
+- Open as Draft when confidence < threshold, or when auth/migration files change
+- All network calls use exponential-backoff retries for transient failures
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+from app.config import Settings
+from app.core.config_resolver import ResolvedProjectConfig
+from app.sandbox.diff_guard import touches_sensitive_files
+
+_SAFE_HEAD_BRANCH = re.compile(r"^fix/sre-copilot-[A-Za-z0-9._-]{1,80}$")
+_SAFE_SLUG_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+class GitHubError(RuntimeError):
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class GitHubAuthError(GitHubError):
+    pass
+
+
+class _TransientGitHubError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class IncidentPRContext:
+    incident_id: str
+    fingerprint: str
+    exception_type: str
+    error_summary: str
+    root_cause_hypothesis: str
+    repro_verified: bool
+    repro_summary: str
+    patch_summary: str
+    files_changed: Sequence[str]
+    attempts: int
+    confidence_score: float
+    verification_summary: str
+    tests_passed: bool
+    trace_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PullRequestResult:
+    number: int
+    url: str
+    draft: bool
+    head_branch: str
+    base_branch: str
+
+
+def parse_repo_slug(repo_url: str) -> tuple[str, str]:
+    """Return (owner, repo) for a slug or github.com HTTPS/SSH/scp URL."""
+    if "://" not in repo_url and not repo_url.startswith("git@"):
+        bare = repo_url.removesuffix(".git").strip("/")
+        parts = bare.split("/")
+        if len(parts) == 2 and all(
+            _SAFE_SLUG_PART.fullmatch(part) for part in parts
+        ):
+            return parts[0], parts[1]
+        raise GitHubError(f"Invalid GitHub repository slug: {bare}")
+
+    if repo_url.startswith("git@"):
+        host_and_path = repo_url[4:]
+        if ":" not in host_and_path:
+            raise GitHubError(f"Invalid repository URL: {repo_url}")
+        host, path = host_and_path.split(":", 1)
+        if host.lower() != "github.com":
+            raise GitHubError(f"Not a GitHub repository: {repo_url}")
+        slug = path
+    else:
+        parsed = urlsplit(repo_url)
+        host = (parsed.hostname or "").lower()
+        if host != "github.com" or parsed.scheme not in {"https", "ssh"}:
+            raise GitHubError(f"Not a GitHub repository: {repo_url}")
+        slug = parsed.path.lstrip("/")
+
+    slug = slug.removesuffix(".git").strip("/")
+    parts = slug.split("/")
+    if len(parts) != 2 or not all(_SAFE_SLUG_PART.fullmatch(part) for part in parts):
+        raise GitHubError(f"Invalid GitHub repository slug: {slug}")
+    return parts[0], parts[1]
+
+
+def should_open_as_draft(
+    confidence_score: float,
+    files_changed: Sequence[str],
+    threshold: float = 0.85,
+) -> bool:
+    return confidence_score < threshold or touches_sensitive_files(files_changed)
+
+
+def build_pr_body(
+    context: IncidentPRContext,
+    draft_reasons: Sequence[str] = (),
+) -> str:
+    files = "\n".join(f"- `{_inline(filename)}`" for filename in context.files_changed)
+    draft_section = ""
+    if draft_reasons:
+        reasons = "\n".join(f"- {_text(reason, 300)}" for reason in draft_reasons)
+        draft_section = f"\n### Draft reasons\n\n{reasons}\n"
+
+    return (
+        "## VeriFix automated incident fix\n\n"
+        "| Field | Value |\n"
+        "| --- | --- |\n"
+        f"| Incident | `{_inline(context.incident_id)}` |\n"
+        f"| Fingerprint | `{_inline(context.fingerprint)}` |\n"
+        f"| Exception | `{_inline(context.exception_type)}`: "
+        f"{_text(context.error_summary, 200)} |\n"
+        f"| Repro verified | {'yes' if context.repro_verified else 'no'} |\n"
+        f"| Tests passed | {'yes' if context.tests_passed else 'no'} |\n"
+        f"| Attempts | {context.attempts} |\n"
+        f"| Confidence | {context.confidence_score:.2f} |\n"
+        f"| Trace ID | `{_inline(context.trace_id or 'unavailable')}` |\n\n"
+        "### Root cause hypothesis\n\n"
+        f"{_text(context.root_cause_hypothesis, 3000)}\n\n"
+        "### Reproduction\n\n"
+        f"{_text(context.repro_summary, 2000)}\n\n"
+        "### Patch summary\n\n"
+        f"{_text(context.patch_summary, 3000)}\n\n"
+        "### Files changed\n\n"
+        f"{files}\n\n"
+        "### Verification\n\n"
+        f"{_text(context.verification_summary, 2000)}\n"
+        f"{draft_section}\n"
+        "---\n"
+        "Generated by VeriFix. Human review is required before merging.\n"
+    )
+
+
+class GitHubPRClient:
+    def __init__(
+        self,
+        settings: Settings,
+        config: ResolvedProjectConfig,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._settings = settings
+        self._config = config
+        self._token = config.github_token or ""
+        self._headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "VeriFix-Copilot",
+        }
+        if self._token:
+            self._headers["Authorization"] = f"Bearer {self._token}"
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            base_url=settings.github_api_url.rstrip("/"),
+            timeout=httpx.Timeout(30.0),
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def create_incident_pr(
+        self,
+        repo_url: str | None,
+        head_branch: str,
+        context: IncidentPRContext,
+        base_branch: str | None = None,
+        draft: bool | None = None,
+    ) -> PullRequestResult:
+        is_draft, reasons = incident_draft_decision(context, self._settings)
+        return await self.create_pull_request(
+            repo_url=repo_url,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            title=f"fix: {context.exception_type} in incident {context.incident_id[:8]}",
+            body=build_pr_body(context, reasons),
+            draft=is_draft if draft is None else draft,
+        )
+
+    async def create_pull_request(
+        self,
+        repo_url: str | None,
+        head_branch: str,
+        base_branch: str | None,
+        title: str,
+        body: str,
+        draft: bool,
+    ) -> PullRequestResult:
+        if not self._token:
+            raise GitHubAuthError("GITHUB_TOKEN is required to open pull requests")
+        if not _SAFE_HEAD_BRANCH.fullmatch(head_branch):
+            raise GitHubError(
+                "Refusing to open a PR from a non fix/sre-copilot-* branch"
+            )
+        resolved_repo_url = repo_url or self._config.repo_url
+        if not resolved_repo_url:
+            raise GitHubError("No repository configured for pull request")
+        resolved_base_branch = (
+            base_branch
+            or self._config.default_branch
+            or self._settings.github_pr_base_branch
+        )
+        if not resolved_base_branch.strip() or resolved_base_branch == head_branch:
+            raise GitHubError("Invalid base branch")
+        if not title.strip() or len(title) > 250:
+            raise GitHubError("PR title is empty or too long")
+        if not body.strip():
+            raise GitHubError("PR body is empty")
+
+        owner, repo = parse_repo_slug(resolved_repo_url)
+        payload: dict[str, Any] = {
+            "title": title,
+            "head": head_branch,
+            "base": resolved_base_branch,
+            "body": body,
+            "draft": draft,
+        }
+        try:
+            response = await self._send(
+                "POST", f"/repos/{owner}/{repo}/pulls", payload
+            )
+        except _TransientGitHubError as exc:
+            raise GitHubError(f"GitHub API unavailable after retries: {exc}") from exc
+
+        data = response.json()
+        try:
+            number = int(data["number"])
+            html_url = str(data["html_url"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise GitHubError("GitHub returned an unexpected PR response") from exc
+        return PullRequestResult(
+            number=number,
+            url=html_url,
+            draft=bool(data.get("draft", draft)),
+            head_branch=head_branch,
+            base_branch=resolved_base_branch,
+        )
+
+    @retry(
+        retry=retry_if_exception_type(_TransientGitHubError),
+        wait=wait_exponential(multiplier=0.2, min=0.2, max=2.0),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+    ) -> httpx.Response:
+        try:
+            response = await self._client.request(
+                method,
+                path,
+                json=payload,
+                headers=self._headers,
+            )
+        except httpx.HTTPError as exc:
+            raise _TransientGitHubError(str(exc)) from exc
+
+        if response.status_code in _RETRYABLE_STATUS:
+            raise _TransientGitHubError(f"HTTP {response.status_code}")
+        if response.status_code >= 400:
+            raise GitHubError(
+                f"GitHub API {response.status_code}: {response.text[:500]}",
+                status_code=response.status_code,
+            )
+        return response
+
+
+def incident_draft_decision(
+    context: IncidentPRContext,
+    settings: Settings,
+) -> tuple[bool, tuple[str, ...]]:
+    reasons: list[str] = []
+    if context.confidence_score < settings.pr_confidence_threshold:
+        reasons.append(
+            f"Confidence {context.confidence_score:.2f} is below "
+            f"{settings.pr_confidence_threshold:.2f}"
+        )
+    if touches_sensitive_files(context.files_changed):
+        reasons.append("Auth or migration files are touched")
+    return bool(reasons), tuple(reasons)
+
+
+def _text(value: str, limit: int) -> str:
+    return " ".join(value.split())[:limit] if value else "n/a"
+
+
+def _inline(value: str) -> str:
+    return value.replace("`", "'").replace("\n", " ")[:250]

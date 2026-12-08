@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
+from app.core.config_resolver import ResolvedProjectConfig
 from app.ingestion.deduplicator import Deduplicator, compute_fingerprint
 from app.ingestion.parsers import PayloadParseError, parse_payload
 from app.ingestion.scrubber import scrub_json
@@ -84,7 +85,13 @@ def _build_incident(
     fingerprint: str,
     scrubbed_payload: dict[str, Any],
     settings: Settings,
+    project_config: ResolvedProjectConfig | None = None,
 ) -> Incident:
+    repo_url = (
+        project_config.repo_url
+        if project_config is not None and project_config.repo_url
+        else settings.default_repo_url
+    )
     return Incident(
         incident_id=uuid4().hex,
         fingerprint=fingerprint,
@@ -96,7 +103,7 @@ def _build_incident(
         stack_trace=draft.stack_trace[:65536],
         top_frames=[frame.model_dump() for frame in draft.frames],
         trace_id=draft.trace_id[:64] if draft.trace_id else None,
-        repo_url=settings.default_repo_url,
+        repo_url=repo_url,
         base_commit=settings.default_base_commit or "HEAD",
         scrubbed_payload=scrubbed_payload,
         occurrence_count=1,
@@ -110,6 +117,7 @@ async def process_ingest(
     redis: Any,
     settings: Settings,
     payload: dict[str, Any],
+    project_config: ResolvedProjectConfig | None = None,
 ) -> IngestOutcome:
     """Process one webhook payload. Raises PayloadParseError for bad input."""
     scrubbed = scrub_json(payload)
@@ -162,7 +170,9 @@ async def process_ingest(
         if outcome is not None:
             return outcome
 
-    incident = _build_incident(draft, fingerprint, scrubbed, settings)
+    incident = _build_incident(
+        draft, fingerprint, scrubbed, settings, project_config
+    )
     session.add(incident)
     try:
         await session.commit()
