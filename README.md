@@ -12,7 +12,10 @@ approval.
 > Project context: `project_context_for_ai_coding_agents.md` · Third-party log:
 > `DISCLOSURES.md`.
 
-## Current status — Phase 2 complete (sandboxed remediation + hybrid integrations)
+## Current status — Phase 3 complete (cyclic multi-agent engine)
+
+> Known Phase 3 limitations and deferred follow-ups:
+> `PHASE3_SHORTCOMINGS.md`.
 
 Phase 1 (ingestion foundation):
 
@@ -34,14 +37,51 @@ Phase 2 (sandbox + remediation tools):
   `fix/sre-copilot-*`, commit, and token-authenticated fetch/push (never main).
 - `GitHubPRClient`: Draft/Ready policy (confidence + sensitive files), audit-ready
   PR body, and exponential-backoff retries.
-- `ProjectIntegration` + `resolve_project_config`: encrypted PostgreSQL settings
-  with per-field `.env` fallback and source tracking; `GitOps` and
-  `GitHubPRClient` consume the resolved config instead of direct settings reads.
-- `GET/POST/PUT /api/v1/integrations` return masked secrets, retain existing
-  ciphertext when updates send masks/empty strings, and
-  `POST /api/v1/integrations/test` verifies GitHub and observability endpoints.
+- `Project` + four spoke tables (`VcsIntegration`, `ObservabilityIntegration`,
+  `LlmIntegration`, `NotificationIntegration`) replace the flat integration
+  model. Database values take precedence, unset domains fall back to `.env`, and
+  `ResolvedProjectConfig` tracks per-domain sources.
+- Integration configuration is split by category:
+  CRUD under `/api/v1/integrations/{vcs,observability,llm,notifications}` and
+  `/api/v1/projects` manages each provider independently and returns only
+  `*_hint` values, never plaintext. `GET /api/v1/projects/{id}/resolved-status`
+  reports effective configuration sources, and category `test` endpoints verify
+  providers without exposing secrets. Updates retain existing ciphertext when
+  clients send masks or empty strings.
 - End-to-end clone, sandbox, patch, branch, commit, push, and live PR creation
   were verified against the standalone `haiser1/verifix-demo-target` repository.
+
+Phase 3 (cyclic LangGraph engine):
+
+- `IncidentState` is a typed LangGraph state with an additive trace-event
+  reducer; `AsyncPostgresSaver` persists checkpoints in production and
+  `InMemorySaver` is used for SQLite/tests.
+- `TriageAgent`, `ReproducerAgent`, `PatcherAgent`, and `VerifierAgent` run as a
+  bounded cycle with `max_attempts = 3`, normalized stderr SHA-256 stagnation
+  detection, confidence scoring, and deterministic sandbox verification.
+- `project_detector` auto-detects Python, JavaScript/TypeScript, Go, Rust,
+  Java/Kotlin, Ruby, PHP, .NET, C/C++, Swift, Elixir, and Dart manifests and
+  injects the language, framework, test runner, and verification command into
+  every agent prompt. Reproduction tests use ecosystem-specific paths and
+  commands; per-project `test_command_override` remains authoritative.
+- `PullRequestAgent` commits the verified patch plus reproduction test and opens
+  the audited GitHub PR; `EscalationAgent` terminates unsafe/unreproducible runs.
+- Bounded tools: OTLP/Sentry-compatible span/log enrichment, repository-confined
+  code slices, `git blame`, symbol search, and stack-frame evidence.
+- Every node transition, tool call, retry, sandbox result, and error emits a
+  scrubbed `TraceEvent` to `verifix:incident:<id>:events` for the Phase 4 SSE UI.
+- `POST /api/v1/incidents/{incident_id}/remediate` queues a remediation run and
+  persists incident status transitions through the graph.
+- LLM access is provider-neutral (OpenAI-compatible Chat Completions:
+  OpenAI, OpenRouter, Groq, Ollama, or a custom gateway) and consumes encrypted
+  per-project `ResolvedProjectConfig` values.
+- Python repositories run a dependency-import preflight inside the sandbox before
+  reproduction. Sandbox packages are defined in `backend/sandbox/requirements.txt`
+  rather than inline in the Dockerfile, and a unit test fails when the demo
+  target declares a dependency the sandbox contract does not cover.
+- Confidence is documented as a deterministic heuristic policy, not a calibrated
+  probability. Components are emitted in trace events and the PR body states
+  that human approval remains authoritative.
 
 ## Prerequisites
 
@@ -66,7 +106,9 @@ curl http://localhost:8000/healthz
 
 The backend container mounts `/var/run/docker.sock` so it can create ephemeral
 sandbox containers. The `verifix-sandbox:latest` image must exist on the host
-before running remediation; rebuild it after changing `backend/sandbox/`.
+before running remediation; rebuild it after changing `backend/sandbox/`. The
+image includes the Python test dependencies used by the bundled demo target,
+including `sentry-sdk`.
 Docker socket access is effectively root-equivalent on the host, so run this
 stack only on a trusted development machine.
 
@@ -84,18 +126,51 @@ uv run python scripts/simulate_incident.py \
   --scenario all --source both --repeat 1
 ```
 
-Inspect stored incidents and integration configuration:
+The simulator sends synthetic Sentry/OTel webhook payloads. To report the
+service's real errors, traces, and logs to Sentry, set `SENTRY_DSN` (and
+optionally `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE`,
+`SENTRY_TRACES_SAMPLE_RATE`) before `docker compose up`. The local stack samples
+every trace; use `0.1` in production. Standard library logs at INFO and above go
+to Sentry Logs, while unhandled exceptions are captured as Sentry issues so
+issue webhook alerts fire. Request bodies and automatic user info are disabled.
+Without a DSN the FastAPI service runs normally and Sentry stays disabled.
+
+Inspect stored incidents and integration configuration, then queue remediation:
 
 ```bash
 curl 'http://localhost:8000/api/v1/incidents?limit=20'
 curl http://localhost:8000/api/v1/incidents/<incident_id>
-curl http://localhost:8000/api/v1/integrations
+curl -X POST http://localhost:8000/api/v1/incidents/<incident_id>/remediate
+curl http://localhost:8000/api/v1/projects
+curl http://localhost:8000/api/v1/integrations/vcs
 ```
 
-Webhook ingestion resolves configuration in this order: `X-Verifix-Repo`
-header, `?repo_url=` query parameter, then the first active integration, then
-`.env`. Set `WEBHOOK_API_KEY` (or a per-project `webhook_secret`) to require a
-matching `X-API-Key` header.
+Create provider spoke records, then attach them to a project hub:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/integrations/vcs \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"acme-github","token":"<token>"}'
+curl -X POST http://localhost:8000/api/v1/integrations/observability \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"acme-sentry","api_url":"https://sentry.example.com/api/0/projects/acme/widgets/","api_token":"<token>","webhook_secret":"<secret>"}'
+curl -X POST http://localhost:8000/api/v1/integrations/llm \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"acme-openai","provider":"openai","fast_model":"gpt-4.1-mini","reasoning_model":"gpt-4.1","api_key":"<key>"}'
+curl -X POST http://localhost:8000/api/v1/projects \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"acme","repo_url":"acme/widgets","vcs_integration_id":"<vcs-uuid>","observability_integration_id":"<observability-uuid>","llm_integration_id":"<llm-uuid>"}'
+curl http://localhost:8000/api/v1/projects/<project_id>/resolved-status
+```
+
+Webhook ingestion resolves the active project from `X-Verifix-Repo`,
+`X-Verifix-Service`, `?repo_url=` / `?service_name=`, or the first active
+project, then falls back to `.env`. For Sentry, append
+`?service_name=<project-service-name>` to the integration's webhook URL
+(for example `.../api/v1/webhooks/ingest?service_name=verifix-demo`), because
+Sentry event payloads identify the project numerically. Set `WEBHOOK_API_KEY`
+(or an observability integration `webhook_secret`) to require a matching
+`X-API-Key` header or HMAC-SHA256 signature.
 
 Stop the stack (keep data) or reset everything:
 
@@ -120,16 +195,23 @@ The defaults point at Compose's host-mapped PostgreSQL
 (`redis://localhost:6379/0`). Set `WEBHOOK_API_KEY` to require an `X-API-Key`
 header on webhook ingestion.
 
-For Phase 2, set `GITHUB_TOKEN` in the environment or `backend/.env` to enable
+For Phase 2/3, set `GITHUB_TOKEN` in the environment or `backend/.env` to enable
 private-repo fetch/push and live PR creation. Use a classic token with `repo`
 scope or a fine-grained token with **Contents: write** and **Pull requests:
 write** for the target repository. Never commit the token. `ALLOW_LOCAL_REPOS`
 stays `false` outside tests, and `GITHUB_PR_BASE_BRANCH` defaults to `main`.
 
-Per-project GitHub, observability, webhook, and LLM credentials can also be
-stored through `/api/v1/integrations`. Active database values take precedence;
-blank fields fall back to environment settings. Secrets are Fernet-encrypted at
-rest and only masked values are returned by the API. Set
+For live Phase 3 remediation, configure `LLM_PROVIDER` (`openai`,
+`openai_compatible`, `openrouter`, `groq`, or `ollama`), `LLM_MODEL`, and
+`LLM_API_KEY` in the environment or through `/api/v1/integrations/llm`; set
+`LLM_API_BASE` for a custom OpenAI-compatible gateway. The Phase 3 DoD uses a
+scripted deterministic LLM and does not require a hosted model or API key.
+
+Per-project VCS, observability, webhook, LLM, and notification credentials are
+stored through the spoke endpoints above (`webhook_secret` lives on the
+observability integration). Active database values take precedence; blank
+fields fall back to environment settings. Secrets are Fernet-encrypted at rest
+and only masked values are returned by the API. Set
 `VERIFIX_ENCRYPTION_KEY` in `backend/.env` for local runs, or in the
 shell/root `.env` consumed by Docker Compose, to persist encrypted values across
 restarts. If it is empty, startup generates an ephemeral key and logs a warning;
@@ -151,14 +233,56 @@ uv run uvicorn app.main:app --reload --port 8000
 ```
 
 Database tables are created automatically when `CREATE_TABLES_ON_STARTUP=true`.
+On startup the backend also runs an idempotent migration that copies legacy
+`project_integrations` rows into the five-table hub/spoke schema. The legacy
+table is left intact; re-running the migration skips repo URLs that already
+exist. Migration failures fail closed before remediation starts.
+
+### Upgrade and secret-rotation runbook
+
+1. Back up PostgreSQL and keep the existing `VERIFIX_ENCRYPTION_KEY` available.
+2. Deploy the new backend with `CREATE_TABLES_ON_STARTUP=true`; startup creates
+   the five tables and copies legacy integration rows.
+3. Verify `GET /api/v1/projects` and each `/api/v1/integrations/...` endpoint
+   returns records with `*_hint` values and no plaintext.
+4. To rotate a secret, PUT/PATCH a new value to the relevant integration
+   endpoint. Sending an empty string or a mask keeps the existing ciphertext.
+5. Sentry webhook URL/secret rotation still requires the Sentry UI because the
+   current API token lacks integration-mutation permission; update the URL and
+   secret there, then store the same webhook secret through the VeriFix API.
 
 ### 4. Run the demo target service
 
 ```bash
 cd demo-target-service
+cp .env.example .env
 uv sync --python 3.12
-uv run uvicorn app.main:app --reload --port 8001
+uv run --env-file .env uvicorn app.main:app --reload --port 8001
 ```
+
+Set `SENTRY_DSN` in `.env` to enable error, trace, and log reporting. The example
+samples every trace locally (`SENTRY_TRACES_SAMPLE_RATE=1.0`); use `0.1` in
+production. Leave the DSN blank to run without Sentry.
+
+### Deploy the demo target service to Vercel
+
+The service is Vercel-ready: `app/main.py` exports the FastAPI `app`,
+`pyproject.toml` sets `tool.vercel.entrypoint`, and `vercel.json` configures the
+function and excludes test/dev files. From `demo-target-service/`:
+
+```bash
+vercel link
+vercel env add SENTRY_DSN
+vercel env add SENTRY_TRACES_SAMPLE_RATE
+vercel --prod
+```
+
+Set `SENTRY_TRACES_SAMPLE_RATE=0.1` in production and add `SENTRY_RELEASE` if
+needed. `SENTRY_ENVIRONMENT` falls back to `DEMO_ENV`, then Vercel's
+`VERCEL_ENV` (`production`, `preview`, or `development`), then `production`.
+Sentry logs include standard library records at INFO and above; request bodies
+and automatic user info remain disabled. See `.env.example` for the full
+variable list.
 
 ### 5. Run the frontend scaffold
 
@@ -175,7 +299,7 @@ Phase 4.
 
 ```bash
 cd backend
-uv run pytest -m "not integration"     # fast unit suite (63 passed)
+uv run pytest -m "not integration"     # fast unit suite (138 passed)
 uv run pytest -m integration           # real Docker sandbox checks
 uv run mypy app tests
 uv run ruff check app tests
@@ -206,6 +330,23 @@ standalone target repository layout. Without `VERIFIX_DOD_PUSH`/`VERIFIX_DOD_PR`
 the network and PR steps are skipped; the GitHub API client is also covered by
 mocked tests.
 
+End-to-end Phase 3 acceptance (scripted deterministic LLM + Docker; live PR with
+the stored integration or `GITHUB_TOKEN`):
+
+```bash
+cd backend
+VERIFIX_RUN_DOD=1 \
+VERIFIX_DOD_PR=1 \
+VERIFIX_DOD_BASE_COMMIT=27e24020365af017a9f2471cb6a6c926b1c8eeae \
+VERIFIX_DOD_REPO_URL=https://github.com/haiser1/verifix-demo-target.git \
+uv run pytest tests/test_phase3_dod.py -q -s
+```
+
+Set `VERIFIX_DOD_PR=0` (or leave unset) to exercise the full graph, sandbox
+self-healing, branch/commit, and a mocked PR without pushing. Live mode resolves
+the GitHub token through the hybrid integration resolver (set
+`VERIFIX_ENCRYPTION_KEY` and a reachable PostgreSQL) or `GITHUB_TOKEN`.
+
 ## Phase 1 acceptance evidence (verified Dec 2026)
 
 | Check | Result |
@@ -228,9 +369,24 @@ mocked tests.
 | Docker integration suite | 4 passed: demo pytest, network isolation, timeout kill, failure cleanup |
 | Sandboxed demo tests | 6 passed in **1.68 s** (hard limit 5 s) |
 | Containerized backend | Sandbox smoke test passed in **1.12 s** via mounted Docker socket |
-| Containerized integrations API | Health `ok`; POST/GET returned masks only; PostgreSQL stored Fernet ciphertext (`gAAAAA…`), not plaintext |
+| Containerized integrations API | Health `ok`; provider PUT/GET returned masks only; PostgreSQL stored Fernet ciphertext (`gAAAAA…`), not plaintext |
 | DoD clone | GitHub clone resolved exactly `d855030fdbe141bd2900b1250980a69f3142332e` |
 | DiffGuard | Sample patch validated, applied, and patched test passed |
 | GitOps | Created `fix/sre-copilot-phase2do`, committed `5f78d48`, and pushed to `haiser1/verifix-demo-target` |
 | GitHub PR client | Mocked creation, retry, auth-error, and Draft-policy tests pass |
 | Live PR creation | [PR #1](https://github.com/haiser1/verifix-demo-target/pull/1) created against `main`, one added test file, mergeable state clean |
+
+## Phase 3 acceptance evidence (verified Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| Backend unit suite | 138 passed; mypy strict (`app` + `tests`) and ruff clean |
+| Agent/tool coverage | State/event reducers, LLM client, checkpointer URL conversion, bounded code/observability tools, triage/reproduce/patch/verify/PR/escalation, retry/stagnation routing, service persistence, runtime detection matrix |
+| Multi-language sandbox | Python, Node 22, Go, Rust, and Java have failing-test-to-passing verification integration tests; Ruby/RSpec, PHP/PHPUnit, Elixir, .NET 8, C/C++/CMake, Maven, and Gradle tooling is installed and runtime detection is unit-tested; Swift/Dart remain detection-only |
+| Docker integration suite | 9 passed, 2 skipped (sandbox isolation, dependency preflight, Node/Go/Rust/Java reproduction-to-verification); local Phase 3 DoD passed with `VERIFIX_DOD_PR=0` |
+| Phase 3 DoD clone | GitHub clone resolved exactly `27e24020365af017a9f2471cb6a6c926b1c8eeae` (current remote `main`) |
+| Bug reproduction | Generated pytest regression returned 500 before the patch and 201 after it |
+| First patch failure | Verifier rejected the first valid-but-incomplete patch; attempt 2 fixed the root cause |
+| Generated patch | 4 files changed: `app/orders.py`, `tests/test_phase3_repro.py`, `tests/test_seeded_bugs.py`, `tests/test_observability.py` |
+| Live PR creation | [PR #2](https://github.com/haiser1/verifix-demo-target/pull/2) opened on `fix/sre-copilot-p3c0940e`; mergeable, clean, non-draft |
+| Test doubles | DoD uses a scripted deterministic LLM; no hosted model API is required for reproducibility |
