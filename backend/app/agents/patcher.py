@@ -195,6 +195,9 @@ class PatcherAgent:
                     "files_changed": list(files_changed),
                     "test_files": test_files,
                     "test_diff_preserved": bool(effective_test_diff),
+                    "patch_diff": combined_diff,
+                    "patch_summary": plan.summary,
+                    "confidence": plan.confidence,
                 },
             )
         )

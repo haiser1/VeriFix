@@ -337,3 +337,61 @@ def test_parse_repo_slug() -> None:
         parse_repo_slug("https://gitlab.com/owner/repo.git")
     with pytest.raises(GitHubError, match="Invalid GitHub repository slug"):
         parse_repo_slug("https://github.com/owner")
+
+
+@pytest.mark.asyncio
+async def test_closes_pull_request_by_url() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"state": "closed"})
+
+    settings = Settings(github_token="test-token")
+    client, http = _client(settings, handler)
+    try:
+        closed = await client.close_pull_request(
+            REPO_URL, "https://github.com/owner/repo/pull/7"
+        )
+    finally:
+        await http.aclose()
+
+    assert closed is True
+    assert captured["method"] == "PATCH"
+    assert captured["path"] == "/repos/owner/repo/pulls/7"
+    assert captured["payload"] == {"state": "closed"}
+
+
+@pytest.mark.asyncio
+async def test_close_requires_token() -> None:
+    called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={})
+
+    settings = Settings(github_token=None)
+    client, http = _client(settings, handler)
+    try:
+        with pytest.raises(GitHubAuthError, match="GITHUB_TOKEN"):
+            await client.close_pull_request(REPO_URL, 7)
+    finally:
+        await http.aclose()
+    assert called is False
+
+
+def test_parse_pull_request_number() -> None:
+    from app.tools.github_pr import parse_pull_request_number
+
+    assert parse_pull_request_number(7) == 7
+    assert parse_pull_request_number("7") == 7
+    assert (
+        parse_pull_request_number("https://github.com/owner/repo/pull/42") == 42
+    )
+    with pytest.raises(GitHubError):
+        parse_pull_request_number("https://example.com/owner/repo/pull/42")
+    with pytest.raises(GitHubError):
+        parse_pull_request_number("https://github.com/owner/repo/issues/42")

@@ -203,6 +203,9 @@ class TriageAgent:
                 message=f"Root cause identified with confidence {hypothesis.confidence:.2f}",
                 duration_ms=elapsed_ms(started),
                 data={
+                    "summary": hypothesis.summary,
+                    "root_cause": hypothesis.root_cause,
+                    "fix_strategy": hypothesis.fix_strategy,
                     "suspected_files": suspected,
                     "confidence": hypothesis.confidence,
                 },

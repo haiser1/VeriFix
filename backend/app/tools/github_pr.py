@@ -363,6 +363,30 @@ class GitHubPRClient:
             base_branch=resolved_base_branch,
         )
 
+    async def close_pull_request(
+        self,
+        repo_url: str | None,
+        pull_request: str | int,
+    ) -> bool:
+        """Close a VeriFix pull request after a human rejection.
+
+        The PR URL returned by GitHub is accepted as well as a number. This does
+        not merge anything; it only records that the proposal was rejected.
+        """
+        if not self._token:
+            raise GitHubAuthError("GITHUB_TOKEN is required to close pull requests")
+        resolved_repo_url = repo_url or self._config.repo_url
+        if not resolved_repo_url:
+            raise GitHubError("No repository configured for pull request")
+        number = parse_pull_request_number(pull_request)
+        owner, repo = parse_repo_slug(resolved_repo_url)
+        await self._send(
+            "PATCH",
+            f"/repos/{owner}/{repo}/pulls/{number}",
+            {"state": "closed"},
+        )
+        return True
+
     @retry(
         retry=retry_if_exception_type(_TransientGitHubError),
         wait=wait_exponential(multiplier=0.2, min=0.2, max=2.0),
@@ -393,6 +417,26 @@ class GitHubPRClient:
                 status_code=response.status_code,
             )
         return response
+
+
+def parse_pull_request_number(pull_request: str | int) -> int:
+    if isinstance(pull_request, int):
+        number = pull_request
+    else:
+        raw = pull_request.strip()
+        if raw.isdigit():
+            number = int(raw)
+        else:
+            parsed = urlsplit(raw)
+            if (parsed.hostname or "").lower() != "github.com":
+                raise GitHubError(f"Not a GitHub pull request URL: {raw}")
+            parts = [part for part in parsed.path.split("/") if part]
+            if len(parts) < 4 or parts[2] != "pull" or not parts[3].isdigit():
+                raise GitHubError(f"Not a GitHub pull request URL: {raw}")
+            number = int(parts[3])
+    if number <= 0:
+        raise GitHubError("Pull request number must be positive")
+    return number
 
 
 def incident_draft_decision(

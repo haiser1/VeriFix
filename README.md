@@ -12,7 +12,7 @@ approval.
 > Project context: `project_context_for_ai_coding_agents.md` · Third-party log:
 > `DISCLOSURES.md`.
 
-## Current status — Phase 3 complete (cyclic multi-agent engine)
+## Current status — Phase 4 command center (live trace UI + HITL)
 
 > Known Phase 3 limitations and deferred follow-ups:
 > `PHASE3_SHORTCOMINGS.md`.
@@ -82,6 +82,29 @@ Phase 3 (cyclic LangGraph engine):
 - Confidence is documented as a deterministic heuristic policy, not a calibrated
   probability. Components are emitted in trace events and the PR body states
   that human approval remains authoritative.
+
+Phase 4 (live trace UI and human approval):
+
+- `GET /api/v1/incidents/{incident_id}/stream?run_id=&last_event_id=` streams the
+  durable PostgreSQL event history, then live Redis events. It honors
+  `Last-Event-ID`/`last_event_id`, de-duplicates by `event_id`, falls back to DB
+  polling when Redis is unavailable, sends heartbeats, and closes with a terminal
+  `done` frame.
+- The Next.js command center lists incidents with status filters, deduplication
+  counts, service/environment, last-seen time, and run history; it preserves the
+  selected incident in the URL.
+- React Flow renders `Ingest → Triage → Reproduce → Patch → Verify → Open PR →
+  Human review`, driven by trace events and verifier retry attempts.
+- The trace console replays durable events, then follows the live SSE stream,
+  with filters, expandable payloads, and auto-follow.
+- The diff inspector renders the final verified patch, changed files, confidence,
+  and retry history. `POST /api/v1/incidents/{id}/approve` and `/reject` append a
+  `hitl` audit event and update the run/incident atomically. Approval marks the
+  incident `resolved` without merging; rejection marks it `escalated`, records
+  the reason, and closes the linked PR when credentials allow.
+- `POST /api/v1/demo/simulate` is disabled unless `ENABLE_DEMO_ENDPOINTS=true`.
+  It ingests a seeded promo, FX, or inventory payload, deduplicates through the
+  existing path, and optionally queues remediation.
 
 ## Prerequisites
 
@@ -233,10 +256,12 @@ uv run uvicorn app.main:app --reload --port 8000
 ```
 
 Database tables are created automatically when `CREATE_TABLES_ON_STARTUP=true`.
-On startup the backend also runs an idempotent migration that copies legacy
-`project_integrations` rows into the five-table hub/spoke schema. The legacy
-table is left intact; re-running the migration skips repo URLs that already
-exist. Migration failures fail closed before remediation starts.
+On startup the backend also runs idempotent schema compatibility and data
+migrations: Phase 3 incident columns (`failure_reason`, `last_run_id`) are added
+to databases created by Phase 1, and legacy `project_integrations` rows are
+copied into the five-table hub/spoke schema. The legacy table is left intact;
+re-running either migration is safe. Migration failures fail closed before
+remediation starts.
 
 ### Upgrade and secret-rotation runbook
 
@@ -284,7 +309,7 @@ Sentry logs include standard library records at INFO and above; request bodies
 and automatic user info remain disabled. See `.env.example` for the full
 variable list.
 
-### 5. Run the frontend scaffold
+### 5. Run the frontend command center
 
 ```bash
 cd frontend
@@ -292,14 +317,36 @@ npm install
 npm run dev
 ```
 
-The dashboard runs at `http://localhost:3000`. Full incident UI arrives in
-Phase 4.
+The dashboard runs at `http://localhost:3000` and calls the backend at
+`http://localhost:8000` by default. Override the API origin when needed:
+
+```bash
+NEXT_PUBLIC_VERIFIX_API_URL=https://verifix.example.com npm run dev
+```
+
+Start the demo buttons by enabling the guarded trigger in `backend/.env` (or the
+root `.env` used by Compose):
+
+```bash
+# .env / backend/.env
+ENABLE_DEMO_ENDPOINTS=true
+```
+
+The buttons require an active project (or `DEFAULT_REPO_URL`) so remediation can
+resolve VCS, observability, and LLM credentials. If no repo or service is
+supplied, the demo endpoint falls back to the most recently created active
+project. With no project configured it returns HTTP 422.
+
+Click a demo scenario to ingest the incident and open its live run. The agent
+graph and trace console show triage, reproduction, patch/verify retries, and the
+approval gate. Approve or reject in the Human review panel. Approval never merges
+the pull request; merging remains a GitHub action.
 
 ## Tests and quality checks
 
 ```bash
 cd backend
-uv run pytest -m "not integration"     # fast unit suite (138 passed)
+uv run pytest -m "not integration"     # fast unit suite (159 passed)
 uv run pytest -m integration           # real Docker sandbox checks
 uv run mypy app tests
 uv run ruff check app tests
@@ -390,3 +437,18 @@ the GitHub token through the hybrid integration resolver (set
 | Generated patch | 4 files changed: `app/orders.py`, `tests/test_phase3_repro.py`, `tests/test_seeded_bugs.py`, `tests/test_observability.py` |
 | Live PR creation | [PR #2](https://github.com/haiser1/verifix-demo-target/pull/2) opened on `fix/sre-copilot-p3c0940e`; mergeable, clean, non-draft |
 | Test doubles | DoD uses a scripted deterministic LLM; no hosted model API is required for reproducibility |
+
+## Phase 4 acceptance evidence (verified Dec 2026)
+
+| Check | Result |
+| --- | --- |
+| Backend unit suite | 159 passed, 11 deselected; mypy strict (`app` + `tests`) and ruff clean |
+| SSE stream tests | Replay, live delivery, reconnect cursor, missing incident/run, terminal `done`, and Redis-outage DB polling fallback |
+| Live SSE smoke | Replayed persisted trace, then delivered live events with `id`, `event: trace`, JSON data, and terminal `done`; quoted `Last-Event-ID` reconnect verified |
+| Incident command center | Headless-browser checked incident queue, status filters, dedup counts, service/environment, last-seen time, run history, and URL persistence |
+| Agent graph and trace UI | Screenshot-verified phase states, attempt badges, retry/escalation routing, expandable trace payloads, copyable IDs, and auto-follow behavior |
+| Diff and HITL UI | Screenshot-verified patch diff, changed-file list, confidence, retry history, Approve/Reject controls, and PR link |
+| HITL API live smoke | On a seeded `awaiting_approval` run, approval returned HTTP 200, marked run/incident `resolved`, appended a `hitl` audit event (`decision=approved`), and left the PR open; test state was restored afterward |
+| Demo trigger | `POST /api/v1/demo/simulate` created and queued promo, FX, and inventory incidents through the existing ingest/remediation path with `ENABLE_DEMO_ENDPOINTS=true` |
+| Frontend quality | `npm run typecheck` and `npm run build` pass; keyboard-accessible controls and responsive layouts included |
+| Live hosted-model note | Free hosted models are non-deterministic (empty or malformed output) and escalated correctly in live runs; the deterministic test suite remains the reproducibility gate |

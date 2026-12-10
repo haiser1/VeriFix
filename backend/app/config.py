@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     dedup_ttl_seconds: int = 900
     create_tables_on_startup: bool = True
+    enable_demo_endpoints: bool = False
 
     default_repo_url: str = ""
     default_base_commit: str = "HEAD"

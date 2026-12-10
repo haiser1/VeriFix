@@ -6,7 +6,7 @@ AI Hackathon. This file records every third-party library, SDK, API, Docker
 image, and foundation model used by the project, as required by the hackathon
 compliance rules.
 
-_Last updated: Phase 3 cyclic multi-agent engine (December 2026)._
+_Last updated: Phase 4 live trace UI and HITL dashboard (December 2026)._
 
 ## Python packages (backend + demo target service)
 
@@ -50,6 +50,8 @@ _Last updated: Phase 3 cyclic multi-agent engine (December 2026)._
 | tailwindcss | ^3.4 | Utility-first CSS | MIT | https://github.com/tailwindlabs/tailwindcss |
 | postcss | ^8.4 | CSS transformation | MIT | https://github.com/postcss/postcss |
 | autoprefixer | ^10.4 | CSS vendor prefixes | MIT | https://github.com/postcss/autoprefixer |
+| @xyflow/react | ^13.0 | Agent execution graph and viewport controls | MIT | https://github.com/xyflow/xyflow |
+| lucide-react | ^1.89 | Accessible icon set for dashboard controls | ISC | https://github.com/lucide-icons/lucide |
 
 Transitive dependencies resolved by `uv` and `npm` are pinned in the committed
 `backend/uv.lock`, `demo-target-service/uv.lock`, and `frontend/package-lock.json`

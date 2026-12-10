@@ -1,0 +1,258 @@
+"""Guarded demo trigger for the seeded orders-api scenarios."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.db import get_db_session
+from app.ingestion.parsers import PayloadParseError
+from app.ingestion.service import process_ingest
+from app.models import Project
+from app.schemas import DemoSimulationRequest, DemoSimulationResponse
+
+router = APIRouter(prefix="/demo", tags=["demo"])
+
+Scenario = Literal["promo", "fx", "inventory"]
+
+
+@router.post(
+    "/simulate",
+    response_model=DemoSimulationResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def simulate_demo_incident(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    body: DemoSimulationRequest,
+) -> DemoSimulationResponse:
+    settings = request.app.state.settings
+    if not settings.enable_demo_endpoints:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Demo endpoints are disabled",
+        )
+
+    service = getattr(request.app.state, "remediation_service", None)
+    if body.auto_start and service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Remediation engine is not initialized",
+        )
+
+    repo_url: str = body.repo_url or settings.default_repo_url
+    service_name: str | None = body.service_name
+    if not repo_url and not service_name:
+        project = await session.scalar(
+            select(Project)
+            .where(Project.is_active.is_(True))
+            .order_by(Project.created_at.desc())
+            .limit(1)
+        )
+        if project is not None:
+            repo_url = project.repo_url
+            service_name = project.service_name
+
+    try:
+        config = await resolve_project_config(
+            session,
+            repo_url,
+            settings,
+            service_name=service_name,
+        )
+    except ConfigResolutionError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    if not config.repo_url:
+        raise HTTPException(
+            status_code=422,
+            detail="No repository configured for demo simulation",
+        )
+
+    payload = build_demo_payload(
+        body.scenario,
+        service_name=service_name or "orders-api",
+        environment=body.environment,
+    )
+    try:
+        outcome = await process_ingest(
+            session=session,
+            redis=request.app.state.redis,
+            settings=settings,
+            payload=payload,
+            project_config=config,
+        )
+    except PayloadParseError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+
+    run_id: str | None = None
+    if body.auto_start:
+        assert service is not None
+        run_id = await service.enqueue(outcome.incident_id)
+        if run_id is not None:
+            background_tasks.add_task(
+                service.run, outcome.incident_id, run_id
+            )
+
+    queued = run_id is not None
+    return DemoSimulationResponse(
+        incident_id=outcome.incident_id,
+        fingerprint=outcome.fingerprint,
+        ingest_status=outcome.status,
+        occurrence_count=outcome.occurrence_count,
+        run_id=run_id,
+        status="queued" if queued else "ingested",
+        message=(
+            "Demo incident accepted; remediation queued."
+            if outcome.status == "accepted" and queued
+            else "Demo incident accepted."
+            if outcome.status == "accepted"
+            else "Existing demo incident updated; a new remediation run was queued."
+            if queued
+            else "Existing demo incident updated."
+        ),
+    )
+
+
+def build_demo_payload(
+    scenario: Scenario,
+    *,
+    service_name: str = "orders-api",
+    environment: str = "production",
+) -> dict[str, Any]:
+    exception_type, message, transaction, frames = _SCENARIOS[scenario]
+    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "action": "created",
+        "data": {
+            "event": {
+                "event_id": uuid4().hex,
+                "timestamp": now,
+                "platform": "python",
+                "level": "error",
+                "culprit": f"{frames[-1]['filename']}:{frames[-1]['function']}",
+                "transaction": transaction,
+                "environment": environment,
+                "release": "orders-api@1.4.2",
+                "exception": {
+                    "values": [
+                        {
+                            "type": exception_type,
+                            "value": message,
+                            "stacktrace": {"frames": frames},
+                        }
+                    ]
+                },
+                "tags": {
+                    "service": service_name,
+                    "environment": environment,
+                    "verifix_demo": "true",
+                },
+                "contexts": {
+                    "trace": {
+                        "trace_id": uuid4().hex,
+                        "span_id": uuid4().hex[:16],
+                    }
+                },
+                "request": {
+                    "url": f"http://orders-api:8001{transaction.split(' ', 1)[-1]}",
+                    "method": transaction.split(" ", 1)[0],
+                },
+            }
+        },
+    }
+
+
+_SCENARIOS: dict[
+    Scenario, tuple[str, str, str, list[dict[str, Any]]]
+] = {
+    "promo": (
+        "TypeError",
+        "'NoneType' object is not subscriptable",
+        "POST /api/orders",
+        [
+            {
+                "filename": "app/main.py",
+                "function": "create_order_endpoint",
+                "lineno": 44,
+                "in_app": True,
+                "context_line": "return orders.create_order(request)",
+            },
+            {
+                "filename": "app/orders.py",
+                "function": "create_order",
+                "lineno": 23,
+                "in_app": True,
+                "context_line": 'promo_code = request.promo["code"]',
+            },
+        ],
+    ),
+    "fx": (
+        "TypeError",
+        "unsupported operand type(s) for *: 'decimal.Decimal' and 'float'",
+        "GET /api/orders/{order_id}/total",
+        [
+            {
+                "filename": "app/main.py",
+                "function": "order_total_endpoint",
+                "lineno": 49,
+                "in_app": True,
+                "context_line": (
+                    "return orders.get_order_total(order_id, currency)"
+                ),
+            },
+            {
+                "filename": "app/orders.py",
+                "function": "get_order_total",
+                "lineno": 47,
+                "in_app": True,
+                "context_line": (
+                    'converted = convert_total(int(order["total_cents"]), currency)'
+                ),
+            },
+            {
+                "filename": "app/billing.py",
+                "function": "convert_total",
+                "lineno": 28,
+                "in_app": True,
+                "context_line": (
+                    'amount = amount * (1 - rates["regional_discount"]) '
+                    '* rates["rate"]'
+                ),
+            },
+        ],
+    ),
+    "inventory": (
+        "IndexError",
+        "list index out of range",
+        "POST /api/inventory/check",
+        [
+            {
+                "filename": "app/main.py",
+                "function": "inventory_check_endpoint",
+                "lineno": 54,
+                "in_app": True,
+                "context_line": "return inventory.check_inventory(request.items)",
+            },
+            {
+                "filename": "app/inventory.py",
+                "function": "check_inventory",
+                "lineno": 11,
+                "in_app": True,
+                "context_line": "primary = items[0]",
+            },
+        ],
+    ),
+}

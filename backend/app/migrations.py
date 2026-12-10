@@ -31,6 +31,33 @@ logger = logging.getLogger(__name__)
 
 LEGACY_TABLE = "project_integrations"
 
+_INCIDENT_COLUMN_UPGRADES = {
+    "failure_reason": "TEXT NOT NULL DEFAULT ''",
+    "last_run_id": "VARCHAR(32)",
+}
+
+
+def ensure_schema_compatibility(connection: Connection) -> None:
+    """Add Phase 3 incident columns to databases created by Phase 1.
+
+    ``create_all`` only creates missing tables, so an existing ``incidents``
+    table keeps its Phase 1 columns. Add the columns remediation persistence
+    requires without touching existing rows. Safe to run repeatedly.
+    """
+    inspector = inspect(connection)
+    if not inspector.has_table("incidents"):
+        return
+    existing = {
+        column["name"] for column in inspector.get_columns("incidents")
+    }
+    for name, definition in _INCIDENT_COLUMN_UPGRADES.items():
+        if name in existing:
+            continue
+        connection.exec_driver_sql(
+            f"ALTER TABLE incidents ADD COLUMN {name} {definition}"
+        )
+        logger.info("Added missing incidents.%s column", name)
+
 
 def migrate_legacy_integrations(connection: Connection) -> int:
     """Copy legacy integration rows into the five-table schema.

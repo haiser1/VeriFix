@@ -11,11 +11,11 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.api import incidents, integrations, projects, webhooks
+from app.api import demo, hitl, incidents, integrations, projects, stream, webhooks
 from app.config import Settings, get_settings
 from app.core.security import configure_encryption
 from app.db import Base, SessionFactory, build_engine
-from app.migrations import migrate_legacy_integrations
+from app.migrations import ensure_schema_compatibility, migrate_legacy_integrations
 from app.orchestrator.checkpointer import open_checkpointer
 from app.orchestrator.service import RemediationService, reconcile_interrupted_runs
 from app.schemas import HealthResponse
@@ -42,6 +42,7 @@ def create_app(
 
                     async with engine.begin() as connection:
                         await connection.run_sync(Base.metadata.create_all)
+                        await connection.run_sync(ensure_schema_compatibility)
                         await connection.run_sync(migrate_legacy_integrations)
                 app.state.db_engine = engine
                 app.state.session_factory = factory
@@ -102,6 +103,9 @@ def create_app(
 
     app.include_router(webhooks.router, prefix="/api/v1")
     app.include_router(incidents.router, prefix="/api/v1")
+    app.include_router(hitl.router, prefix="/api/v1")
+    app.include_router(demo.router, prefix="/api/v1")
+    app.include_router(stream.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
 
