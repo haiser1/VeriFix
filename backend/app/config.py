@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from functools import lru_cache
 
 from pydantic import SecretStr
@@ -54,10 +55,21 @@ class Settings(BaseSettings):
     verifix_encryption_key: str = ""
     observability_provider: str = "sentry"
     observability_api_url: str = ""
+    observability_logs_url: str = ""
+    observability_org_slug: str = ""
+    observability_project_slug: str = ""
     observability_token: SecretStr | None = None
     llm_provider: str | None = None
     llm_model: str | None = None
+    llm_fast_model: str | None = None
+    llm_reasoning_model: str | None = None
     llm_api_key: SecretStr | None = None
+    llm_api_base: str = ""
+    llm_timeout_seconds: int = 60
+    llm_max_output_tokens: int = 4096
+    agent_max_tool_chars: int = 12_000
+    notification_provider: str = "slack"
+    notification_webhook_url: SecretStr | None = None
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -66,6 +78,23 @@ class Settings(BaseSettings):
     @property
     def allowed_git_host_list(self) -> list[str]:
         return [host.strip().lower() for host in self.allowed_git_hosts.split(",") if host.strip()]
+
+
+@dataclass(frozen=True)
+class LLMRuntime:
+    """Non-credential LLM transport limits kept out of agent/tool code."""
+
+    api_base: str = ""
+    timeout_seconds: int = 60
+    max_output_tokens: int = 4096
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "LLMRuntime":
+        return cls(
+            api_base=settings.llm_api_base,
+            timeout_seconds=settings.llm_timeout_seconds,
+            max_output_tokens=settings.llm_max_output_tokens,
+        )
 
 
 @lru_cache

@@ -45,6 +45,41 @@ def test_rejects_unknown_payload() -> None:
         parse_payload({"hello": "world"})
 
 
-def test_rejects_sentry_payload_without_exception() -> None:
+def test_parses_sentry_message_event_without_exception() -> None:
+    draft = parse_payload({"event": {"message": "no stack here"}})
+
+    assert draft.source == "sentry"
+    assert draft.exception_type == "Error"
+    assert draft.error_summary == "no stack here"
+    assert draft.frames == []
+    assert draft.stack_trace.endswith("Error: no stack here")
+
+
+def test_parses_sentry_message_event_with_top_level_stacktrace() -> None:
+    draft = parse_payload(
+        {
+            "event": {
+                "message": "test message",
+                "stacktrace": {
+                    "frames": [
+                        {
+                            "filename": "app/main.py",
+                            "function": "handler",
+                            "lineno": 12,
+                            "in_app": True,
+                        }
+                    ]
+                },
+            }
+        }
+    )
+
+    assert draft.exception_type == "Error"
+    assert draft.error_summary == "test message"
+    assert draft.frames[0].filename == "app/main.py"
+    assert draft.frames[0].function == "handler"
+
+
+def test_rejects_sentry_event_without_exception_or_message() -> None:
     with pytest.raises(PayloadParseError):
-        parse_payload({"event": {"message": "no stack here"}})
+        parse_payload({"event": {}})

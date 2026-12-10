@@ -18,7 +18,14 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import Base, SessionFactory
 from app.main import create_app
-from app.models import Incident, ProjectIntegration  # noqa: F401 - register ORM mappings
+from app.models import (  # noqa: F401 - register ORM mappings
+    Incident,
+    LlmIntegration,
+    NotificationIntegration,
+    ObservabilityIntegration,
+    Project,
+    VcsIntegration,
+)
 from app.sandbox.runner import SandboxRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

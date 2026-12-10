@@ -68,12 +68,19 @@ class SandboxResult:
     container_id: str
 
 
-def _workspace_archive(workspace: Path) -> io.BytesIO:
+def _workspace_archive(
+    workspace: Path, *, include_node_modules: bool = False
+) -> io.BytesIO:
+    excluded = (
+        _EXCLUDED_WORKSPACE_PARTS - {"node_modules"}
+        if include_node_modules
+        else _EXCLUDED_WORKSPACE_PARTS
+    )
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for path in sorted(workspace.rglob("*")):
             relative = path.relative_to(workspace)
-            if any(part in _EXCLUDED_WORKSPACE_PARTS for part in relative.parts):
+            if any(part in excluded for part in relative.parts):
                 continue
             if path.is_file():
                 archive.add(path, arcname=relative.as_posix(), recursive=False)
@@ -101,6 +108,7 @@ class SandboxRunner:
         command: Sequence[str],
         timeout_seconds: int | None = None,
         labels: Mapping[str, str] | None = None,
+        include_node_modules: bool = False,
     ) -> SandboxResult:
         workspace_path = Path(workspace).resolve()
         if not workspace_path.is_dir():
@@ -121,7 +129,9 @@ class SandboxRunner:
                 "Build it with: docker build -t verifix-sandbox:latest backend/sandbox"
             ) from exc
 
-        archive = _workspace_archive(workspace_path)
+        archive = _workspace_archive(
+            workspace_path, include_node_modules=include_node_modules
+        )
         sandbox_labels = {"verifix.sandbox": "true", **dict(labels or {})}
         container: Any | None = None
         started_at = time.monotonic()
@@ -138,7 +148,7 @@ class SandboxRunner:
                 pids_limit=self._settings.sandbox_pids_limit,
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges:true"],
-                tmpfs={"/tmp": "rw,size=64m"},
+                tmpfs={"/tmp": "rw,size=64m,exec"},
                 environment={
                     "PYTHONUNBUFFERED": "1",
                     "PYTHONDONTWRITEBYTECODE": "1",

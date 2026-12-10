@@ -1,4 +1,8 @@
-from fastapi import FastAPI
+import logging
+
+import sentry_sdk
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app import inventory, orders
 from app.models import (
@@ -8,12 +12,26 @@ from app.models import (
     OrderResult,
     OrderTotal,
 )
+from app.observability import init_sentry
+
+init_sentry()
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Orders & Billing API",
     version="1.4.2",
     description="Seeded demo target used by the VeriFix incident simulator.",
 )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(
+    request: Request, exc: Exception
+) -> JSONResponse:
+    sentry_sdk.capture_exception(exc)
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 @app.get("/healthz")

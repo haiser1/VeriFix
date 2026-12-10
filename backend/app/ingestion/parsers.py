@@ -164,11 +164,21 @@ def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
         ):
             exception = candidate
             break
-    if not exception and not isinstance(event.get("exception"), dict):
-        raise PayloadParseError("Sentry payload is missing exception details")
 
-    exception_type = _as_str(exception.get("type")) or "Error"
-    error_summary = _as_str(exception.get("value"))
+    message = _as_str(event.get("message")) or _as_str(
+        _as_dict(event.get("logentry")).get("formatted")
+    )
+    if exception:
+        exception_type = _as_str(exception.get("type")) or "Error"
+        error_summary = _as_str(exception.get("value"))
+    elif message:
+        exception_type = "Error"
+        error_summary = message
+    elif isinstance(event.get("exception"), dict):
+        exception_type = "Error"
+        error_summary = ""
+    else:
+        raise PayloadParseError("Sentry payload is missing exception details")
 
     raw_frames = _as_list(_as_dict(exception.get("stacktrace")).get("frames"))
     if not raw_frames:

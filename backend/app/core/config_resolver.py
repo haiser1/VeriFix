@@ -1,183 +1,350 @@
-"""Hybrid integration configuration: encrypted PostgreSQL first, .env fallback."""
+"""Hybrid integration configuration: 5-table PostgreSQL first, .env fallback."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.config import Settings, get_settings
 from app.core.repo import RepoUrlError, normalize_repo_slug
 from app.core.security import SecretDecryptionError, decrypt_secret
-from app.models import ProjectIntegration
+from app.models import (
+    LlmIntegration,
+    NotificationIntegration,
+    ObservabilityIntegration,
+    Project,
+    VcsIntegration,
+)
 
-ConfigSource = Literal["database", "env"]
+ConfigSource = Literal["database", "env", "none"]
 
 
 class ConfigResolutionError(RuntimeError):
     """Raised when project configuration cannot be resolved safely."""
 
 
+class ResolvedVcsConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    provider: str = "github"
+    api_url: str = "https://api.github.com"
+    token: str | None = None
+
+
+class ResolvedObservabilityConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    provider: str = "sentry"
+    api_url: str | None = None
+    logs_url: str | None = None
+    org_slug: str | None = None
+    project_slug: str | None = None
+    api_token: str | None = None
+    webhook_secret: str | None = None
+
+
+class ResolvedLlmConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    provider: str | None = None
+    base_url: str | None = None
+    fast_model: str | None = None
+    reasoning_model: str | None = None
+    api_key: str | None = None
+
+
+class ResolvedNotificationConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    provider: str = "slack"
+    webhook_url: str | None = None
+
+
 class ResolvedProjectConfig(BaseModel):
-    """Effective project config plus per-field provenance."""
+    """Effective project config plus per-domain provenance."""
 
     model_config = ConfigDict(frozen=True)
 
+    project_id: UUID | None = None
     repo_url: str = ""
     default_branch: str = "main"
-    github_token: str | None = None
-    observability_provider: str = "sentry"
-    observability_api_url: str | None = None
-    observability_token: str | None = None
-    webhook_secret: str | None = None
-    llm_provider: str | None = None
-    llm_model: str | None = None
-    llm_api_key: str | None = None
+    service_name: str | None = None
+    branch_prefix: str = "fix/verifix-"
+    confidence_threshold: float = 0.85
+    test_command_override: str | None = None
+
+    vcs: ResolvedVcsConfig = Field(default_factory=ResolvedVcsConfig)
+    observability: ResolvedObservabilityConfig = Field(
+        default_factory=ResolvedObservabilityConfig
+    )
+    llm: ResolvedLlmConfig = Field(default_factory=ResolvedLlmConfig)
+    notification: ResolvedNotificationConfig = Field(
+        default_factory=ResolvedNotificationConfig
+    )
     sources: dict[str, ConfigSource] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_flat_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+
+        if "github_token" in updated:
+            vcs = dict(updated.get("vcs") or {})
+            vcs.setdefault("token", updated.pop("github_token"))
+            updated["vcs"] = vcs
+
+        obs_keys = {
+            "observability_provider": "provider",
+            "observability_api_url": "api_url",
+            "observability_token": "api_token",
+            "webhook_secret": "webhook_secret",
+        }
+        if any(k in updated for k in obs_keys):
+            obs = dict(updated.get("observability") or {})
+            for old_key, new_key in obs_keys.items():
+                if old_key in updated:
+                    obs.setdefault(new_key, updated.pop(old_key))
+            updated["observability"] = obs
+
+        llm_keys = {
+            "llm_provider": "provider",
+            "llm_api_key": "api_key",
+        }
+        if any(k in updated for k in llm_keys) or "llm_model" in updated:
+            llm = dict(updated.get("llm") or {})
+            for old_key, new_key in llm_keys.items():
+                if old_key in updated:
+                    llm.setdefault(new_key, updated.pop(old_key))
+            if "llm_model" in updated:
+                model_val = updated.pop("llm_model")
+                llm.setdefault("reasoning_model", model_val)
+                llm.setdefault("fast_model", model_val)
+            updated["llm"] = llm
+
+        return updated
+
+    # Backward-compatible read-only accessors for Phase 3 agents/tests.
+    @property
+    def github_token(self) -> str | None:
+        return self.vcs.token
+
+    @property
+    def observability_provider(self) -> str:
+        return self.observability.provider
+
+    @property
+    def observability_api_url(self) -> str | None:
+        return self.observability.api_url
+
+    @property
+    def observability_token(self) -> str | None:
+        return self.observability.api_token
+
+    @property
+    def webhook_secret(self) -> str | None:
+        return self.observability.webhook_secret
+
+    @property
+    def llm_provider(self) -> str | None:
+        return self.llm.provider
+
+    @property
+    def llm_model(self) -> str | None:
+        return self.llm.reasoning_model or self.llm.fast_model
+
+    @property
+    def llm_api_key(self) -> str | None:
+        return self.llm.api_key
 
 
 def _secret(value: SecretStr | None) -> str | None:
-    return value.get_secret_value() if value is not None else None
+    if value is None:
+        return None
+    raw = value.get_secret_value()
+    return raw or None
 
 
-def _plain(
-    field: str,
-    db_value: str | None,
-    env_value: str | None,
-    sources: dict[str, ConfigSource],
-) -> str | None:
-    if db_value:
-        sources[field] = "database"
-        return db_value
-    sources[field] = "env"
-    return env_value
+def _decrypt(field: str, ciphertext: str | None) -> str | None:
+    if not ciphertext:
+        return None
+    try:
+        decrypted = decrypt_secret(ciphertext)
+    except SecretDecryptionError as exc:
+        raise ConfigResolutionError(f"{field}: {exc}") from exc
+    return decrypted or None
 
 
-def _secret_value(
-    field: str,
-    encrypted_db_value: str | None,
-    env_value: str | None,
-    sources: dict[str, ConfigSource],
-) -> str | None:
-    if encrypted_db_value:
-        try:
-            decrypted = decrypt_secret(encrypted_db_value)
-        except SecretDecryptionError as exc:
-            raise ConfigResolutionError(f"{field}: {exc}") from exc
-        if decrypted:
-            sources[field] = "database"
-            return decrypted
-    sources[field] = "env"
-    return env_value
-
-
-def resolve_integration_record(
-    record: ProjectIntegration,
+def _resolve_vcs(
+    record: VcsIntegration | None,
     settings: Settings,
+    sources: dict[str, ConfigSource],
+) -> ResolvedVcsConfig:
+    if record is not None:
+        sources["vcs"] = "database"
+        return ResolvedVcsConfig(
+            provider=record.provider or "github",
+            api_url=record.api_url or settings.github_api_url or "https://api.github.com",
+            token=_decrypt("vcs.token", record.encrypted_token),
+        )
+    env_token = _secret(settings.github_token)
+    sources["vcs"] = "env" if env_token else "none"
+    return ResolvedVcsConfig(
+        provider="github",
+        api_url=settings.github_api_url or "https://api.github.com",
+        token=env_token,
+    )
+
+
+def _resolve_observability(
+    record: ObservabilityIntegration | None,
+    project_slug: str | None,
+    settings: Settings,
+    sources: dict[str, ConfigSource],
+) -> ResolvedObservabilityConfig:
+    if record is not None:
+        sources["observability"] = "database"
+        return ResolvedObservabilityConfig(
+            provider=record.provider or "sentry",
+            api_url=record.api_url or None,
+            logs_url=record.logs_url or None,
+            org_slug=record.org_slug or None,
+            project_slug=project_slug or settings.observability_project_slug or None,
+            api_token=_decrypt("observability.api_token", record.encrypted_api_token),
+            webhook_secret=_decrypt(
+                "observability.webhook_secret", record.encrypted_webhook_secret
+            ),
+        )
+    env_token = _secret(settings.observability_token)
+    env_api_url = settings.observability_api_url or None
+    env_logs_url = settings.observability_logs_url or None
+    env_webhook = settings.webhook_api_key or None
+    has_env = bool(env_token or env_api_url or env_logs_url or env_webhook)
+    sources["observability"] = "env" if has_env else "none"
+    return ResolvedObservabilityConfig(
+        provider=settings.observability_provider or "sentry",
+        api_url=env_api_url,
+        logs_url=env_logs_url,
+        org_slug=settings.observability_org_slug or None,
+        project_slug=project_slug or settings.observability_project_slug or None,
+        api_token=env_token,
+        webhook_secret=env_webhook,
+    )
+
+
+def _resolve_llm(
+    record: LlmIntegration | None,
+    settings: Settings,
+    sources: dict[str, ConfigSource],
+) -> ResolvedLlmConfig:
+    if record is not None:
+        sources["llm"] = "database"
+        return ResolvedLlmConfig(
+            provider=record.provider or None,
+            base_url=record.base_url or None,
+            fast_model=record.fast_model or None,
+            reasoning_model=record.reasoning_model or None,
+            api_key=_decrypt("llm.api_key", record.encrypted_api_key),
+        )
+    env_provider = settings.llm_provider or None
+    env_fast = settings.llm_fast_model or settings.llm_model or None
+    env_reasoning = settings.llm_reasoning_model or settings.llm_model or None
+    env_key = _secret(settings.llm_api_key)
+    env_base = settings.llm_api_base or None
+    has_env = bool(env_provider or env_fast or env_reasoning or env_key)
+    sources["llm"] = "env" if has_env else "none"
+    return ResolvedLlmConfig(
+        provider=env_provider,
+        base_url=env_base,
+        fast_model=env_fast,
+        reasoning_model=env_reasoning,
+        api_key=env_key,
+    )
+
+
+def _resolve_notification(
+    record: NotificationIntegration | None,
+    settings: Settings,
+    sources: dict[str, ConfigSource],
+) -> ResolvedNotificationConfig:
+    if record is not None:
+        sources["notification"] = "database"
+        return ResolvedNotificationConfig(
+            provider=record.provider or "slack",
+            webhook_url=_decrypt(
+                "notification.webhook_url", record.encrypted_webhook_url
+            ),
+        )
+    env_webhook = _secret(settings.notification_webhook_url)
+    sources["notification"] = "env" if env_webhook else "none"
+    return ResolvedNotificationConfig(
+        provider=settings.notification_provider or "slack",
+        webhook_url=env_webhook,
+    )
+
+
+def resolve_project_record(
+    project: Project,
+    settings: Settings | None = None,
 ) -> ResolvedProjectConfig:
-    """Resolve one database record, filling gaps from environment settings."""
-    sources: dict[str, ConfigSource] = {}
-
-    repo_url = _plain("repo_url", record.repo_url, settings.default_repo_url, sources) or ""
-    default_branch = _plain(
-        "default_branch",
-        record.default_branch,
-        settings.github_pr_base_branch or "main",
-        sources,
-    ) or "main"
-    github_token = _secret_value(
-        "github_token",
-        record.encrypted_github_token,
-        _secret(settings.github_token),
-        sources,
-    )
-    observability_provider = _plain(
-        "observability_provider",
-        record.observability_provider,
-        settings.observability_provider or "sentry",
-        sources,
-    ) or "sentry"
-    observability_api_url = _plain(
-        "observability_api_url",
-        record.observability_api_url,
-        settings.observability_api_url or None,
-        sources,
-    )
-    observability_token = _secret_value(
-        "observability_token",
-        record.encrypted_observability_token,
-        _secret(settings.observability_token),
-        sources,
-    )
-    webhook_secret = _secret_value(
-        "webhook_secret",
-        record.encrypted_webhook_secret,
-        settings.webhook_api_key,
-        sources,
-    )
-    llm_provider = _plain(
-        "llm_provider",
-        record.llm_provider,
-        settings.llm_provider,
-        sources,
-    )
-    llm_model = _plain(
-        "llm_model",
-        record.llm_model,
-        settings.llm_model,
-        sources,
-    )
-    llm_api_key = _secret_value(
-        "llm_api_key",
-        record.encrypted_llm_api_key,
-        _secret(settings.llm_api_key),
-        sources,
-    )
-
+    """Resolve one loaded Project hub record, filling unset spokes from .env."""
+    effective = settings or get_settings()
+    sources: dict[str, ConfigSource] = {"project": "database"}
     return ResolvedProjectConfig(
-        repo_url=repo_url,
-        default_branch=default_branch,
-        github_token=github_token,
-        observability_provider=observability_provider,
-        observability_api_url=observability_api_url,
-        observability_token=observability_token,
-        webhook_secret=webhook_secret,
-        llm_provider=llm_provider,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        project_id=project.id,
+        repo_url=project.repo_url or effective.default_repo_url,
+        default_branch=project.default_branch
+        or effective.github_pr_base_branch
+        or "main",
+        service_name=project.service_name,
+        branch_prefix=project.branch_prefix or "fix/verifix-",
+        confidence_threshold=project.confidence_threshold
+        if project.confidence_threshold is not None
+        else effective.pr_confidence_threshold,
+        test_command_override=project.test_command_override,
+        vcs=_resolve_vcs(project.vcs_integration, effective, sources),
+        observability=_resolve_observability(
+            project.observability_integration,
+            project.observability_project_slug,
+            effective,
+            sources,
+        ),
+        llm=_resolve_llm(project.llm_integration, effective, sources),
+        notification=_resolve_notification(
+            project.notification_integration, effective, sources
+        ),
         sources=sources,
     )
 
 
-def _resolve_from_env(
-    settings: Settings,
+def resolve_env_fallback(
+    settings: Settings | None = None,
     repo_url: str | None = None,
+    service_name: str | None = None,
 ) -> ResolvedProjectConfig:
+    """Resolve configuration purely from environment settings."""
+    effective = settings or get_settings()
     sources: dict[str, ConfigSource] = {
-        "repo_url": "env",
-        "default_branch": "env",
-        "github_token": "env",
-        "observability_provider": "env",
-        "observability_api_url": "env",
-        "observability_token": "env",
-        "webhook_secret": "env",
-        "llm_provider": "env",
-        "llm_model": "env",
-        "llm_api_key": "env",
+        "project": "env" if effective.default_repo_url else "none",
     }
     return ResolvedProjectConfig(
-        repo_url=repo_url or settings.default_repo_url,
-        default_branch=settings.github_pr_base_branch or "main",
-        github_token=_secret(settings.github_token),
-        observability_provider=settings.observability_provider or "sentry",
-        observability_api_url=settings.observability_api_url or None,
-        observability_token=_secret(settings.observability_token),
-        webhook_secret=settings.webhook_api_key,
-        llm_provider=settings.llm_provider,
-        llm_model=settings.llm_model,
-        llm_api_key=_secret(settings.llm_api_key),
+        project_id=None,
+        repo_url=repo_url or effective.default_repo_url,
+        default_branch=effective.github_pr_base_branch or "main",
+        service_name=service_name,
+        branch_prefix="fix/verifix-",
+        confidence_threshold=effective.pr_confidence_threshold,
+        test_command_override=None,
+        vcs=_resolve_vcs(None, effective, sources),
+        observability=_resolve_observability(None, None, effective, sources),
+        llm=_resolve_llm(None, effective, sources),
+        notification=_resolve_notification(None, effective, sources),
         sources=sources,
     )
 
@@ -186,31 +353,52 @@ async def resolve_project_config(
     db: AsyncSession,
     repo_url: str | None = None,
     settings: Settings | None = None,
+    *,
+    service_name: str | None = None,
 ) -> ResolvedProjectConfig:
-    """Resolve active DB integration by repo, else first active, else .env."""
-    settings = settings or get_settings()
-    slug: str | None = None
-    if repo_url:
-        try:
-            slug = normalize_repo_slug(repo_url)
-        except RepoUrlError as exc:
-            raise ConfigResolutionError(str(exc)) from exc
-
-    statement = (
-        select(ProjectIntegration)
-        .where(ProjectIntegration.is_active.is_(True))
-        .order_by(
-            ProjectIntegration.created_at.asc(), ProjectIntegration.id.asc()
+    """Load an active Project hub and resolve all 4 integration domains."""
+    effective = settings or get_settings()
+    base_stmt = (
+        select(Project)
+        .where(Project.is_active.is_(True))
+        .options(
+            selectinload(Project.vcs_integration),
+            selectinload(Project.observability_integration),
+            selectinload(Project.llm_integration),
+            selectinload(Project.notification_integration),
         )
     )
-    if slug is not None:
-        record = await db.scalar(
-            statement.where(ProjectIntegration.repo_url == slug).limit(1)
-        )
-        if record is not None:
-            return resolve_integration_record(record, settings)
 
-    record = await db.scalar(statement.limit(1))
-    if record is None:
-        return _resolve_from_env(settings, slug)
-    return resolve_integration_record(record, settings)
+    project: Project | None = None
+    normalized_repo: str | None = None
+
+    if repo_url:
+        try:
+            normalized_repo = normalize_repo_slug(repo_url)
+        except RepoUrlError as exc:
+            raise ConfigResolutionError(str(exc)) from exc
+        result = await db.execute(
+            base_stmt.where(Project.repo_url == normalized_repo).limit(1)
+        )
+        project = result.scalar_one_or_none()
+
+    if project is None and service_name:
+        result = await db.execute(
+            base_stmt.where(Project.service_name == service_name).limit(1)
+        )
+        project = result.scalar_one_or_none()
+
+    if project is None and not repo_url and not service_name:
+        result = await db.execute(
+            base_stmt.order_by(Project.created_at.asc(), Project.id.asc()).limit(1)
+        )
+        project = result.scalar_one_or_none()
+
+    if project is None:
+        return resolve_env_fallback(
+            effective,
+            repo_url=normalized_repo or repo_url or None,
+            service_name=service_name,
+        )
+
+    return resolve_project_record(project, effective)

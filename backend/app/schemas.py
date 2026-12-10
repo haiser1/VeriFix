@@ -48,6 +48,8 @@ class IncidentRead(BaseModel):
     base_commit: str
     occurrence_count: int
     status: str
+    failure_reason: str = ""
+    last_run_id: str | None = None
     created_at: datetime
     updated_at: datetime
     last_seen_at: datetime
@@ -56,6 +58,58 @@ class IncidentRead(BaseModel):
 class IncidentListResponse(BaseModel):
     items: list[IncidentRead]
     total: int
+
+
+class RemediationStartResponse(BaseModel):
+    incident_id: str
+    run_id: str | None = None
+    status: Literal["queued"]
+    message: str
+
+
+class RemediationRunRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    run_id: str
+    incident_id: str
+    thread_id: str
+    status: str
+    attempt_count: int
+    confidence_score: float
+    pr_url: str | None
+    branch_name: str | None
+    failure_reason: str
+    event_count: int
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    updated_at: datetime
+
+
+class RemediationRunListResponse(BaseModel):
+    items: list[RemediationRunRead]
+    total: int
+
+
+class RemediationEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: str
+    run_id: str
+    incident_id: str
+    node: str
+    event_type: str
+    message: str
+    attempt: int
+    duration_ms: int | None
+    data: dict[str, Any]
+    timestamp: datetime
+
+
+class IncidentTraceResponse(BaseModel):
+    incident_id: str
+    run_id: str | None
+    events: list[RemediationEventRead]
 
 
 class IngestResponse(BaseModel):
@@ -71,21 +125,230 @@ class HealthResponse(BaseModel):
     redis: str
 
 
-class IntegrationCreate(BaseModel):
+def _validate_http_url(value: str | None) -> str | None:
+    if value is None or value == "":
+        return value
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must be an absolute http(s) URL")
+    return value
+
+
+class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+
+# ---------------------------------------------------------------------------
+# 1. VCS Integration
+# ---------------------------------------------------------------------------
+
+
+class VcsIntegrationCreate(_StrictModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(default="github", min_length=1, max_length=32)
+    api_url: str = Field(default="https://api.github.com", max_length=512)
+    token: str = Field(min_length=1)
+
+    @field_validator("api_url")
+    @classmethod
+    def _check_api_url(cls, value: str) -> str:
+        validated = _validate_http_url(value)
+        if not validated:
+            raise ValueError("api_url must not be empty")
+        return validated.rstrip("/")
+
+
+class VcsIntegrationUpdate(_StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider: str | None = Field(default=None, min_length=1, max_length=32)
+    api_url: str | None = Field(default=None, max_length=512)
+    token: str | None = None
+
+    @field_validator("api_url")
+    @classmethod
+    def _check_api_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        validated = _validate_http_url(value)
+        return validated.rstrip("/") if validated else None
+
+
+class VcsIntegrationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    provider: str
+    api_url: str
+    token_hint: str | None
+    last_tested_at: datetime | None
+    last_test_status: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# 2. Observability Integration
+# ---------------------------------------------------------------------------
+
+
+class ObservabilityIntegrationCreate(_StrictModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(default="sentry", min_length=1, max_length=32)
+    api_url: str | None = Field(default=None, max_length=512)
+    logs_url: str | None = Field(default=None, max_length=512)
+    org_slug: str | None = Field(default=None, max_length=128)
+    api_token: str | None = None
+    webhook_secret: str | None = None
+
+    @field_validator("api_url", "logs_url")
+    @classmethod
+    def _check_urls(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+
+class ObservabilityIntegrationUpdate(_StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider: str | None = Field(default=None, min_length=1, max_length=32)
+    api_url: str | None = Field(default=None, max_length=512)
+    logs_url: str | None = Field(default=None, max_length=512)
+    org_slug: str | None = Field(default=None, max_length=128)
+    api_token: str | None = None
+    webhook_secret: str | None = None
+
+    @field_validator("api_url", "logs_url")
+    @classmethod
+    def _check_urls(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+
+class ObservabilityIntegrationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    provider: str
+    api_url: str | None
+    logs_url: str | None
+    org_slug: str | None
+    token_hint: str | None
+    has_webhook_secret: bool = False
+    last_tested_at: datetime | None
+    last_test_status: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# 3. LLM Integration
+# ---------------------------------------------------------------------------
+
+
+class LlmIntegrationCreate(_StrictModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(min_length=1, max_length=32)
+    base_url: str | None = Field(default=None, max_length=512)
+    fast_model: str = Field(default="", max_length=128)
+    reasoning_model: str = Field(default="", max_length=128)
+    api_key: str = ""
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+
+class LlmIntegrationUpdate(_StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider: str | None = Field(default=None, min_length=1, max_length=32)
+    base_url: str | None = Field(default=None, max_length=512)
+    fast_model: str | None = Field(default=None, max_length=128)
+    reasoning_model: str | None = Field(default=None, max_length=128)
+    api_key: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value)
+
+
+class LlmIntegrationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    provider: str
+    base_url: str | None
+    fast_model: str
+    reasoning_model: str
+    api_key_hint: str | None
+    last_tested_at: datetime | None
+    last_test_status: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# 4. Notification Integration
+# ---------------------------------------------------------------------------
+
+
+class NotificationIntegrationCreate(_StrictModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(default="slack", min_length=1, max_length=32)
+    webhook_url: str = Field(min_length=1)
+
+    @field_validator("webhook_url")
+    @classmethod
+    def _check_webhook_url(cls, value: str) -> str:
+        validated = _validate_http_url(value)
+        if not validated:
+            raise ValueError("webhook_url must not be empty")
+        return validated
+
+
+class NotificationIntegrationUpdate(_StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider: str | None = Field(default=None, min_length=1, max_length=32)
+    webhook_url: str | None = None
+
+    @field_validator("webhook_url")
+    @classmethod
+    def _check_webhook_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_http_url(value)
+
+
+class NotificationIntegrationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    provider: str
+    webhook_hint: str | None
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# 5. Project Hub & Connection Test
+# ---------------------------------------------------------------------------
+
+
+class ProjectCreate(_StrictModel):
     name: str = Field(min_length=1, max_length=128)
     repo_url: str
     default_branch: str = Field(default="main", min_length=1, max_length=128)
+    service_name: str | None = Field(default=None, max_length=128)
+    observability_project_slug: str | None = Field(default=None, max_length=255)
+    vcs_integration_id: UUID | None = None
+    observability_integration_id: UUID | None = None
+    llm_integration_id: UUID | None = None
+    notification_integration_id: UUID | None = None
+    branch_prefix: str = Field(default="fix/verifix-", min_length=1, max_length=128)
+    confidence_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    test_command_override: str | None = Field(default=None, max_length=1024)
     is_active: bool = True
-    github_token: str | None = None
-    observability_provider: Literal["sentry", "otel"] = "sentry"
-    observability_api_url: str | None = None
-    observability_token: str | None = None
-    webhook_secret: str | None = None
-    llm_provider: str | None = Field(default=None, max_length=64)
-    llm_model: str | None = Field(default=None, max_length=128)
-    llm_api_key: str | None = None
 
     @field_validator("repo_url")
     @classmethod
@@ -95,27 +358,21 @@ class IntegrationCreate(BaseModel):
         except RepoUrlError as exc:
             raise ValueError(str(exc)) from exc
 
-    @field_validator("observability_api_url")
-    @classmethod
-    def _validate_observability_url(cls, value: str | None) -> str | None:
-        return _validate_http_url(value)
 
-
-class IntegrationUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class ProjectUpdate(_StrictModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     repo_url: str | None = None
     default_branch: str | None = Field(default=None, min_length=1, max_length=128)
+    service_name: str | None = Field(default=None, max_length=128)
+    observability_project_slug: str | None = Field(default=None, max_length=255)
+    vcs_integration_id: UUID | None = None
+    observability_integration_id: UUID | None = None
+    llm_integration_id: UUID | None = None
+    notification_integration_id: UUID | None = None
+    branch_prefix: str | None = Field(default=None, min_length=1, max_length=128)
+    confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    test_command_override: str | None = Field(default=None, max_length=1024)
     is_active: bool | None = None
-    github_token: str | None = None
-    observability_provider: Literal["sentry", "otel"] | None = None
-    observability_api_url: str | None = None
-    observability_token: str | None = None
-    webhook_secret: str | None = None
-    llm_provider: str | None = Field(default=None, max_length=64)
-    llm_model: str | None = Field(default=None, max_length=128)
-    llm_api_key: str | None = None
 
     @field_validator("repo_url")
     @classmethod
@@ -127,69 +384,53 @@ class IntegrationUpdate(BaseModel):
         except RepoUrlError as exc:
             raise ValueError(str(exc)) from exc
 
-    @field_validator("observability_api_url")
-    @classmethod
-    def _validate_observability_url(cls, value: str | None) -> str | None:
-        return _validate_http_url(value)
 
+class ProjectRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
-class IntegrationRead(BaseModel):
     id: UUID
     name: str
     repo_url: str
     default_branch: str
+    service_name: str | None
+    observability_project_slug: str | None
+    vcs_integration_id: UUID | None
+    observability_integration_id: UUID | None
+    llm_integration_id: UUID | None
+    notification_integration_id: UUID | None
+    branch_prefix: str
+    confidence_threshold: float
+    test_command_override: str | None
     is_active: bool
-    github_token: str | None
-    observability_provider: Literal["sentry", "otel"]
-    observability_api_url: str | None
-    observability_token: str | None
-    webhook_secret: str | None
-    llm_provider: str | None
-    llm_model: str | None
-    llm_api_key: str | None
-    sources: dict[str, Literal["database", "env"]]
-
-
-class IntegrationTestRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    integration_id: UUID | None = None
-    repo_url: str | None = None
-    github_token: str | None = None
-    observability_api_url: str | None = None
-    observability_token: str | None = None
-
-    @field_validator("repo_url")
-    @classmethod
-    def _validate_repo_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        try:
-            return normalize_repo_slug(value)
-        except RepoUrlError as exc:
-            raise ValueError(str(exc)) from exc
-
-    @field_validator("observability_api_url")
-    @classmethod
-    def _validate_observability_url(cls, value: str | None) -> str | None:
-        return _validate_http_url(value)
+    created_at: datetime
+    updated_at: datetime
 
 
 class IntegrationTestResponse(BaseModel):
-    repo_url: str | None
-    github_ok: bool
-    github_status_code: int | None = None
-    github_message: str
-    observability_ok: bool | None = None
-    observability_status_code: int | None = None
-    observability_message: str
-    sources: dict[str, Literal["database", "env"]]
+    category: Literal["vcs", "observability", "llm", "notifications"]
+    integration_id: UUID
+    ok: bool
+    status_code: int | None = None
+    message: str
+    last_tested_at: datetime | None = None
+    last_test_status: str | None = None
 
 
-def _validate_http_url(value: str | None) -> str | None:
-    if value is None or value == "":
-        return value
-    parsed = urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("URL must be an absolute http(s) URL")
-    return value
+class ProjectResolvedStatusRead(BaseModel):
+    project_id: UUID
+    repo_url: str
+    service_name: str | None
+    default_branch: str
+    branch_prefix: str
+    confidence_threshold: float
+    sources: dict[str, Literal["database", "env", "none"]]
+    vcs_configured: bool
+    observability_configured: bool
+    llm_configured: bool
+    notification_configured: bool
+    vcs_provider: str
+    observability_provider: str
+    llm_provider: str | None
+    llm_fast_model: str | None
+    llm_reasoning_model: str | None
+    notification_provider: str

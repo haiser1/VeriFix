@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from app.agents.common import safe_relative_file
+from app.tools.code_tools import CodeToolError, CodeTools
+from app.tools.observability import ObservabilityError, ObservabilityTools
+from tests.helpers_phase3 import fake_config, make_repo, phase3_settings
+
+
+def test_code_tools_read_and_search_repository(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    tools = CodeTools(repo, phase3_settings(tmp_path))
+
+    snippet = tools.read_code_slice("app/orders.py", 1, 3)
+    assert "create_order" in snippet
+    assert "1: def create_order" in snippet
+
+    refs = tools.search_symbol_refs("create_order")
+    assert "app/orders.py" in refs
+    assert "tests/test_orders.py" in refs
+
+    evidence = tools.evidence_for_frames(
+        [{"filename": "app/orders.py", "lineno": 2}]
+    )
+    assert "### app/orders.py" in evidence
+    assert "code = promo" in evidence
+
+
+def test_code_tools_reject_unsafe_paths(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    tools = CodeTools(repo, phase3_settings(tmp_path))
+
+    for path in ("../outside.py", "/etc/passwd", ".git/config", "app/../app/orders.py"):
+        with pytest.raises(CodeToolError):
+            tools.read_code_slice(path)
+    with pytest.raises(CodeToolError):
+        tools.read_code_slice("app/missing.py")
+    with pytest.raises(CodeToolError):
+        tools.search_symbol_refs("")
+
+
+@pytest.mark.asyncio
+async def test_code_tools_git_blame(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    tools = CodeTools(repo, phase3_settings(tmp_path))
+
+    blame = await tools.git_blame("app/orders.py", 1, 2)
+
+    assert "create_order" in blame
+    assert "Test User" in blame
+
+
+def test_safe_relative_file(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    assert safe_relative_file(str(repo), "app/orders.py") == "app/orders.py"
+    assert safe_relative_file(str(repo), "../app/orders.py") is None
+    assert safe_relative_file(str(repo), ".git/config") is None
+    assert safe_relative_file(str(repo), "app/missing.py") is None
+
+
+@pytest.mark.asyncio
+async def test_observability_fetches_scrubbed_spans_and_logs() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if request.url.params.get("kind") == "spans":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "name": "POST /api/orders",
+                        "exception": "password=super-secret-value",
+                    }
+                ],
+            )
+        return httpx.Response(
+            200,
+            json={"logs": ["customer alice@example.com failed"]},
+        )
+
+    config = fake_config(
+        observability_api_url="https://sentry.example.com/api/events",
+        observability_token="observability-secret",
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(phase3_settings(Path("/tmp")), config, http_client=http)
+    try:
+        spans = await tools.fetch_otel_spans("trace-123")
+        logs = await tools.fetch_surrounding_logs("trace-123")
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert spans[0]["name"] == "POST /api/orders"
+    assert "[REDACTED_SECRET]" in spans[0]["exception"]
+    assert "[REDACTED_EMAIL]" in logs
+    assert all(
+        request.headers["Authorization"] == "Bearer observability-secret"
+        for request in captured
+    )
+    assert all(
+        request.url.params["trace_id"] == "trace-123" for request in captured
+    )
+
+
+@pytest.mark.asyncio
+async def test_observability_falls_back_to_incident_payload() -> None:
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(),
+        incident_payload={"error_summary": "ghp_1234567890abcdefghijklmnop"},
+    )
+    try:
+        assert await tools.fetch_otel_spans(None) == []
+        logs = await tools.fetch_surrounding_logs(None)
+    finally:
+        await tools.aclose()
+
+    assert "[REDACTED_GITHUB_TOKEN]" in logs
+
+
+@pytest.mark.asyncio
+async def test_observability_errors_are_bounded_and_surface() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "boom"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.example.com/api/events"),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(ObservabilityError, match="after retries"):
+            await tools.fetch_otel_spans("trace-123")
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_observability_non_json_and_non_retryable_errors() -> None:
+    responses = iter(
+        [
+            httpx.Response(200, text="not json"),
+            httpx.Response(400, json={"message": "bad request"}),
+        ]
+    )
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append({"path": request.url.path})
+        return next(responses)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.example.com/api/events"),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(ObservabilityError, match="non-JSON"):
+            await tools.fetch_otel_spans("trace-123")
+        with pytest.raises(ObservabilityError, match="HTTP 400"):
+            await tools.fetch_otel_spans("trace-123")
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert [item["path"] for item in captured] == ["/api/events", "/api/events"]

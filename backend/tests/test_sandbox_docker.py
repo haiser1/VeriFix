@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from app.config import Settings
+from app.sandbox.dependency_probe import dependency_preflight_command
 from app.sandbox.runner import SandboxRunner
 
 pytestmark = pytest.mark.integration
@@ -29,6 +30,25 @@ def test_runs_demo_pytest_under_five_seconds(sandbox_runner: SandboxRunner) -> N
     assert result.timed_out is False
     assert result.exit_code == 0, result.stderr
     assert result.duration_seconds < 5
+
+
+def test_demo_declared_dependencies_import_in_sandbox(
+    sandbox_runner: SandboxRunner,
+) -> None:
+    if not DEMO_DIR.is_dir():
+        pytest.skip("demo-target-service is not available")
+    command = dependency_preflight_command(DEMO_DIR)
+    assert command is not None
+
+    result = sandbox_runner.run(
+        DEMO_DIR,
+        command,
+        timeout_seconds=15,
+        labels={"test": "dependency-preflight"},
+    )
+
+    assert result.timed_out is False
+    assert result.exit_code == 0, result.stderr
 
 
 def test_network_isolation(sandbox_runner: SandboxRunner, tmp_path: Path) -> None:

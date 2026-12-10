@@ -34,6 +34,8 @@ class Incident(Base):
     scrubbed_payload: Mapped[dict[str, Any]] = mapped_column(JSON)
     occurrence_count: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(32), default="triaging")
+    failure_reason: Mapped[str] = mapped_column(Text, default="")
+    last_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True

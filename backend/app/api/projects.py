@@ -1,0 +1,225 @@
+"""CRUD API & resolved-status endpoint for Hub Projects."""
+
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings
+from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.db import get_db_session
+from app.models import (
+    LlmIntegration,
+    NotificationIntegration,
+    ObservabilityIntegration,
+    Project,
+    VcsIntegration,
+)
+from app.schemas import (
+    ProjectCreate,
+    ProjectRead,
+    ProjectResolvedStatusRead,
+    ProjectUpdate,
+)
+
+router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+async def _verify_fk_targets(
+    session: AsyncSession,
+    *,
+    vcs_id: UUID | None = None,
+    obs_id: UUID | None = None,
+    llm_id: UUID | None = None,
+    notif_id: UUID | None = None,
+) -> None:
+    checks: list[tuple[type[object], UUID | None, str]] = [
+        (VcsIntegration, vcs_id, "vcs_integration_id"),
+        (ObservabilityIntegration, obs_id, "observability_integration_id"),
+        (LlmIntegration, llm_id, "llm_integration_id"),
+        (NotificationIntegration, notif_id, "notification_integration_id"),
+    ]
+    for model, target_id, field_name in checks:
+        if target_id is not None and await session.get(model, target_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Referenced {field_name} ({target_id}) not found",
+            )
+
+
+@router.get("", response_model=list[ProjectRead])
+async def list_projects(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[ProjectRead]:
+    result = await session.execute(
+        select(Project).order_by(Project.created_at.asc(), Project.id.asc())
+    )
+    return [ProjectRead.model_validate(item) for item in result.scalars()]
+
+
+@router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
+async def create_project(
+    payload: ProjectCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ProjectRead:
+    await _verify_fk_targets(
+        session,
+        vcs_id=payload.vcs_integration_id,
+        obs_id=payload.observability_integration_id,
+        llm_id=payload.llm_integration_id,
+        notif_id=payload.notification_integration_id,
+    )
+    record = Project(
+        name=payload.name,
+        repo_url=payload.repo_url,
+        default_branch=payload.default_branch,
+        service_name=payload.service_name,
+        observability_project_slug=payload.observability_project_slug,
+        vcs_integration_id=payload.vcs_integration_id,
+        observability_integration_id=payload.observability_integration_id,
+        llm_integration_id=payload.llm_integration_id,
+        notification_integration_id=payload.notification_integration_id,
+        branch_prefix=payload.branch_prefix,
+        confidence_threshold=payload.confidence_threshold,
+        test_command_override=payload.test_command_override,
+        is_active=payload.is_active,
+    )
+    session.add(record)
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A project with this repo_url or service_name already exists",
+        ) from exc
+    await session.refresh(record)
+    return ProjectRead.model_validate(record)
+
+
+@router.get("/{project_id}", response_model=ProjectRead)
+async def get_project(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ProjectRead:
+    record = await session.get(Project, project_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found",
+        )
+    return ProjectRead.model_validate(record)
+
+
+@router.put("/{project_id}", response_model=ProjectRead)
+@router.patch("/{project_id}", response_model=ProjectRead)
+async def update_project(
+    project_id: UUID,
+    payload: ProjectUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ProjectRead:
+    record = await session.get(Project, project_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found",
+        )
+
+    await _verify_fk_targets(
+        session,
+        vcs_id=payload.vcs_integration_id
+        if "vcs_integration_id" in payload.model_fields_set
+        else None,
+        obs_id=payload.observability_integration_id
+        if "observability_integration_id" in payload.model_fields_set
+        else None,
+        llm_id=payload.llm_integration_id
+        if "llm_integration_id" in payload.model_fields_set
+        else None,
+        notif_id=payload.notification_integration_id
+        if "notification_integration_id" in payload.model_fields_set
+        else None,
+    )
+
+    for field in payload.model_fields_set:
+        setattr(record, field, getattr(payload, field))
+
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A project with this repo_url or service_name already exists",
+        ) from exc
+    await session.refresh(record)
+    return ProjectRead.model_validate(record)
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(
+    project_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await session.get(Project, project_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found",
+        )
+    await session.delete(record)
+    await session.commit()
+
+
+@router.get("/{project_id}/resolved-status", response_model=ProjectResolvedStatusRead)
+async def get_project_resolved_status(
+    project_id: UUID,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ProjectResolvedStatusRead:
+    record = await session.get(Project, project_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found",
+        )
+    settings: Settings = request.app.state.settings
+    try:
+        resolved = await resolve_project_config(
+            session, repo_url=record.repo_url, settings=settings
+        )
+    except ConfigResolutionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+
+    return ProjectResolvedStatusRead(
+        project_id=record.id,
+        repo_url=resolved.repo_url,
+        service_name=resolved.service_name,
+        default_branch=resolved.default_branch,
+        branch_prefix=resolved.branch_prefix,
+        confidence_threshold=resolved.confidence_threshold,
+        sources=resolved.sources,
+        vcs_configured=bool(resolved.vcs.token),
+        observability_configured=bool(
+            resolved.observability.api_url or resolved.observability.logs_url
+        ),
+        llm_configured=bool(
+            resolved.llm.provider
+            and (resolved.llm.api_key or resolved.llm.provider == "ollama")
+        ),
+        notification_configured=bool(resolved.notification.webhook_url),
+        vcs_provider=resolved.vcs.provider,
+        observability_provider=resolved.observability.provider,
+        llm_provider=resolved.llm.provider,
+        llm_fast_model=resolved.llm.fast_model,
+        llm_reasoning_model=resolved.llm.reasoning_model,
+        notification_provider=resolved.notification.provider,
+    )
