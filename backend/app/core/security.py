@@ -97,6 +97,22 @@ def is_masked(value: str | None) -> bool:
     return MASK_CHAR in value
 
 
+def is_masked_or_empty(value: str | None) -> bool:
+    """Return True when an update must retain the existing ciphertext."""
+    return not value or is_masked(value)
+
+
+def make_secret_hint(raw: str | None) -> str:
+    """Create a compact recognition hint without exposing the whole secret."""
+    if not raw:
+        return ""
+    if is_masked(raw):
+        return raw
+    if len(raw) <= 8:
+        return MASK_CHAR * 4
+    return f"{raw[:4]}{MASK_CHAR * 4}{raw[-4:]}"
+
+
 def mask_secret(raw: str | None) -> str:
     """Mask a secret while keeping a short prefix and suffix for recognition."""
     if not raw:

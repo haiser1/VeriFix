@@ -15,6 +15,9 @@ dependencies = [
     "tenacity>=8.5",
     "docker>=7.0",
     "cryptography>=42.0",
+    "langgraph>=0.2",
+    "langgraph-checkpoint-postgres>=2.0",
+    "psycopg[binary]>=3.2",
 ]
 
 [dependency-groups]
@@ -40,7 +43,7 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
     "integration: requires a running Docker daemon and the sandbox image",
-    "dod: end-to-end Phase 2 acceptance checks (network + Docker required)",
+    "dod: end-to-end Phase 2/3 acceptance checks (network + Docker required)",
 ]
 
 [tool.mypy]

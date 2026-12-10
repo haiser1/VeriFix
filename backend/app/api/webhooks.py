@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 from typing import Annotated, Any
@@ -22,11 +23,66 @@ from app.schemas import IngestResponse
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 
-def verify_webhook_secret(provided: str, config: ResolvedProjectConfig) -> bool:
-    """Constant-time webhook verification using the resolved hybrid secret."""
-    if not config.webhook_secret:
+def _extract_service_name(payload: dict[str, Any]) -> str | None:
+    """Best-effort extraction of service_name from Sentry/OTLP/custom payloads."""
+    for key in ("service_name", "service", "project"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    data = payload.get("data")
+    if isinstance(data, dict):
+        event = data.get("event")
+        if isinstance(event, dict):
+            for key in ("project", "server_name"):
+                val = event.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            tags = event.get("tags")
+            if isinstance(tags, list):
+                for item in tags:
+                    if (
+                        isinstance(item, (list, tuple))
+                        and len(item) == 2
+                        and item[0] == "service"
+                        and isinstance(item[1], str)
+                        and item[1].strip()
+                    ):
+                        return item[1].strip()
+
+    resource = payload.get("resource")
+    if isinstance(resource, dict):
+        attrs = resource.get("attributes")
+        if isinstance(attrs, dict):
+            val = attrs.get("service.name")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def verify_webhook_secret(
+    provided_api_key: str,
+    config: ResolvedProjectConfig,
+    *,
+    raw_body: bytes = b"",
+    provided_signature: str = "",
+) -> bool:
+    """Constant-time webhook verification via HMAC signature or X-API-Key."""
+    secret = config.observability.webhook_secret
+    if not secret:
         return True
-    return hmac.compare_digest(provided, config.webhook_secret)
+
+    if provided_signature:
+        sig = provided_signature.removeprefix("sha256=").strip()
+        expected = hmac.new(
+            secret.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig.lower(), expected.lower())
+
+    if provided_api_key:
+        return hmac.compare_digest(provided_api_key, secret)
+
+    return False
 
 
 @router.post(
@@ -40,15 +96,26 @@ async def ingest_webhook(
     payload: dict[str, Any],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     repo_url: Annotated[str | None, Query()] = None,
+    service_name: Annotated[str | None, Query()] = None,
     x_verifix_repo: Annotated[
         str | None, Header(alias="X-Verifix-Repo")
     ] = None,
+    x_verifix_service: Annotated[
+        str | None, Header(alias="X-Verifix-Service")
+    ] = None,
 ) -> JSONResponse:
     settings: Settings = request.app.state.settings
+    resolved_repo = x_verifix_repo or repo_url
+    resolved_service = (
+        x_verifix_service or service_name or _extract_service_name(payload)
+    )
 
     try:
         project_config = await resolve_project_config(
-            session, x_verifix_repo or repo_url, settings
+            session,
+            repo_url=resolved_repo,
+            settings=settings,
+            service_name=resolved_service,
         )
     except ConfigResolutionError as exc:
         raise HTTPException(
@@ -56,11 +123,23 @@ async def ingest_webhook(
             detail=str(exc),
         ) from exc
 
-    provided = request.headers.get("x-api-key", "")
-    if not verify_webhook_secret(provided, project_config):
+    raw_body = await request.body()
+    provided_key = request.headers.get("x-api-key", "")
+    provided_sig = (
+        request.headers.get("sentry-hook-signature")
+        or request.headers.get("x-verifix-signature")
+        or request.headers.get("x-hub-signature-256")
+        or ""
+    )
+    if not verify_webhook_secret(
+        provided_key,
+        project_config,
+        raw_body=raw_body,
+        provided_signature=provided_sig,
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid webhook API key",
+            detail="Invalid webhook API key or signature",
         )
 
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")

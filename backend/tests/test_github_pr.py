@@ -244,6 +244,8 @@ def test_build_pr_body_contains_audit_context() -> None:
     assert "Promo code is omitted" in body
     assert "app/billing.py" in body
     assert "Draft reasons" in body
+    assert "heuristic policy signal" in body
+    assert "not a calibrated probability" in body
     assert "Human review is required" in body
 
 
@@ -252,6 +254,8 @@ async def test_create_incident_pr_uses_draft_policy() -> None:
     payloads: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
         payloads.append(json.loads(request.content))
         return httpx.Response(
             201,
@@ -272,6 +276,56 @@ async def test_create_incident_pr_uses_draft_policy() -> None:
     assert payloads[0]["draft"] is True
     assert payloads[0]["base"] == "main"
     assert result.head_branch == "fix/sre-copilot-incident"
+
+
+@pytest.mark.asyncio
+async def test_create_incident_pr_reuses_existing_open_pr() -> None:
+    methods: list[str] = []
+    updated: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "GET":
+            assert request.url.path == "/repos/owner/repo/pulls"
+            assert request.url.params["head"] == "owner:fix/sre-copilot-incident"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 9,
+                        "html_url": "https://github.com/owner/repo/pull/9",
+                        "draft": False,
+                        "head": {"ref": "fix/sre-copilot-incident"},
+                        "base": {"ref": "main"},
+                    }
+                ],
+            )
+        assert request.method == "PATCH"
+        updated.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "number": 9,
+                "html_url": "https://github.com/owner/repo/pull/9",
+                "draft": False,
+            },
+        )
+
+    settings = Settings(github_token="test-token", pr_confidence_threshold=0.85)
+    client, http = _client(settings, handler)
+    try:
+        result = await client.create_incident_pr(
+            REPO_URL,
+            "fix/sre-copilot-incident",
+            _context(confidence=0.4),
+        )
+    finally:
+        await http.aclose()
+
+    assert methods == ["GET", "PATCH"]
+    assert result.number == 9
+    assert result.head_branch == "fix/sre-copilot-incident"
+    assert "incident-abc12345" in updated["body"]
 
 
 def test_parse_repo_slug() -> None:

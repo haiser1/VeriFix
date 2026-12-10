@@ -1,355 +1,684 @@
-"""Hybrid integration configuration API with masked secret responses."""
+"""CRUD API & connection testers for normalized integration spokes."""
 
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any, Literal, cast
-from urllib.parse import urlsplit
+from typing import Annotated, Literal
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import Settings
-from app.core.config_resolver import (
-    ConfigResolutionError,
-    ResolvedProjectConfig,
-    resolve_integration_record,
-    resolve_project_config,
+from app.core.repo import RepoUrlError, normalize_repo_slug
+from app.core.security import (
+    SecretDecryptionError,
+    decrypt_secret,
+    encrypt_secret,
+    is_masked_or_empty,
+    make_secret_hint,
 )
-from app.core.security import encrypt_secret, is_masked, mask_secret
 from app.db import get_db_session
-from app.models import ProjectIntegration
-from app.schemas import (
-    IntegrationCreate,
-    IntegrationRead,
-    IntegrationTestRequest,
-    IntegrationTestResponse,
-    IntegrationUpdate,
+from app.models import (
+    LlmIntegration,
+    NotificationIntegration,
+    ObservabilityIntegration,
+    VcsIntegration,
+    utcnow,
 )
-from app.tools.github_pr import GitHubError, parse_repo_slug
+from app.schemas import (
+    IntegrationTestResponse,
+    LlmIntegrationCreate,
+    LlmIntegrationRead,
+    LlmIntegrationUpdate,
+    NotificationIntegrationCreate,
+    NotificationIntegrationRead,
+    NotificationIntegrationUpdate,
+    ObservabilityIntegrationCreate,
+    ObservabilityIntegrationRead,
+    ObservabilityIntegrationUpdate,
+    VcsIntegrationCreate,
+    VcsIntegrationRead,
+    VcsIntegrationUpdate,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
-_SECRET_COLUMNS = {
-    "github_token": "encrypted_github_token",
-    "observability_token": "encrypted_observability_token",
-    "webhook_secret": "encrypted_webhook_secret",
-    "llm_api_key": "encrypted_llm_api_key",
-}
+IntegrationCategory = Literal["vcs", "observability", "llm", "notifications"]
 
 
-def _masked(value: str | None) -> str | None:
-    return mask_secret(value) if value else None
+def _encrypt_pair(raw: str | None) -> tuple[str | None, str | None]:
+    if not raw:
+        return None, None
+    return encrypt_secret(raw), make_secret_hint(raw) or None
 
 
-def _encrypt_new(value: str | None) -> str | None:
-    if not value or is_masked(value):
-        return None
-    return encrypt_secret(value)
+def _update_secret_pair(
+    new_value: str | None,
+    current_encrypted: str | None,
+    current_hint: str | None,
+) -> tuple[str | None, str | None]:
+    """Retain stored ciphertext and hint when update value is masked or empty."""
+    if is_masked_or_empty(new_value):
+        return current_encrypted, current_hint
+    assert new_value is not None
+    return encrypt_secret(new_value), make_secret_hint(new_value) or None
 
 
-def _encrypt_update(value: str | None, current: str | None) -> str | None:
-    """Retain the stored ciphertext when the client sends a mask or empty value."""
-    if value is None or value == "" or is_masked(value):
-        return current
-    return encrypt_secret(value)
-
-
-def _provider(value: str) -> Literal["sentry", "otel"]:
-    return cast(Literal["sentry", "otel"], value if value in {"sentry", "otel"} else "sentry")
-
-
-def _to_read(record: ProjectIntegration, settings: Settings) -> IntegrationRead:
-    resolved = resolve_integration_record(record, settings)
-    return IntegrationRead(
-        id=record.id,
-        name=record.name,
-        repo_url=record.repo_url,
-        default_branch=resolved.default_branch,
-        is_active=record.is_active,
-        github_token=_masked(resolved.github_token),
-        observability_provider=_provider(resolved.observability_provider),
-        observability_api_url=resolved.observability_api_url,
-        observability_token=_masked(resolved.observability_token),
-        webhook_secret=_masked(resolved.webhook_secret),
-        llm_provider=resolved.llm_provider,
-        llm_model=resolved.llm_model,
-        llm_api_key=_masked(resolved.llm_api_key),
-        sources=resolved.sources,
-    )
-
-
-def _to_read_or_500(record: ProjectIntegration, settings: Settings) -> IntegrationRead:
+def _decrypt_for_test(ciphertext: str | None) -> str:
+    if not ciphertext:
+        return ""
     try:
-        return _to_read(record, settings)
-    except ConfigResolutionError as exc:
-        logger.error("Integration secret decryption failed: %s", exc)
+        return decrypt_secret(ciphertext)
+    except SecretDecryptionError as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Integration secrets could not be decrypted",
+            detail="Stored integration secret could not be decrypted",
         ) from exc
 
 
-@router.get("", response_model=list[IntegrationRead])
-async def list_integrations(
-    request: Request,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[IntegrationRead]:
-    settings: Settings = request.app.state.settings
-    result = await session.execute(
-        select(ProjectIntegration)
-        .where(ProjectIntegration.is_active.is_(True))
-        .order_by(ProjectIntegration.created_at.asc(), ProjectIntegration.id.asc())
+def _obs_read(record: ObservabilityIntegration) -> ObservabilityIntegrationRead:
+    return ObservabilityIntegrationRead(
+        id=record.id,
+        name=record.name,
+        provider=record.provider,
+        api_url=record.api_url,
+        logs_url=record.logs_url,
+        org_slug=record.org_slug,
+        token_hint=record.token_hint,
+        has_webhook_secret=bool(record.encrypted_webhook_secret),
+        last_tested_at=record.last_tested_at,
+        last_test_status=record.last_test_status,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
     )
-    return [
-        _to_read_or_500(record, settings) for record in result.scalars().all()
-    ]
 
 
-@router.post("", response_model=IntegrationRead, status_code=status.HTTP_201_CREATED)
-async def create_integration(
-    payload: IntegrationCreate,
-    request: Request,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> IntegrationRead:
-    settings: Settings = request.app.state.settings
-    record = ProjectIntegration(
-        name=payload.name,
-        repo_url=payload.repo_url,
-        default_branch=payload.default_branch,
-        is_active=payload.is_active,
-        encrypted_github_token=_encrypt_new(payload.github_token),
-        observability_provider=payload.observability_provider,
-        observability_api_url=payload.observability_api_url or None,
-        encrypted_observability_token=_encrypt_new(payload.observability_token),
-        encrypted_webhook_secret=_encrypt_new(payload.webhook_secret),
-        llm_provider=payload.llm_provider or None,
-        llm_model=payload.llm_model or None,
-        encrypted_llm_api_key=_encrypt_new(payload.llm_api_key),
-    )
-    session.add(record)
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An integration for this repository already exists",
-        ) from exc
-    await session.refresh(record)
-    return _to_read_or_500(record, settings)
-
-
-@router.put("/{integration_id}", response_model=IntegrationRead)
-async def update_integration(
-    integration_id: UUID,
-    payload: IntegrationUpdate,
-    request: Request,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> IntegrationRead:
-    settings: Settings = request.app.state.settings
-    record = await session.get(ProjectIntegration, integration_id)
+async def _get_or_404[T](
+    session: AsyncSession, model: type[T], item_id: UUID, label: str
+) -> T:
+    record = await session.get(model, item_id)
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Integration not found",
+            detail=f"{label} not found",
         )
-
-    data: dict[str, Any] = payload.model_dump(exclude_unset=True)
-    for field in (
-        "name",
-        "repo_url",
-        "default_branch",
-        "is_active",
-        "observability_provider",
-        "observability_api_url",
-        "llm_provider",
-        "llm_model",
-    ):
-        if field in data and data[field] is not None:
-            value = data[field]
-            if field in {"observability_api_url", "llm_provider", "llm_model"}:
-                value = value or None
-            setattr(record, field, value)
-
-    for field, column in _SECRET_COLUMNS.items():
-        if field in data:
-            setattr(
-                record,
-                column,
-                _encrypt_update(data[field], getattr(record, column)),
-            )
-
-    try:
-        await session.commit()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An integration for this repository already exists",
-        ) from exc
-    await session.refresh(record)
-    return _to_read_or_500(record, settings)
+    return record
 
 
-@router.post("/test", response_model=IntegrationTestResponse)
-async def test_integration(
-    payload: IntegrationTestRequest,
-    request: Request,
+# ---------------------------------------------------------------------------
+# VCS Integrations (/api/v1/integrations/vcs)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/vcs", response_model=list[VcsIntegrationRead])
+async def list_vcs_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[VcsIntegrationRead]:
+    result = await session.execute(
+        select(VcsIntegration).order_by(VcsIntegration.created_at.asc())
+    )
+    return [VcsIntegrationRead.model_validate(item) for item in result.scalars()]
+
+
+@router.post(
+    "/vcs",
+    response_model=VcsIntegrationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_vcs_integration(
+    payload: VcsIntegrationCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> VcsIntegrationRead:
+    encrypted_token, token_hint = _encrypt_pair(payload.token)
+    record = VcsIntegration(
+        name=payload.name,
+        provider=payload.provider,
+        api_url=payload.api_url,
+        encrypted_token=encrypted_token,
+        token_hint=token_hint,
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return VcsIntegrationRead.model_validate(record)
+
+
+@router.get("/vcs/{integration_id}", response_model=VcsIntegrationRead)
+async def get_vcs_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> VcsIntegrationRead:
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    return VcsIntegrationRead.model_validate(record)
+
+
+@router.put("/vcs/{integration_id}", response_model=VcsIntegrationRead)
+@router.patch("/vcs/{integration_id}", response_model=VcsIntegrationRead)
+async def update_vcs_integration(
+    integration_id: UUID,
+    payload: VcsIntegrationUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> VcsIntegrationRead:
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    if payload.name is not None:
+        record.name = payload.name
+    if payload.provider is not None:
+        record.provider = payload.provider
+    if payload.api_url is not None:
+        record.api_url = payload.api_url
+    if "token" in payload.model_fields_set:
+        record.encrypted_token, record.token_hint = _update_secret_pair(
+            payload.token, record.encrypted_token, record.token_hint
+        )
+    await session.commit()
+    await session.refresh(record)
+    return VcsIntegrationRead.model_validate(record)
+
+
+@router.delete("/vcs/{integration_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_vcs_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    await session.delete(record)
+    await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Observability Integrations (/api/v1/integrations/observability)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/observability", response_model=list[ObservabilityIntegrationRead])
+async def list_observability_integrations(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[ObservabilityIntegrationRead]:
+    result = await session.execute(
+        select(ObservabilityIntegration).order_by(
+            ObservabilityIntegration.created_at.asc()
+        )
+    )
+    return [_obs_read(item) for item in result.scalars()]
+
+
+@router.post(
+    "/observability",
+    response_model=ObservabilityIntegrationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_observability_integration(
+    payload: ObservabilityIntegrationCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ObservabilityIntegrationRead:
+    encrypted_token, token_hint = _encrypt_pair(payload.api_token)
+    encrypted_webhook, _ = _encrypt_pair(payload.webhook_secret)
+    record = ObservabilityIntegration(
+        name=payload.name,
+        provider=payload.provider,
+        api_url=payload.api_url or None,
+        logs_url=payload.logs_url or None,
+        org_slug=payload.org_slug or None,
+        encrypted_api_token=encrypted_token,
+        token_hint=token_hint,
+        encrypted_webhook_secret=encrypted_webhook,
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return _obs_read(record)
+
+
+@router.get(
+    "/observability/{integration_id}",
+    response_model=ObservabilityIntegrationRead,
+)
+async def get_observability_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ObservabilityIntegrationRead:
+    record = await _get_or_404(
+        session, ObservabilityIntegration, integration_id, "Observability integration"
+    )
+    return _obs_read(record)
+
+
+@router.put(
+    "/observability/{integration_id}",
+    response_model=ObservabilityIntegrationRead,
+)
+@router.patch(
+    "/observability/{integration_id}",
+    response_model=ObservabilityIntegrationRead,
+)
+async def update_observability_integration(
+    integration_id: UUID,
+    payload: ObservabilityIntegrationUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ObservabilityIntegrationRead:
+    record = await _get_or_404(
+        session, ObservabilityIntegration, integration_id, "Observability integration"
+    )
+    if payload.name is not None:
+        record.name = payload.name
+    if payload.provider is not None:
+        record.provider = payload.provider
+    if "api_url" in payload.model_fields_set:
+        record.api_url = payload.api_url or None
+    if "logs_url" in payload.model_fields_set:
+        record.logs_url = payload.logs_url or None
+    if "org_slug" in payload.model_fields_set:
+        record.org_slug = payload.org_slug or None
+    if "api_token" in payload.model_fields_set:
+        record.encrypted_api_token, record.token_hint = _update_secret_pair(
+            payload.api_token, record.encrypted_api_token, record.token_hint
+        )
+    if "webhook_secret" in payload.model_fields_set:
+        record.encrypted_webhook_secret, _ = _update_secret_pair(
+            payload.webhook_secret, record.encrypted_webhook_secret, None
+        )
+    await session.commit()
+    await session.refresh(record)
+    return _obs_read(record)
+
+
+@router.delete(
+    "/observability/{integration_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_observability_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await _get_or_404(
+        session, ObservabilityIntegration, integration_id, "Observability integration"
+    )
+    await session.delete(record)
+    await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# LLM Integrations (/api/v1/integrations/llm)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/llm", response_model=list[LlmIntegrationRead])
+async def list_llm_integrations(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[LlmIntegrationRead]:
+    result = await session.execute(
+        select(LlmIntegration).order_by(LlmIntegration.created_at.asc())
+    )
+    return [LlmIntegrationRead.model_validate(item) for item in result.scalars()]
+
+
+@router.post(
+    "/llm",
+    response_model=LlmIntegrationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_llm_integration(
+    payload: LlmIntegrationCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> LlmIntegrationRead:
+    encrypted_key, api_key_hint = _encrypt_pair(payload.api_key)
+    record = LlmIntegration(
+        name=payload.name,
+        provider=payload.provider.strip().lower(),
+        base_url=payload.base_url or None,
+        fast_model=payload.fast_model,
+        reasoning_model=payload.reasoning_model,
+        encrypted_api_key=encrypted_key,
+        api_key_hint=api_key_hint,
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return LlmIntegrationRead.model_validate(record)
+
+
+@router.get("/llm/{integration_id}", response_model=LlmIntegrationRead)
+async def get_llm_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> LlmIntegrationRead:
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    return LlmIntegrationRead.model_validate(record)
+
+
+@router.put("/llm/{integration_id}", response_model=LlmIntegrationRead)
+@router.patch("/llm/{integration_id}", response_model=LlmIntegrationRead)
+async def update_llm_integration(
+    integration_id: UUID,
+    payload: LlmIntegrationUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> LlmIntegrationRead:
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    if payload.name is not None:
+        record.name = payload.name
+    if payload.provider is not None:
+        record.provider = payload.provider.strip().lower()
+    if "base_url" in payload.model_fields_set:
+        record.base_url = payload.base_url or None
+    if payload.fast_model is not None:
+        record.fast_model = payload.fast_model
+    if payload.reasoning_model is not None:
+        record.reasoning_model = payload.reasoning_model
+    if "api_key" in payload.model_fields_set:
+        record.encrypted_api_key, record.api_key_hint = _update_secret_pair(
+            payload.api_key, record.encrypted_api_key, record.api_key_hint
+        )
+    await session.commit()
+    await session.refresh(record)
+    return LlmIntegrationRead.model_validate(record)
+
+
+@router.delete("/llm/{integration_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_llm_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    await session.delete(record)
+    await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Notification Integrations (/api/v1/integrations/notifications)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/notifications", response_model=list[NotificationIntegrationRead])
+async def list_notification_integrations(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[NotificationIntegrationRead]:
+    result = await session.execute(
+        select(NotificationIntegration).order_by(
+            NotificationIntegration.created_at.asc()
+        )
+    )
+    return [
+        NotificationIntegrationRead.model_validate(item) for item in result.scalars()
+    ]
+
+
+@router.post(
+    "/notifications",
+    response_model=NotificationIntegrationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_notification_integration(
+    payload: NotificationIntegrationCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> NotificationIntegrationRead:
+    encrypted_url, webhook_hint = _encrypt_pair(payload.webhook_url)
+    record = NotificationIntegration(
+        name=payload.name,
+        provider=payload.provider,
+        encrypted_webhook_url=encrypted_url or "",
+        webhook_hint=webhook_hint,
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return NotificationIntegrationRead.model_validate(record)
+
+
+@router.get(
+    "/notifications/{integration_id}",
+    response_model=NotificationIntegrationRead,
+)
+async def get_notification_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> NotificationIntegrationRead:
+    record = await _get_or_404(
+        session, NotificationIntegration, integration_id, "Notification integration"
+    )
+    return NotificationIntegrationRead.model_validate(record)
+
+
+@router.put(
+    "/notifications/{integration_id}",
+    response_model=NotificationIntegrationRead,
+)
+@router.patch(
+    "/notifications/{integration_id}",
+    response_model=NotificationIntegrationRead,
+)
+async def update_notification_integration(
+    integration_id: UUID,
+    payload: NotificationIntegrationUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> NotificationIntegrationRead:
+    record = await _get_or_404(
+        session, NotificationIntegration, integration_id, "Notification integration"
+    )
+    if payload.name is not None:
+        record.name = payload.name
+    if payload.provider is not None:
+        record.provider = payload.provider
+    if "webhook_url" in payload.model_fields_set:
+        encrypted_url, webhook_hint = _update_secret_pair(
+            payload.webhook_url, record.encrypted_webhook_url, record.webhook_hint
+        )
+        record.encrypted_webhook_url = encrypted_url or ""
+        record.webhook_hint = webhook_hint
+    await session.commit()
+    await session.refresh(record)
+    return NotificationIntegrationRead.model_validate(record)
+
+
+@router.delete(
+    "/notifications/{integration_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_notification_integration(
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await _get_or_404(
+        session, NotificationIntegration, integration_id, "Notification integration"
+    )
+    await session.delete(record)
+    await session.commit()
+
+
+# ---------------------------------------------------------------------------
+# Connection Tester (/api/v1/integrations/{category}/{id}/test)
+# ---------------------------------------------------------------------------
+
+
+_LLM_DEFAULT_BASES = {
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "ollama": "http://localhost:11434/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "anthropic": "https://api.anthropic.com/v1",
+}
+
+
+@router.post(
+    "/{category}/{integration_id}/test",
+    response_model=IntegrationTestResponse,
+)
+async def test_integration_connection(
+    category: IntegrationCategory,
+    integration_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    repo_url: Annotated[str | None, Query()] = None,
 ) -> IntegrationTestResponse:
-    settings: Settings = request.app.state.settings
-    if payload.integration_id is not None:
-        record = await session.get(ProjectIntegration, payload.integration_id)
-        if record is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Integration not found",
-            )
-        try:
-            config = resolve_integration_record(record, settings)
-        except ConfigResolutionError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Integration secrets could not be decrypted",
-            ) from exc
-    else:
-        try:
-            config = await resolve_project_config(
-                session, payload.repo_url, settings
-            )
-        except ConfigResolutionError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=str(exc),
-            ) from exc
-
-    github_token = _override_secret(payload.github_token, config.github_token)
-    observability_url = (
-        payload.observability_api_url or config.observability_api_url
-    )
-    observability_token = _override_secret(
-        payload.observability_token, config.observability_token
-    )
-
-    async with _make_http_client() as client:
-        github_ok, github_code, github_message = await _check_github(
-            client, settings, config, github_token
+    now = utcnow()
+    if category == "vcs":
+        record = await _get_or_404(
+            session, VcsIntegration, integration_id, "VCS integration"
         )
-        observability_ok, observability_code, observability_message = (
-            await _check_observability(client, observability_url, observability_token)
+        token = _decrypt_for_test(record.encrypted_token)
+        ok, status_code, message = await _test_vcs(
+            record.api_url, token, repo_url=repo_url
+        )
+        record.last_tested_at = now
+        record.last_test_status = "ok" if ok else "error"
+        await session.commit()
+        return IntegrationTestResponse(
+            category=category,
+            integration_id=integration_id,
+            ok=ok,
+            status_code=status_code,
+            message=message,
+            last_tested_at=record.last_tested_at,
+            last_test_status=record.last_test_status,
         )
 
+    if category == "observability":
+        obs_record = await _get_or_404(
+            session,
+            ObservabilityIntegration,
+            integration_id,
+            "Observability integration",
+        )
+        token = _decrypt_for_test(obs_record.encrypted_api_token)
+        ok, status_code, message = await _test_observability(
+            obs_record.api_url, obs_record.logs_url, token
+        )
+        obs_record.last_tested_at = now
+        obs_record.last_test_status = "ok" if ok else "error"
+        await session.commit()
+        return IntegrationTestResponse(
+            category=category,
+            integration_id=integration_id,
+            ok=ok,
+            status_code=status_code,
+            message=message,
+            last_tested_at=obs_record.last_tested_at,
+            last_test_status=obs_record.last_test_status,
+        )
+
+    if category == "llm":
+        llm_record = await _get_or_404(
+            session, LlmIntegration, integration_id, "LLM integration"
+        )
+        api_key = _decrypt_for_test(llm_record.encrypted_api_key)
+        ok, status_code, message = await _test_llm(
+            llm_record.provider, llm_record.base_url, api_key
+        )
+        llm_record.last_tested_at = now
+        llm_record.last_test_status = "ok" if ok else "error"
+        await session.commit()
+        return IntegrationTestResponse(
+            category=category,
+            integration_id=integration_id,
+            ok=ok,
+            status_code=status_code,
+            message=message,
+            last_tested_at=llm_record.last_tested_at,
+            last_test_status=llm_record.last_test_status,
+        )
+
+    notif_record = await _get_or_404(
+        session, NotificationIntegration, integration_id, "Notification integration"
+    )
+    webhook_url = _decrypt_for_test(notif_record.encrypted_webhook_url)
+    ok, status_code, message = await _test_notification(webhook_url)
     return IntegrationTestResponse(
-        repo_url=config.repo_url or None,
-        github_ok=github_ok,
-        github_status_code=github_code,
-        github_message=github_message,
-        observability_ok=observability_ok,
-        observability_status_code=observability_code,
-        observability_message=observability_message,
-        sources=config.sources,
+        category=category,
+        integration_id=integration_id,
+        ok=ok,
+        status_code=status_code,
+        message=message,
+        last_tested_at=now,
+        last_test_status="ok" if ok else "error",
     )
 
 
-def _override_secret(value: str | None, fallback: str | None) -> str | None:
-    if value and not is_masked(value):
-        return value
-    return fallback
-
-
-def _make_http_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0),
-        follow_redirects=False,
-    )
-
-
-async def _check_github(
-    client: httpx.AsyncClient,
-    settings: Settings,
-    config: ResolvedProjectConfig,
-    token: str | None,
+async def _test_vcs(
+    api_url: str, token: str, *, repo_url: str | None = None
 ) -> tuple[bool, int | None, str]:
-    if not config.repo_url:
-        return False, None, "No repository configured"
-    try:
-        owner, repo = parse_repo_slug(config.repo_url)
-    except GitHubError as exc:
-        return False, None, str(exc)
-
+    if not token:
+        return False, None, "VCS token is missing"
+    endpoint = "/user"
+    if repo_url:
+        try:
+            slug = normalize_repo_slug(repo_url)
+        except RepoUrlError as exc:
+            return False, None, str(exc)
+        endpoint = f"/repos/{slug}"
+    url = f"{api_url.rstrip('/')}{endpoint}"
     headers = {
+        "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "VeriFix-Copilot",
     }
+    return await _probe("GET", url, headers=headers)
+
+
+async def _test_observability(
+    api_url: str | None, logs_url: str | None, token: str
+) -> tuple[bool, int | None, str]:
+    headers = {"Accept": "application/json", "User-Agent": "VeriFix-Copilot"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if api_url:
+        target = f"{api_url.rstrip('/')}/api/0/"
+        return await _probe("GET", target, headers=headers)
+    if logs_url:
+        return await _probe("GET", logs_url.rstrip("/"), headers=headers)
+    return False, None, "Observability api_url or logs_url is required"
 
-    url = f"{settings.github_api_url.rstrip('/')}/repos/{owner}/{repo}"
-    try:
-        response = await client.get(url, headers=headers)
-    except httpx.HTTPError as exc:
-        return False, None, f"GitHub request failed: {exc}"
 
-    if response.status_code == 200:
-        return True, response.status_code, "GitHub repository access verified"
-    if response.status_code in {401, 403}:
-        return (
-            False,
-            response.status_code,
-            "GitHub token is invalid or lacks repository access",
-        )
-    if response.status_code == 404:
-        return (
-            False,
-            response.status_code,
-            "Repository not found or token lacks access",
-        )
-    return (
-        False,
-        response.status_code,
-        f"GitHub returned HTTP {response.status_code}",
+async def _test_llm(
+    provider: str, base_url: str | None, api_key: str
+) -> tuple[bool, int | None, str]:
+    norm_provider = (provider or "").strip().lower()
+    if norm_provider != "ollama" and not api_key:
+        return False, None, "LLM API key is missing"
+    effective_base = (base_url or _LLM_DEFAULT_BASES.get(norm_provider, "")).rstrip("/")
+    if not effective_base:
+        return False, None, f"Base URL is required for provider '{provider}'"
+
+    url = f"{effective_base}/models"
+    headers: dict[str, str] = {"User-Agent": "VeriFix-Copilot"}
+    if norm_provider == "gemini":
+        headers["x-goog-api-key"] = api_key
+    elif norm_provider == "anthropic":
+        headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    return await _probe("GET", url, headers=headers)
+
+
+async def _test_notification(webhook_url: str) -> tuple[bool, int | None, str]:
+    if not webhook_url:
+        return False, None, "Notification webhook URL is missing"
+    return await _probe(
+        "POST",
+        webhook_url,
+        json_body={"text": "VeriFix integration test: connection OK"},
     )
 
 
-async def _check_observability(
-    client: httpx.AsyncClient,
-    url: str | None,
-    token: str | None,
-) -> tuple[bool | None, int | None, str]:
-    if not url:
-        return None, None, "No observability endpoint configured"
-
-    parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return False, None, "Observability URL must be an absolute http(s) URL"
-
-    headers = {"User-Agent": "VeriFix-Copilot"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
+async def _probe(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, str] | None = None,
+) -> tuple[bool, int | None, str]:
     try:
-        response = await client.get(url, headers=headers)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            response = await client.request(
+                method, url, headers=headers, json=json_body
+            )
     except httpx.HTTPError as exc:
-        return False, None, f"Observability request failed: {exc}"
+        return False, None, f"Connection failed: {exc}"
 
-    if response.status_code < 400:
-        return True, response.status_code, "Observability endpoint reachable"
-    if response.status_code in {401, 403}:
-        return (
-            False,
-            response.status_code,
-            "Observability credentials were rejected",
-        )
-    return (
-        False,
-        response.status_code,
-        f"Observability returned HTTP {response.status_code}",
-    )
+    ok = 200 <= response.status_code < 300
+    msg = "Connection successful" if ok else f"HTTP {response.status_code}"
+    return ok, response.status_code, msg

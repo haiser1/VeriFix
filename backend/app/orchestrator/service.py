@@ -1,0 +1,477 @@
+"""Run the remediation graph for one persisted incident."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import func, select, update
+
+from app.agents.common import AgentServices
+from app.agents.llm import LLMClient, build_llm
+from app.config import LLMRuntime, Settings
+from app.core.config_resolver import ResolvedProjectConfig, resolve_project_config
+from app.db import SessionFactory
+from app.models import Incident, RemediationRun, utcnow
+from app.orchestrator.checkpointer import incident_state_serde
+from app.orchestrator.events import DurableEventPublisher
+from app.orchestrator.graph import build_graph
+from app.orchestrator.state import IncidentState, TraceEventType, make_event
+from app.sandbox.runner import SandboxRunner
+from app.tools.git_ops import GitError, GitOps
+
+logger = logging.getLogger(__name__)
+
+LLMFactory = Callable[[LLMRuntime, ResolvedProjectConfig], LLMClient]
+_LOCK_PREFIX = "verifix:remediation:"
+ACTIVE_RUN_STATUSES = frozenset(
+    {
+        "queued",
+        "running",
+        "triaging",
+        "reproducing",
+        "patching",
+        "verifying",
+    }
+)
+TERMINAL_RUN_STATUSES = frozenset(
+    {"awaiting_approval", "resolved", "escalated", "failed", "interrupted"}
+)
+
+
+@dataclass(frozen=True)
+class RemediationResult:
+    incident_id: str
+    status: str
+    run_id: str = ""
+    attempt_count: int = 0
+    confidence_score: float = 0.0
+    pr_url: str | None = None
+    failure_reason: str = ""
+
+
+class RemediationService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        session_factory: SessionFactory,
+        redis: Any | None,
+        checkpointer: Any | None = None,
+        sandbox_runner: SandboxRunner | None = None,
+        llm_factory: LLMFactory = build_llm,
+    ) -> None:
+        self._settings = settings
+        self._session_factory = session_factory
+        self._redis = redis
+        self._checkpointer = checkpointer or InMemorySaver(
+            serde=incident_state_serde()
+        )
+        self._sandbox = sandbox_runner or SandboxRunner(settings)
+        self._owns_sandbox = sandbox_runner is None
+        self._llm_factory = llm_factory
+        self._publisher = DurableEventPublisher(redis, session_factory)
+
+    def close(self) -> None:
+        if self._owns_sandbox:
+            self._sandbox.close()
+
+    async def enqueue(self, incident_id: str) -> str | None:
+        """Create a durable run unless another run is still active."""
+        async with self._session_factory() as session:
+            incident = await session.get(Incident, incident_id)
+            if incident is None:
+                return None
+            active = await session.scalar(
+                select(RemediationRun)
+                .where(
+                    RemediationRun.incident_id == incident_id,
+                    RemediationRun.status.in_(ACTIVE_RUN_STATUSES),
+                )
+                .order_by(RemediationRun.created_at.desc())
+                .limit(1)
+            )
+            if active is not None:
+                return active.run_id
+            run = _new_run(incident_id)
+            session.add(run)
+            incident.last_run_id = run.run_id
+            await session.commit()
+            return run.run_id
+
+    async def run(self, incident_id: str, run_id: str | None = None) -> RemediationResult:
+        if run_id is None:
+            run_id = await self.enqueue(incident_id)
+            if run_id is None:
+                return RemediationResult(
+                    incident_id=incident_id,
+                    status="not_found",
+                    failure_reason="Incident not found",
+                )
+        lock_key = f"{_LOCK_PREFIX}{incident_id}"
+        lock_acquired = False
+        if self._redis is not None:
+            try:
+                lock_acquired = bool(
+                    await self._redis.set(lock_key, run_id, nx=True, ex=3600)
+                )
+            except Exception as exc:  # noqa: BLE001 - Redis is not the source of truth
+                logger.warning("Remediation lock unavailable: %s", exc)
+                lock_acquired = True
+            if not lock_acquired:
+                return RemediationResult(
+                    incident_id=incident_id,
+                    run_id=run_id,
+                    status="busy",
+                    failure_reason="Remediation is already running",
+                )
+        try:
+            return await self._run_locked(incident_id, run_id)
+        finally:
+            if lock_acquired and self._redis is not None:
+                try:
+                    await self._redis.delete(lock_key)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not release remediation lock: %s", exc)
+
+    async def _run_locked(self, incident_id: str, run_id: str) -> RemediationResult:
+        incident, run = await self._load_records(incident_id, run_id)
+        if incident is None:
+            return RemediationResult(
+                incident_id=incident_id,
+                run_id=run_id,
+                status="not_found",
+                failure_reason="Incident not found",
+            )
+        if run is None:
+            return RemediationResult(
+                incident_id=incident_id,
+                run_id=run_id,
+                status="not_found",
+                failure_reason="Remediation run not found",
+            )
+
+        config: ResolvedProjectConfig | None = None
+        try:
+            async with self._session_factory() as session:
+                config = await resolve_project_config(
+                    session, incident.repo_url, self._settings
+                )
+            await self._set_status(incident_id, "triaging", run_id=run_id)
+            llm = self._llm_factory(
+                LLMRuntime.from_settings(self._settings), config
+            )
+            await self._publish(
+                incident_id,
+                run_id,
+                "orchestrator",
+                "status",
+                "Remediation graph started",
+            )
+            git = GitOps(self._settings)
+            clone_name = f"incident-{incident_id[:12]}-{uuid4().hex[:6]}"
+            info = await git.clone(
+                config.repo_url or incident.repo_url,
+                clone_name,
+                base_commit=incident.base_commit,
+                config=config,
+            )
+            services = AgentServices(
+                settings=self._settings,
+                config=config,
+                llm=llm,
+                publisher=self._publisher,
+                git=git,
+                sandbox=self._sandbox,
+            )
+            initial_state = _initial_state(incident, info.path, run_id)
+            graph = build_graph(services, checkpointer=self._checkpointer)
+            run_config = {
+                "configurable": {
+                    "thread_id": run.thread_id,
+                }
+            }
+            try:
+                async for node_update in graph.astream(
+                    initial_state,
+                    config=run_config,
+                    stream_mode="updates",
+                ):
+                    await self._persist_update(incident_id, run_id, node_update)
+                snapshot = await graph.aget_state(run_config)
+                values = snapshot.values if isinstance(snapshot.values, dict) else {}
+                status = str(values.get("status") or "escalated")
+                await self._finish_run(
+                    incident_id=incident_id,
+                    run_id=run_id,
+                    status=status,
+                    attempt_count=int(values.get("attempt_count", 0)),
+                    confidence_score=float(values.get("confidence_score", 0.0)),
+                    pr_url=values.get("pr_url"),
+                    branch_name=values.get("branch_name"),
+                    failure_reason=str(values.get("failure_reason", "")),
+                )
+                return RemediationResult(
+                    incident_id=incident_id,
+                    run_id=run_id,
+                    status=status,
+                    attempt_count=int(values.get("attempt_count", 0)),
+                    confidence_score=float(values.get("confidence_score", 0.0)),
+                    pr_url=values.get("pr_url"),
+                    failure_reason=str(values.get("failure_reason", "")),
+                )
+            finally:
+                await llm.aclose()
+        except GitError as exc:
+            return await self._fail(
+                incident_id, run_id, f"Repository preparation failed: {exc}"
+            )
+        except Exception as exc:  # noqa: BLE001 - background jobs must not crash the app
+            logger.exception("Remediation failed for incident %s", incident_id)
+            return await self._fail(
+                incident_id, run_id, f"Remediation failed: {exc}"
+            )
+
+    async def _load_records(
+        self, incident_id: str, run_id: str
+    ) -> tuple[Incident | None, RemediationRun | None]:
+        async with self._session_factory() as session:
+            incident = await session.get(Incident, incident_id)
+            run = await session.get(RemediationRun, run_id)
+            return incident, run
+
+    async def _persist_update(
+        self, incident_id: str, run_id: str, update_payload: Any
+    ) -> None:
+        if not isinstance(update_payload, dict):
+            return
+        for partial in update_payload.values():
+            if isinstance(partial, dict) and isinstance(partial.get("status"), str):
+                await self._set_status(
+                    incident_id, str(partial["status"]), run_id=run_id
+                )
+
+    async def _set_status(
+        self, incident_id: str, status: str, *, run_id: str | None = None
+    ) -> None:
+        now = utcnow()
+        values: dict[str, Any] = {"status": status[:32], "updated_at": now}
+        if status in {"triaging", "reproducing", "patching", "verifying"}:
+            values["failure_reason"] = ""
+        async with self._session_factory() as session:
+            await session.execute(
+                update(Incident)
+                .where(Incident.incident_id == incident_id)
+                .values(**values)
+            )
+            if run_id is not None:
+                run_values: dict[str, Any] = {
+                    "status": status[:32],
+                    "updated_at": now,
+                }
+                if status != "queued":
+                    run_values["started_at"] = func.coalesce(
+                        RemediationRun.started_at, now
+                    )
+                    run_values["finished_at"] = None
+                if status in TERMINAL_RUN_STATUSES:
+                    run_values["finished_at"] = now
+                await session.execute(
+                    update(RemediationRun)
+                    .where(RemediationRun.run_id == run_id)
+                    .values(**run_values)
+                )
+            await session.commit()
+
+    async def _finish_run(
+        self,
+        *,
+        incident_id: str,
+        run_id: str,
+        status: str,
+        attempt_count: int,
+        confidence_score: float,
+        pr_url: str | None,
+        branch_name: str | None,
+        failure_reason: str,
+    ) -> None:
+        now = utcnow()
+        async with self._session_factory() as session:
+            await session.execute(
+                update(RemediationRun)
+                .where(RemediationRun.run_id == run_id)
+                .values(
+                    status=status[:32],
+                    attempt_count=attempt_count,
+                    confidence_score=confidence_score,
+                    pr_url=pr_url,
+                    branch_name=branch_name,
+                    failure_reason=failure_reason[:8000],
+                    finished_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.execute(
+                update(Incident)
+                .where(Incident.incident_id == incident_id)
+                .values(
+                    status=status[:32],
+                    failure_reason=failure_reason[:8000],
+                    last_run_id=run_id,
+                    updated_at=now,
+                )
+            )
+            await session.commit()
+
+    async def _fail(
+        self, incident_id: str, run_id: str, reason: str
+    ) -> RemediationResult:
+        await self._finish_run(
+            incident_id=incident_id,
+            run_id=run_id,
+            status="escalated",
+            attempt_count=0,
+            confidence_score=0.0,
+            pr_url=None,
+            branch_name=None,
+            failure_reason=reason,
+        )
+        await self._publish(incident_id, run_id, "orchestrator", "error", reason)
+        return RemediationResult(
+            incident_id=incident_id,
+            run_id=run_id,
+            status="escalated",
+            failure_reason=reason,
+        )
+
+    async def _publish(
+        self,
+        incident_id: str,
+        run_id: str,
+        node: str,
+        event_type: TraceEventType,
+        message: str,
+    ) -> None:
+        event = make_event(
+            incident_id=incident_id,
+            run_id=run_id,
+            node=node,
+            event_type=event_type,
+            message=message,
+        )
+        await self._publisher.emit(event)
+
+
+def _new_run(incident_id: str) -> RemediationRun:
+    run_id = uuid4().hex
+    return RemediationRun(
+        run_id=run_id,
+        incident_id=incident_id,
+        thread_id=run_id,
+        status="queued",
+    )
+
+
+async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
+    """Mark runs left active by a previous process as explicitly interrupted."""
+    now = datetime.now(UTC)
+    reason = "Backend restarted before remediation finished; retry the incident"
+    async with session_factory() as session:
+        runs = (
+            await session.execute(
+                select(RemediationRun).where(
+                    RemediationRun.status.in_(ACTIVE_RUN_STATUSES)
+                )
+            )
+        ).scalars().all()
+        if not runs:
+            return 0
+        run_ids = [run.run_id for run in runs]
+        incident_ids = sorted({run.incident_id for run in runs})
+        await session.execute(
+            update(RemediationRun)
+            .where(RemediationRun.run_id.in_(run_ids))
+            .values(
+                status="interrupted",
+                failure_reason=reason,
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        await session.execute(
+            update(Incident)
+            .where(
+                Incident.incident_id.in_(incident_ids),
+                Incident.status.in_(ACTIVE_RUN_STATUSES),
+            )
+            .values(
+                status="escalated",
+                failure_reason=reason,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+        return len(run_ids)
+
+
+def _initial_state(
+    incident: Incident, repo_path: str, run_id: str
+) -> IncidentState:
+    frames = incident.top_frames if isinstance(incident.top_frames, list) else []
+    suspected = []
+    for frame in frames:
+        if isinstance(frame, dict) and isinstance(frame.get("filename"), str):
+            filename = frame["filename"]
+            if filename not in suspected:
+                suspected.append(filename)
+    return {
+        "incident_id": incident.incident_id,
+        "run_id": run_id,
+        "fingerprint": incident.fingerprint,
+        "repo_url": incident.repo_url,
+        "base_commit": incident.base_commit,
+        "trace_id": incident.trace_id,
+        "exception_type": incident.exception_type,
+        "error_summary": incident.error_summary,
+        "suspected_files": suspected[:5],
+        "root_cause_hypothesis": {},
+        "repro_script_path": None,
+        "repro_code": None,
+        "repro_expected_failure": "",
+        "repro_verified": False,
+        "patch_diff": None,
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "last_stderr": "",
+        "last_error_hash": "",
+        "baseline_captured": False,
+        "baseline_exit_code": None,
+        "baseline_failed_tests": [],
+        "baseline_output_hash": "",
+        "baseline_stdout": "",
+        "baseline_stderr": "",
+        "test_passed": False,
+        "confidence_score": 0.0,
+        "confidence_components": {},
+        "test_diff": None,
+        "pr_url": None,
+        "status": "triaging",
+        "trace_events": [],
+        "stack_trace": incident.stack_trace,
+        "top_frames": frames,
+        "repo_path": repo_path,
+        "branch_name": "",
+        "files_changed": [],
+        "patch_summary": "",
+        "verification_summary": "",
+        "failure_reason": "",
+        "repro_stdout": "",
+        "repro_stderr": "",
+        "verification_stdout": "",
+        "verification_stderr": "",
+    }

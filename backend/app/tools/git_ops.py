@@ -28,7 +28,9 @@ from app.ingestion.scrubber import scrub_text
 _BRANCH_PREFIX = "fix/sre-copilot-"
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]{0,199}$")
 _SAFE_INCIDENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_BRANCH = re.compile(r"^fix/sre-copilot-[A-Za-z0-9._-]{1,80}$")
+_SAFE_BRANCH = re.compile(
+    r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$"
+)
 _SAFE_REMOTE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _SCP_URL = re.compile(r"^git@(?P<host>[A-Za-z0-9.-]+):(?P<path>[A-Za-z0-9._~/-]+)$")
 _BLAME_HEADER = re.compile(r"^[0-9a-f]{40} \d+ \d+")
@@ -155,7 +157,7 @@ class GitOps:
         await self._git(
             ["-C", str(destination), "config", "advice.detachedHead", "false"]
         )
-        token = config.github_token if config is not None else None
+        token = config.vcs.token if config is not None else None
         with self._git_credentials(clone_url, token) as (fetch_url, environment):
             await self._git(
                 ["-C", str(destination), "fetch", "-q", "--depth", "1", fetch_url, base],
@@ -223,14 +225,27 @@ class GitOps:
         )
         return _parse_blame(output)
 
-    async def create_branch(self, repo_dir: str | Path, incident_id: str) -> str:
+    async def create_branch(
+        self,
+        repo_dir: str | Path,
+        incident_id: str,
+        config: ResolvedProjectConfig | None = None,
+    ) -> str:
         repo = self._workspace_repo(repo_dir)
         if not _SAFE_INCIDENT_ID.fullmatch(incident_id):
             raise GitError("Incident id contains unsupported characters")
-        branch = f"{_BRANCH_PREFIX}{incident_id[:8]}"
+        prefix = (
+            config.branch_prefix
+            if config is not None and config.branch_prefix
+            else _BRANCH_PREFIX
+        )
+        branch = f"{prefix}{incident_id[:8]}"
         if branch in {"main", "master", "fix/main", "fix/master"}:
             raise GitError("Refusing to create a protected branch")
-        await self._git(["-C", str(repo), "checkout", "-q", "-b", branch])
+        try:
+            await self._git(["-C", str(repo), "checkout", "-q", "-b", branch])
+        except GitError:
+            await self._git(["-C", str(repo), "checkout", "-q", branch])
         return branch
 
     async def commit_all(self, repo_dir: str | Path, message: str) -> str:
@@ -258,6 +273,26 @@ class GitOps:
         repo = self._workspace_repo(repo_dir)
         return await self._git(["-C", str(repo), "diff", "--no-ext-diff", "--", "."])
 
+    async def reset_tracked(
+        self,
+        repo_dir: str | Path,
+        keep_paths: list[str] | None = None,
+    ) -> None:
+        """Discard tracked changes and remove untracked patch files.
+
+        Reproduction tests that must survive between patch attempts are passed
+        through ``keep_paths``; every path is repository-relative and validated.
+        """
+        repo = self._workspace_repo(repo_dir)
+        normalized_keep = [
+            _safe_relative_path(path) for path in (keep_paths or [])
+        ]
+        await self._git(["-C", str(repo), "reset", "--hard", "-q", "HEAD"])
+        clean_args = ["-C", str(repo), "clean", "-fdq"]
+        for path in normalized_keep:
+            clean_args.extend(["-e", path])
+        await self._git(clean_args)
+
     async def push_branch(
         self,
         repo_dir: str | Path,
@@ -266,7 +301,20 @@ class GitOps:
         config: ResolvedProjectConfig | None = None,
     ) -> None:
         repo = self._workspace_repo(repo_dir)
-        if not _SAFE_BRANCH.fullmatch(branch) or branch in {"main", "master"}:
+        allowed_prefix = (
+            config.branch_prefix
+            if config is not None and config.branch_prefix
+            else None
+        )
+        is_allowed_custom = (
+            allowed_prefix is not None
+            and branch.startswith(allowed_prefix)
+            and _SAFE_REF.fullmatch(branch) is not None
+        )
+        if (not _SAFE_BRANCH.fullmatch(branch) and not is_allowed_custom) or branch in {
+            "main",
+            "master",
+        }:
             raise GitError(f"Refusing to push branch: {branch}")
         if not _SAFE_REMOTE.fullmatch(remote):
             raise GitError(f"Invalid remote name: {remote}")
@@ -276,7 +324,7 @@ class GitOps:
         ).strip()
         validate_repo_url(remote_url, self._settings)
 
-        token = config.github_token if config is not None else None
+        token = config.vcs.token if config is not None else None
         with self._git_credentials(remote_url, token) as (push_url, environment):
             await self._git(
                 [

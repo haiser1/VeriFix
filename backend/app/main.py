@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -11,10 +11,13 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.api import incidents, integrations, webhooks
+from app.api import incidents, integrations, projects, webhooks
 from app.config import Settings, get_settings
 from app.core.security import configure_encryption
 from app.db import Base, SessionFactory, build_engine
+from app.migrations import migrate_legacy_integrations
+from app.orchestrator.checkpointer import open_checkpointer
+from app.orchestrator.service import RemediationService, reconcile_interrupted_runs
 from app.schemas import HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -31,26 +34,49 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if owns_factory:
-            engine, factory = build_engine(app_settings.database_url)
-            if app_settings.create_tables_on_startup:
-                from app import models  # noqa: F401 - register ORM mappings
-
-                async with engine.begin() as connection:
-                    await connection.run_sync(Base.metadata.create_all)
-            app.state.db_engine = engine
-            app.state.session_factory = factory
-        if owns_redis:
-            app.state.redis = Redis.from_url(
-                app_settings.redis_url, decode_responses=True
-            )
-        try:
-            yield
-        finally:
-            if owns_redis:
-                await app.state.redis.aclose()
+        async with AsyncExitStack() as resources:
             if owns_factory:
-                await app.state.db_engine.dispose()
+                engine, factory = build_engine(app_settings.database_url)
+                if app_settings.create_tables_on_startup:
+                    from app import models  # noqa: F401 - register ORM mappings
+
+                    async with engine.begin() as connection:
+                        await connection.run_sync(Base.metadata.create_all)
+                        await connection.run_sync(migrate_legacy_integrations)
+                app.state.db_engine = engine
+                app.state.session_factory = factory
+                resources.push_async_callback(engine.dispose)
+            if owns_redis:
+                app.state.redis = Redis.from_url(
+                    app_settings.redis_url, decode_responses=True
+                )
+                resources.push_async_callback(app.state.redis.aclose)
+
+            try:
+                interrupted = await reconcile_interrupted_runs(
+                    app.state.session_factory
+                )
+                if interrupted:
+                    logger.warning(
+                        "Marked %s interrupted remediation run(s) after startup",
+                        interrupted,
+                    )
+            except Exception as exc:  # noqa: BLE001 - migrations may not have run yet
+                logger.warning("Could not reconcile interrupted runs: %s", exc)
+
+            checkpointer = await resources.enter_async_context(
+                open_checkpointer(app_settings)
+            )
+            app.state.checkpointer = checkpointer
+            remediation_service = RemediationService(
+                settings=app_settings,
+                session_factory=app.state.session_factory,
+                redis=app.state.redis,
+                checkpointer=checkpointer,
+            )
+            app.state.remediation_service = remediation_service
+            resources.callback(remediation_service.close)
+            yield
 
     app = FastAPI(
         title=app_settings.app_name,
@@ -77,6 +103,7 @@ def create_app(
     app.include_router(webhooks.router, prefix="/api/v1")
     app.include_router(incidents.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix="/api/v1")
+    app.include_router(projects.router, prefix="/api/v1")
 
     @app.get("/healthz", response_model=HealthResponse)
     async def healthz(request: Request) -> JSONResponse:

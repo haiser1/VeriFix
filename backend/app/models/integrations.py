@@ -1,0 +1,191 @@
+"""Normalized integration configuration: Hub-and-Spoke project wiring."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, String, Text, Uuid
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db import Base
+from app.models.incident import utcnow
+
+
+class VcsIntegration(Base):
+    """Version-control provider credentials and endpoint."""
+
+    __tablename__ = "vcs_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    provider: Mapped[str] = mapped_column(String(32), default="github")
+    api_url: Mapped[str] = mapped_column(
+        String(512), default="https://api.github.com"
+    )
+    encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_tested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_test_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+    projects: Mapped[list[Project]] = relationship(back_populates="vcs_integration")
+
+
+class ObservabilityIntegration(Base):
+    """Sentry/OTLP endpoint, credentials, and webhook signing secret."""
+
+    __tablename__ = "observability_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    provider: Mapped[str] = mapped_column(String(32), default="sentry")
+    api_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    logs_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    org_slug: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    encrypted_api_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    encrypted_webhook_secret: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_test_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+    projects: Mapped[list[Project]] = relationship(
+        back_populates="observability_integration"
+    )
+
+
+class LlmIntegration(Base):
+    """Provider/model/API-key configuration for agent inference."""
+
+    __tablename__ = "llm_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    provider: Mapped[str] = mapped_column(String(32))
+    base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    fast_model: Mapped[str] = mapped_column(String(128), default="")
+    reasoning_model: Mapped[str] = mapped_column(String(128), default="")
+    encrypted_api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_tested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_test_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+    projects: Mapped[list[Project]] = relationship(back_populates="llm_integration")
+
+
+class NotificationIntegration(Base):
+    """Outbound notification target such as a Slack webhook."""
+
+    __tablename__ = "notification_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    provider: Mapped[str] = mapped_column(String(32), default="slack")
+    encrypted_webhook_url: Mapped[str] = mapped_column(Text, default="")
+    webhook_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+    projects: Mapped[list[Project]] = relationship(
+        back_populates="notification_integration"
+    )
+
+
+class Project(Base):
+    """Hub project linking one record from each integration spoke."""
+
+    __tablename__ = "projects"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    repo_url: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    default_branch: Mapped[str] = mapped_column(String(128), default="main")
+    service_name: Mapped[str | None] = mapped_column(
+        String(128), unique=True, index=True, nullable=True
+    )
+    observability_project_slug: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    vcs_integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("vcs_integrations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    observability_integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("observability_integrations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    llm_integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("llm_integrations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    notification_integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("notification_integrations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    branch_prefix: Mapped[str] = mapped_column(
+        String(128), default="fix/verifix-"
+    )
+    confidence_threshold: Mapped[float] = mapped_column(Float, default=0.85)
+    test_command_override: Mapped[str | None] = mapped_column(
+        String(1024), nullable=True
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+    vcs_integration: Mapped[VcsIntegration | None] = relationship(
+        back_populates="projects"
+    )
+    observability_integration: Mapped[ObservabilityIntegration | None] = relationship(
+        back_populates="projects"
+    )
+    llm_integration: Mapped[LlmIntegration | None] = relationship(
+        back_populates="projects"
+    )
+    notification_integration: Mapped[NotificationIntegration | None] = relationship(
+        back_populates="projects"
+    )

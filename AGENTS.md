@@ -8,42 +8,57 @@ stop for human approval at each phase gate.
 ## Mandatory hybrid integration rules (Phase 3 and Phase 4)
 
 1. **Single resolution path.** Every agent, background job, or tool that needs
-   GitHub, observability, webhook, or LLM settings MUST call
-   `app.core.config_resolver.resolve_project_config(db, repo_url, settings)`
-   (or `resolve_integration_record(record, settings)` when a record is already
-   loaded). Pass `request.app.state.settings` or the injected `Settings` object.
-   Do not create a second precedence mechanism.
-2. **Database first, `.env` fallback.** Active `ProjectIntegration` values take
-   precedence; empty or missing values fall back to environment settings. Preserve
-   the `sources` map so callers can report whether a value came from `database`
-   or `env`.
+   VCS, observability, webhook, LLM, or notification settings MUST call
+   `app.core.config_resolver.resolve_project_config(db, repo_url, settings, service_name=...)`
+   (or `resolve_project_record(project, settings)` when a `Project` record is
+   already loaded). Pass `request.app.state.settings` or the injected `Settings`
+   object. Do not create a second precedence mechanism.
+2. **Normalized 5-table Hub-and-Spoke schema.** Integration configuration is
+   stored across `Project` (`projects` hub) and four spoke tables:
+   `VcsIntegration` (`vcs_integrations`), `ObservabilityIntegration`
+   (`observability_integrations`), `LlmIntegration` (`llm_integrations`), and
+   `NotificationIntegration` (`notification_integrations`). Active `Project`
+   relations take precedence (`source = "database"`); unset relations (`None`)
+   fall back to `.env` settings (`source = "env"` or `"none"`). Preserve the
+   `sources` map (`database | env | none`) on `ResolvedProjectConfig`.
 3. **No direct credential reads.** Phase 3/4 agent and tool code MUST NOT read
    `settings.github_token`, `settings.default_repo_url`,
-   `settings.webhook_api_key`, `settings.observability_*`, or `settings.llm_*`
-   directly. Read them from `ResolvedProjectConfig` instead. `GitOps`,
-   `GitHubPRClient`, observability clients, and LLM clients accept the resolved
-   config.
+   `settings.webhook_api_key`, `settings.observability_*`, `settings.llm_*`, or
+   `settings.notification_*` directly. Read them from `ResolvedProjectConfig`
+   instead: `config.vcs` (`provider`, `api_url`, `token`),
+   `config.observability` (`provider`, `api_url`, `logs_url`, `org_slug`,
+   `project_slug`, `api_token`, `webhook_secret`), `config.llm` (`provider`,
+   `base_url`, `fast_model`, `reasoning_model`, `api_key`), and
+   `config.notification` (`provider`, `webhook_url`). Lightweight triage/routing
+   steps use `config.llm.fast_model`; root-cause/patching/verification steps use
+   `config.llm.reasoning_model`. `GitOps`, `GitHubPRClient`, observability
+   clients, and LLM clients accept `ResolvedProjectConfig`.
 4. **Sandbox boundary.** Sandbox containers and sandbox helper tools receive only
    config-derived values that are safe for execution. They never receive a
    database session, encrypted ciphertext, or GitHub/LLM secrets in their
    environment or command line. Host-side Git and HTTP clients are the only
    components that use resolved tokens.
 5. **Secret handling.** Persist secrets only through
-   `app.core.security.encrypt_secret`. Never log, persist, or return plaintext.
-   API responses use `mask_secret`; updates with an empty string or a value
-   containing the mask character must retain the existing ciphertext rather than
-   overwrite it. Decryption failures fail closed.
+   `app.core.security.encrypt_secret` and compute `*_hint` columns with
+   `app.core.security.make_secret_hint`. Never log, persist, or return plaintext
+   from API endpoints. `GET` endpoints MUST NOT call `decrypt_secret` and MUST
+   return `*_hint` only; `PUT`/`PATCH` updates where `is_masked_or_empty(val)`
+   is `True` must retain the existing ciphertext and hint rather than overwrite
+   them. Decryption failures fail closed.
 6. **Webhook verification.** Resolve the project first (from `X-Verifix-Repo`,
-   the `repo_url` query parameter, or the first active integration) and compare
-   the `X-API-Key` header against the resolved webhook secret in constant time.
-   Do not verify against `settings.webhook_api_key` directly.
+   `X-Verifix-Service`, `repo_url` / `service_name` query parameters, payload
+   service identifiers, or the first active project) and verify `X-API-Key` or
+   HMAC-SHA256 signatures (`Sentry-Hook-Signature`, `X-Verifix-Signature`,
+   `X-Hub-Signature-256`) against `config.observability.webhook_secret` in
+   constant time. Do not verify against `settings.webhook_api_key` directly.
 7. **Schema changes.** Adding or changing an integration field requires updates
-   to `ProjectIntegration`, `ResolvedProjectConfig`, the resolver, API schemas,
-   `.env.example`, `docker-compose.yml`, `DISCLOSURES.md`, and tests in the same
-   change.
+   to the relevant spoke/hub model in `app/models/integrations.py`,
+   `ResolvedProjectConfig`, the resolver, API schemas, `.env.example`,
+   `docker-compose.yml`, `DISCLOSURES.md`, and tests in the same change.
 8. **Required test coverage.** Resolver or security changes must cover encryption
-   round-trips, masking, database precedence, per-field `.env` fallback, API
-   masking, and mask-preserving updates.
+   round-trips, `make_secret_hint` / `is_masked_or_empty`, database precedence
+   via `repo_url` and `service_name`, per-domain `.env` fallback, `GET` hint-only
+   responses without `decrypt_secret`, and mask-preserving `PUT`/`PATCH` updates.
 
 ## Phase gate
 
