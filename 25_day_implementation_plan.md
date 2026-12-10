@@ -50,11 +50,37 @@
 ## Phase 4: Live Trace UI & HITL Dashboard (Days 17–21 | Dec 23–27)
 **Goal:** Build a clear, interactive frontend showcasing live agent reasoning and human approval gates (15% judging weight).
 
-- [ ] **4.1 SSE Stream Endpoint:** Implement `GET /api/v1/incidents/{id}/stream` streaming live `TraceEvent` updates and sandbox `stdout/stderr`.
-- [ ] **4.2 Incident Command Center:** Build Next.js dashboard displaying active incidents, deduplication hit counts, and status badges.
-- [ ] **4.3 Live Agent Graph (React Flow):** Visualize the cyclic state machine (`Triage -> Reproducer -> Patcher -> Verifier`) lighting up active nodes, retries, and step latencies in real time.
-- [ ] **4.4 Diff Inspector & HITL Gate:** Build side-by-side unified diff viewer with `Approve & Merge Ready` / `Reject` actions for `awaiting_approval` incidents, plus a 1-click **"Simulate Production Incident"** button for judges.
-- **Definition of Done (DoD):** Clicking "Simulate Production Incident" in the UI animates the full multi-agent lifecycle live and renders the resulting PR link and audit trail.
+**Phase 3 assets this phase builds on (do not rebuild):**
+- `RemediationEvent` durable history plus Redis fan-out on `verifix:incident:<id>:events`.
+- `GET /api/v1/incidents`, `GET /incidents/{id}`, `GET /incidents/{id}/runs`, and `GET /incidents/{id}/trace`.
+- `POST /incidents/{id}/remediate` and `/retry`; persisted statuses include `awaiting_approval`, `resolved`, `escalated`, and `interrupted`.
+- CORS support and a bare Next.js App Router scaffold.
+- PRs are opened before the `awaiting_approval` pause; the UI must not imply automatic merging.
+
+**Plan adjustments after Phase 3 implementation:**
+- SSE is a transport over the existing event store and Redis channel, not a second event system.
+- HITL records approval/rejection against the persisted run and appends an audit event; merging remains a GitHub action.
+- Reuse existing incident/run fields. Add only the missing stream, decision, diff, and guarded demo-trigger APIs.
+- Treat Redis as best-effort: the stream must replay from PostgreSQL and continue working when pub/sub is unavailable.
+
+- [x] **4.1 SSE Stream Endpoint:** Add `GET /api/v1/incidents/{id}/stream?run_id=&last_event_id=`.
+  - Select the requested run or the latest run, replay persisted events, honor `Last-Event-ID`/`last_event_id`, then consume live Redis messages.
+  - De-duplicate replay and live events by `event_id`; emit `id`, `event: trace`, and JSON `data`.
+  - Fall back to bounded DB polling when Redis is unavailable; send heartbeat comments and a terminal `event: done` summary before closing.
+  - Tests cover replay, live delivery, reconnect cursor, missing incident/run, terminal close, and Redis-outage fallback.
+- [x] **4.2 Incident Command Center:** Build the Next.js dashboard for active incidents, deduplication hit counts (`occurrence_count`), status badges, service/environment, last-seen time, and the latest run.
+  - Add status filters for active, `awaiting_approval`, `escalated`, and `resolved`; preserve the selected incident in the URL.
+  - Show loading, empty, API-error, and SSE-reconnect states without losing the trace history.
+- [x] **4.3 Live Agent Graph (React Flow):** Install and disclose `@xyflow/react`.
+  - Visualize `triage -> reproducer -> patcher -> verifier -> open_pr`, with an escalation branch and a visible verifier retry cycle.
+  - Drive node state, attempt badges, and durations from existing `TraceEvent` fields (`node`, `event_type`, `attempt`, `duration_ms`); keep a trace timeline/terminal panel alongside the graph.
+- [x] **4.4 Diff Inspector & HITL Gate:** Render the final unified patch diff and changed-file list for the selected run.
+  - Expose the final `patch_diff`/`files_changed` through a durable trace event or a read-only run-summary endpoint; do not add a new artifact store.
+  - Add `POST /api/v1/incidents/{id}/approve` and `/reject`, allowed only when the latest run is `awaiting_approval`; append a `hitl` audit event and update run/incident status atomically.
+  - Approve marks the incident `resolved` and records the PR URL without merging. Reject marks it `escalated`, stores the reason, and closes the linked PR when credentials allow.
+  - Add guarded `POST /api/v1/demo/simulate` support (disabled unless `ENABLE_DEMO_ENDPOINTS=true`) that reuses the existing simulator payload path, ingests through `process_ingest`, and enqueues remediation. The UI button returns the incident/run IDs and opens the stream.
+- [x] **4.5 Frontend Quality & Demo Flow:** Add keyboard-accessible controls, responsive layouts, copyable incident/run IDs, PR links, and a compact judge walkthrough.
+- **Definition of Done (DoD):** Clicking "Simulate Production Incident" creates one deduplicated incident, opens the trace stream, animates the cyclic agent path and retry, renders the final diff, PR link, and audit trail, and persists an approve or reject decision.
 
 ---
 

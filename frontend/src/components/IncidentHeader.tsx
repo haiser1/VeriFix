@@ -1,0 +1,266 @@
+"use client";
+
+import {
+  ExternalLink,
+  GitBranch,
+  GitPullRequest,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Radio,
+} from "lucide-react";
+
+import type { Incident, RemediationRun, StreamState } from "@/lib/types";
+import {
+  formatDuration,
+  relativeTime,
+  shortId,
+  statusLabel,
+} from "@/lib/format";
+import { CopyButton } from "./CopyButton";
+import { StatusBadge } from "./StatusBadge";
+
+const STREAM_COPY: Record<StreamState, string> = {
+  idle: "No stream",
+  connecting: "Connecting",
+  connected: "Live stream",
+  reconnecting: "Reconnecting",
+  done: "Run complete",
+  error: "Stream offline",
+};
+
+export function IncidentHeader({
+  incident,
+  runs,
+  selectedRun,
+  onRunChange,
+  onStart,
+  onRetry,
+  onRefresh,
+  busy,
+  streamState,
+}: {
+  incident: Incident;
+  runs: RemediationRun[];
+  selectedRun: RemediationRun | null;
+  onRunChange: (runId: string) => void;
+  onStart: () => void;
+  onRetry: () => void;
+  onRefresh: () => void;
+  busy: boolean;
+  streamState: StreamState;
+}) {
+  const status = selectedRun?.status ?? incident.status;
+  const canRetry =
+    selectedRun !== null &&
+    ["escalated", "failed", "interrupted"].includes(selectedRun.status);
+  const canStart = selectedRun === null;
+  const elapsed = selectedRun?.started_at
+    ? new Date(
+        selectedRun.finished_at ?? new Date().toISOString(),
+      ).getTime() - new Date(selectedRun.started_at).getTime()
+    : null;
+
+  return (
+    <section className="overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-950/70">
+      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 px-5 py-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge
+              status={status}
+              pulse={["queued", "triaging", "reproducing", "patching", "verifying"].includes(
+                status,
+              )}
+            />
+            <span className="rounded-full border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] uppercase tracking-wider text-slate-500">
+              {incident.source}
+            </span>
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-600">
+              {shortId(incident.incident_id, 12)}
+              <CopyButton
+                value={incident.incident_id}
+                label="incident ID"
+                className="text-slate-500"
+              />
+            </span>
+          </div>
+          <h1 className="mt-2 text-xl font-semibold tracking-tight text-slate-100 sm:text-2xl">
+            {incident.exception_type}
+            <span className="ml-2 font-normal text-slate-400">
+              {incident.error_summary}
+            </span>
+          </h1>
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-500">
+            <span className="inline-flex items-center gap-1.5">
+              <GitBranch className="h-3.5 w-3.5" />
+              <span className="font-mono text-slate-400">{incident.repo_url}</span>
+            </span>
+            <span>Service {incident.service_name}</span>
+            <span>Env {incident.environment}</span>
+            <span>Last seen {relativeTime(incident.last_seen_at)}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={busy}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+          {selectedRun?.pr_url ? (
+            <a
+              href={selectedRun.pr_url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20"
+            >
+              <GitPullRequest className="h-3.5 w-3.5" />
+              Pull request
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          ) : null}
+          {canStart ? (
+            <button
+              type="button"
+              onClick={onStart}
+              disabled={busy}
+              className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-cyan-300 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Run remediation
+            </button>
+          ) : null}
+          {canRetry ? (
+            <button
+              type="button"
+              onClick={onRetry}
+              disabled={busy}
+              className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Retry
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 divide-x divide-slate-800/80 border-b border-slate-800/80 md:grid-cols-4">
+        <Metric
+          label="Confidence"
+          value={
+            selectedRun ? selectedRun.confidence_score.toFixed(2) : "—"
+          }
+          detail={selectedRun ? statusLabel(selectedRun.status) : "not started"}
+        />
+        <Metric
+          label="Attempts"
+          value={selectedRun ? String(selectedRun.attempt_count) : "0"}
+          detail="patch → verify cycles"
+        />
+        <Metric
+          label="Trace events"
+          value={selectedRun ? String(selectedRun.event_count) : "0"}
+          detail="durable audit records"
+        />
+        <Metric
+          label="Elapsed"
+          value={elapsed === null ? "—" : formatDuration(Math.max(0, elapsed))}
+          detail={selectedRun ? shortId(selectedRun.run_id, 10) : "no run"}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {runs.length > 1 ? (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-500">
+              Run
+              <select
+                value={selectedRun?.run_id ?? ""}
+                onChange={(event) => onRunChange(event.target.value)}
+                className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-500/60"
+              >
+                {runs.map((run) => (
+                  <option key={run.run_id} value={run.run_id}>
+                    {shortId(run.run_id, 8)} · {statusLabel(run.status)} ·{" "}
+                    {relativeTime(run.created_at)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : selectedRun ? (
+            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+              Run{" "}
+              <span className="font-mono text-slate-400">
+                {shortId(selectedRun.run_id, 12)}
+              </span>
+              <CopyButton
+                value={selectedRun.run_id}
+                label="run ID"
+                className="text-slate-500"
+              />
+            </span>
+          ) : (
+            <span className="text-xs text-slate-500">
+              No remediation run yet
+            </span>
+          )}
+          {selectedRun?.branch_name ? (
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-500">
+              <GitBranch className="h-3 w-3" />
+              {selectedRun.branch_name}
+            </span>
+          ) : null}
+        </div>
+        <span className="inline-flex items-center gap-2 text-[11px] uppercase tracking-wider text-slate-500">
+          <Radio
+            className={`h-3.5 w-3.5 ${
+              streamState === "connected"
+                ? "text-emerald-400"
+                : streamState === "connecting" || streamState === "reconnecting"
+                  ? "animate-pulse text-amber-400"
+                  : streamState === "error"
+                    ? "text-rose-400"
+                    : "text-slate-600"
+            }`}
+          />
+          {STREAM_COPY[streamState]}
+        </span>
+      </div>
+
+      {status === "escalated" || status === "failed" ? (
+        <div className="border-t border-rose-500/20 bg-rose-500/[0.06] px-5 py-3 text-sm text-rose-200">
+          {selectedRun?.failure_reason || incident.failure_reason || "Remediation escalated."}
+        </div>
+      ) : null}
+      {status === "awaiting_approval" ? (
+        <div className="border-t border-amber-500/20 bg-amber-500/[0.06] px-5 py-3 text-sm text-amber-200">
+          Verification passed. A human reviewer must approve or reject the proposed patch.
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function Metric({
+  label,
+  value,
+  detail,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+}) {
+  return (
+    <div className="px-5 py-3">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-600">
+        {label}
+      </p>
+      <p className="mt-1 text-lg font-semibold text-slate-100">{value}</p>
+      <p className="text-[11px] text-slate-500">{detail}</p>
+    </div>
+  );
+}

@@ -3,12 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.security import decrypt_secret, encrypt_secret
 from app.db import Base
-from app.migrations import migrate_legacy_integrations
+from app.migrations import ensure_schema_compatibility, migrate_legacy_integrations
 from app.models.integrations import (
     LlmIntegration,
     ObservabilityIntegration,
@@ -124,5 +124,29 @@ async def test_migration_noop_without_legacy_table(tmp_path: Path) -> None:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
             assert await connection.run_sync(migrate_legacy_integrations) == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_schema_compatibility_adds_phase3_incident_columns(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TABLE incidents (incident_id TEXT PRIMARY KEY)"
+            )
+            await connection.run_sync(ensure_schema_compatibility)
+            await connection.run_sync(ensure_schema_compatibility)
+        async with engine.connect() as connection:
+            names = {
+                column["name"]
+                for column in await connection.run_sync(
+                    lambda sync: inspect(sync).get_columns("incidents")
+                )
+            }
+        assert {"failure_reason", "last_run_id"} <= names
     finally:
         await engine.dispose()

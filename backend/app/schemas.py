@@ -434,3 +434,41 @@ class ProjectResolvedStatusRead(BaseModel):
     llm_fast_model: str | None
     llm_reasoning_model: str | None
     notification_provider: str
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 4 HITL & demo trigger
+# ---------------------------------------------------------------------------
+
+
+class HitlDecisionRequest(_StrictModel):
+    run_id: str | None = Field(default=None, max_length=32)
+    reason: str = Field(default="", max_length=2000)
+
+
+class HitlDecisionResponse(BaseModel):
+    incident_id: str
+    run_id: str
+    decision: Literal["approved", "rejected"]
+    status: str
+    pr_url: str | None
+    pr_closed: bool = False
+    message: str
+
+
+class DemoSimulationRequest(_StrictModel):
+    scenario: Literal["promo", "fx", "inventory"] = "promo"
+    service_name: str | None = Field(default=None, min_length=1, max_length=128)
+    environment: str = Field(default="production", min_length=1, max_length=32)
+    repo_url: str | None = None
+    auto_start: bool = True
+
+
+class DemoSimulationResponse(BaseModel):
+    incident_id: str
+    fingerprint: str
+    ingest_status: Literal["accepted", "duplicate"]
+    occurrence_count: int
+    run_id: str | None = None
+    status: Literal["queued", "ingested"]
+    message: str

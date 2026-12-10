@@ -322,6 +322,12 @@ async def test_patcher_preserves_test_diff_and_sends_repro_context(
     assert "test_seeded_regression" in (repo / "tests" / "test_orders.py").read_text(
         encoding="utf-8"
     )
+    patch_event = next(
+        event
+        for event in first["trace_events"]
+        if event.node == "patcher" and event.event_type == "tool_result"
+    )
+    assert patch_event.data["patch_diff"] == first["patch_diff"]
 
     second_state = dict(state)
     second_state.update(first)
