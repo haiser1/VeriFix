@@ -148,12 +148,14 @@ async def test_enqueue_reuses_active_run_and_creates_new_terminal_run(
 
     async with session_factory() as session:
         runs = (
-            await session.execute(
-                select(RemediationRun).where(
-                    RemediationRun.incident_id == "incident-enqueue"
+            (
+                await session.execute(
+                    select(RemediationRun).where(RemediationRun.incident_id == "incident-enqueue")
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         incident = await session.get(Incident, "incident-enqueue")
     assert len(runs) == 2
     assert incident is not None

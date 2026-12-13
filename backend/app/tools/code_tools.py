@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -66,12 +67,9 @@ class CodeTools:
         prefix = "" if start_line == 1 else "    ...\n"
         suffix = "" if end_line >= len(lines) else "    ...\n"
         numbered = "\n".join(
-            f"{start_line + offset:>5}: {line}"
-            for offset, line in enumerate(selected)
+            f"{start_line + offset:>5}: {line}" for offset, line in enumerate(selected)
         )
-        return scrub_text(prefix + numbered + suffix)[
-            : self._settings.agent_max_tool_chars
-        ]
+        return scrub_text(prefix + numbered + suffix)[: self._settings.agent_max_tool_chars]
 
     async def git_blame(
         self,
@@ -81,14 +79,10 @@ class CodeTools:
     ) -> str:
         relative = self._safe_path(file_path)
         try:
-            lines = await self._git.blame(
-                self._repo, relative, start_line, end_line
-            )
+            lines = await self._git.blame(self._repo, relative, start_line, end_line)
         except GitError as exc:
             raise CodeToolError(str(exc)) from exc
-        return scrub_text(_format_blame(lines))[
-            : self._settings.agent_max_tool_chars
-        ]
+        return scrub_text(_format_blame(lines))[: self._settings.agent_max_tool_chars]
 
     def search_symbol_refs(self, symbol: str, max_results: int = 20) -> str:
         token = symbol.strip()
@@ -125,6 +119,45 @@ class CodeTools:
                     if len(results) >= limit:
                         return scrub_text("\n".join(results))
         return scrub_text("\n".join(results)) or f"No references found for {token}"
+
+    def related_files(self, file_path: str, max_files: int = 4) -> list[str]:
+        """Return repository-local Python modules imported by a file (one level)."""
+        relative = self._safe_path(file_path)
+        source = self._repo / relative
+        if not source.is_file() or source.is_symlink():
+            return []
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8", errors="replace"))
+        except (SyntaxError, OSError, ValueError):
+            return []
+        candidates: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                base = (node.module or "").replace(".", "/")
+                candidates.append(f"{base}.py" if base else "")
+                candidates.extend(
+                    f"{base}/{alias.name}.py" if base else f"{alias.name}.py"
+                    for alias in node.names
+                )
+            elif isinstance(node, ast.Import):
+                candidates.extend(f"{alias.name.replace('.', '/')}.py" for alias in node.names)
+        related: list[str] = []
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                safe = self._safe_path(candidate)
+            except CodeToolError:
+                continue
+            if safe == relative or safe in related:
+                continue
+            path = (self._repo / safe).resolve()
+            if not path.is_relative_to(self._repo) or path.is_symlink() or not path.is_file():
+                continue
+            related.append(safe)
+            if len(related) >= max_files:
+                break
+        return related
 
     def evidence_for_frames(
         self,
@@ -165,6 +198,5 @@ class CodeTools:
 
 def _format_blame(lines: list[BlameLine]) -> str:
     return "\n".join(
-        f"{line.line_number}: {line.commit[:12]} {line.author}: {line.content}"
-        for line in lines
+        f"{line.line_number}: {line.commit[:12]} {line.author}: {line.content}" for line in lines
     )

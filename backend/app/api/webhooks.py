@@ -3,9 +3,19 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    status,
+)
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +29,8 @@ from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
 from app.schemas import IngestResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -74,9 +86,7 @@ def verify_webhook_secret(
 
     if provided_signature:
         sig = provided_signature.removeprefix("sha256=").strip()
-        expected = hmac.new(
-            secret.encode("utf-8"), raw_body, hashlib.sha256
-        ).hexdigest()
+        expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig.lower(), expected.lower())
 
     if provided_api_key:
@@ -94,21 +104,16 @@ def verify_webhook_secret(
 async def ingest_webhook(
     request: Request,
     payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     repo_url: Annotated[str | None, Query()] = None,
     service_name: Annotated[str | None, Query()] = None,
-    x_verifix_repo: Annotated[
-        str | None, Header(alias="X-Verifix-Repo")
-    ] = None,
-    x_verifix_service: Annotated[
-        str | None, Header(alias="X-Verifix-Service")
-    ] = None,
+    x_verifix_repo: Annotated[str | None, Header(alias="X-Verifix-Repo")] = None,
+    x_verifix_service: Annotated[str | None, Header(alias="X-Verifix-Service")] = None,
 ) -> JSONResponse:
     settings: Settings = request.app.state.settings
     resolved_repo = x_verifix_repo or repo_url
-    resolved_service = (
-        x_verifix_service or service_name or _extract_service_name(payload)
-    )
+    resolved_service = x_verifix_service or service_name or _extract_service_name(payload)
 
     try:
         project_config = await resolve_project_config(
@@ -163,13 +168,23 @@ async def ingest_webhook(
             detail=str(exc),
         ) from exc
 
+    # Duplicates only bump occurrence_count; auto-remediate new incidents only.
+    if project_config.auto_remediate and outcome.status == "accepted":
+        service = getattr(request.app.state, "remediation_service", None)
+        if service is not None:
+            try:
+                run_id = await service.enqueue(outcome.incident_id)
+            except Exception as exc:  # noqa: BLE001 - ingestion already persisted
+                logger.warning("Auto remediation enqueue failed: %s", exc)
+            else:
+                if run_id is not None:
+                    background_tasks.add_task(service.run, outcome.incident_id, run_id)
+
     body = IngestResponse(
         status=outcome.status,
         incident_id=outcome.incident_id,
         fingerprint=outcome.fingerprint,
         occurrence_count=outcome.occurrence_count,
     )
-    http_status = (
-        status.HTTP_202_ACCEPTED if outcome.status == "accepted" else status.HTTP_200_OK
-    )
+    http_status = status.HTTP_202_ACCEPTED if outcome.status == "accepted" else status.HTTP_200_OK
     return JSONResponse(status_code=http_status, content=body.model_dump())

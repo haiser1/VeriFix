@@ -24,20 +24,27 @@ export function statusLabel(status: string): string {
 export function statusClasses(status: string): string {
   switch (status) {
     case "resolved":
+    case "ready":
+    case "ok":
+    case "active":
       return "border-emerald-400/30 bg-emerald-400/10 text-emerald-300";
     case "awaiting_approval":
       return "border-amber-400/30 bg-amber-400/10 text-amber-300";
     case "escalated":
     case "failed":
+    case "error":
       return "border-rose-400/30 bg-rose-400/10 text-rose-300";
     case "interrupted":
+    case "inactive":
       return "border-slate-400/30 bg-slate-400/10 text-slate-300";
     case "queued":
+    case "pending":
       return "border-sky-400/30 bg-sky-400/10 text-sky-300";
     case "triaging":
     case "reproducing":
     case "patching":
     case "verifying":
+    case "building":
       return "border-cyan-400/30 bg-cyan-400/10 text-cyan-300";
     default:
       return "border-slate-500/30 bg-slate-500/10 text-slate-300";

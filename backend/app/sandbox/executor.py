@@ -1,0 +1,83 @@
+"""Execute configured or auto-detected sandbox profiles offline."""
+
+from __future__ import annotations
+
+import shlex
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from docker.errors import ImageNotFound
+
+from app.config import Settings
+from app.core.config_resolver import ResolvedSandboxConfig
+from app.sandbox.builder import SandboxImageBuilder
+from app.sandbox.runner import SandboxResult, run_in_sandbox
+
+
+class ConfiguredSandboxRunner:
+    """Resolve a project sandbox config and run commands through run_in_sandbox."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        config: ResolvedSandboxConfig,
+        *,
+        builder: Any | None = None,
+    ) -> None:
+        self._settings = settings
+        self._config = config
+        self._builder = builder or SandboxImageBuilder()
+
+    def close(self) -> None:
+        self._builder.close()
+
+    async def run(
+        self,
+        workspace: str,
+        command: Sequence[str],
+        timeout_seconds: int | None = None,
+        labels: Mapping[str, str] | None = None,
+        include_node_modules: bool = False,
+    ) -> SandboxResult:
+        image_tag = self._config.cached_image_tag
+        if not image_tag:
+            image_tag = await self._builder.detect_and_build_for_repo(workspace, self._config)
+
+        requested = timeout_seconds if timeout_seconds is not None else self._config.timeout_seconds
+        timeout = max(
+            1,
+            min(
+                requested,
+                self._config.timeout_seconds,
+                self._settings.sandbox_timeout_seconds,
+            ),
+        )
+        execution_labels = dict(labels or {})
+        try:
+            return await run_in_sandbox(
+                image_tag,
+                Path(workspace),
+                shlex.join(list(command)),
+                self._config.memory_limit_mb,
+                timeout,
+                include_node_modules=include_node_modules,
+                labels=execution_labels,
+                pids_limit=self._settings.sandbox_pids_limit,
+                max_output_chars=self._settings.sandbox_max_output_chars,
+                max_timeout_seconds=self._settings.sandbox_timeout_seconds,
+            )
+        except ImageNotFound:
+            image_tag = await self._builder.detect_and_build_for_repo(workspace, self._config)
+            return await run_in_sandbox(
+                image_tag,
+                Path(workspace),
+                shlex.join(list(command)),
+                self._config.memory_limit_mb,
+                timeout,
+                include_node_modules=include_node_modules,
+                labels=execution_labels,
+                pids_limit=self._settings.sandbox_pids_limit,
+                max_output_chars=self._settings.sandbox_max_output_chars,
+                max_timeout_seconds=self._settings.sandbox_timeout_seconds,
+            )

@@ -15,6 +15,7 @@ sandbox and works when the backend itself runs inside Docker.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import tarfile
@@ -68,9 +69,7 @@ class SandboxResult:
     container_id: str
 
 
-def _workspace_archive(
-    workspace: Path, *, include_node_modules: bool = False
-) -> io.BytesIO:
+def _workspace_archive(workspace: Path, *, include_node_modules: bool = False) -> io.BytesIO:
     excluded = (
         _EXCLUDED_WORKSPACE_PARTS - {"node_modules"}
         if include_node_modules
@@ -129,9 +128,7 @@ class SandboxRunner:
                 "Build it with: docker build -t verifix-sandbox:latest backend/sandbox"
             ) from exc
 
-        archive = _workspace_archive(
-            workspace_path, include_node_modules=include_node_modules
-        )
+        archive = _workspace_archive(workspace_path, include_node_modules=include_node_modules)
         sandbox_labels = {"verifix.sandbox": "true", **dict(labels or {})}
         container: Any | None = None
         started_at = time.monotonic()
@@ -207,6 +204,141 @@ class SandboxRunner:
                         getattr(container, "id", "unknown"),
                         exc,
                     )
+
+
+async def run_in_sandbox(
+    image_tag: str,
+    workspace_dir: Path,
+    command: str,
+    memory_limit_mb: int = 512,
+    timeout_seconds: int = 30,
+    *,
+    client: Any | None = None,
+    include_node_modules: bool = False,
+    labels: Mapping[str, str] | None = None,
+    pids_limit: int = 256,
+    max_output_chars: int = 200_000,
+    max_timeout_seconds: int | None = None,
+) -> SandboxResult:
+    """Run one command in an ephemeral, offline, non-root container per call."""
+    return await asyncio.to_thread(
+        _run_in_sandbox_sync,
+        image_tag,
+        workspace_dir,
+        command,
+        memory_limit_mb,
+        timeout_seconds,
+        client,
+        include_node_modules,
+        dict(labels or {}),
+        pids_limit,
+        max_output_chars,
+        max_timeout_seconds,
+    )
+
+
+def _run_in_sandbox_sync(
+    image_tag: str,
+    workspace_dir: Path,
+    command: str,
+    memory_limit_mb: int,
+    timeout_seconds: int,
+    injected_client: Any | None,
+    include_node_modules: bool,
+    labels: dict[str, str],
+    pids_limit: int,
+    max_output_chars: int,
+    max_timeout_seconds: int | None,
+) -> SandboxResult:
+    workspace_path = Path(workspace_dir).resolve()
+    if not workspace_path.is_dir():
+        raise SandboxError(f"Sandbox workspace is not a directory: {workspace_path}")
+    if not command.strip():
+        raise SandboxError("Sandbox command must not be empty")
+
+    owns_client = injected_client is None
+    client: Any = injected_client or docker.from_env()
+    container: Any | None = None
+    started_at = time.monotonic()
+    timeout = max(1, int(timeout_seconds))
+    if max_timeout_seconds is not None:
+        timeout = min(timeout, max(1, int(max_timeout_seconds)))
+    sandbox_labels = {"verifix.sandbox": "true", **labels}
+
+    try:
+        container = client.containers.create(
+            image_tag,
+            command=["sh", "-c", command],
+            network_mode="none",
+            user="verifix",
+            working_dir=_SANDBOX_WORKDIR,
+            mem_limit=f"{memory_limit_mb}m",
+            nano_cpus=1_000_000_000,
+            read_only=False,
+            pids_limit=pids_limit,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
+            tmpfs={"/tmp": "rw,size=64m,exec"},
+            environment={},
+            labels=sandbox_labels,
+        )
+        archive = _workspace_archive(workspace_path, include_node_modules=include_node_modules)
+        if not container.put_archive(_SANDBOX_WORKDIR, archive):
+            raise SandboxError("Failed to copy workspace into the sandbox container")
+
+        container.start()
+        timed_out = False
+        exit_code: int | None = None
+        executor = ThreadPoolExecutor(max_workers=1)
+        wait_future = executor.submit(container.wait)
+        try:
+            wait_result = wait_future.result(timeout=timeout)
+            exit_code = int(wait_result.get("StatusCode", -1))
+        except FuturesTimeoutError:
+            timed_out = True
+            try:
+                container.kill()
+            except DockerException as exc:
+                logger.warning("Failed to kill timed-out sandbox container: %s", exc)
+            try:
+                wait_result = wait_future.result(timeout=5)
+                exit_code = int(wait_result.get("StatusCode", -1))
+            except Exception:  # noqa: BLE001 - kill already attempted
+                exit_code = None
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        stdout = _decode_and_scrub(
+            container.logs(stdout=True, stderr=False),
+            max_output_chars,
+        )
+        stderr = _decode_and_scrub(
+            container.logs(stdout=False, stderr=True),
+            max_output_chars,
+        )
+        return SandboxResult(
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            duration_seconds=round(time.monotonic() - started_at, 3),
+            container_id=str(container.id),
+        )
+    finally:
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except DockerException as exc:
+                logger.warning(
+                    "Failed to remove sandbox container %s: %s",
+                    getattr(container, "id", "unknown"),
+                    exc,
+                )
+        if owns_client:
+            try:
+                client.close()
+            except DockerException as exc:
+                logger.warning("Failed to close sandbox Docker client: %s", exc)
 
 
 def _decode_and_scrub(raw: Any, max_chars: int) -> str:

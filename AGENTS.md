@@ -59,11 +59,29 @@ stop for human approval at each phase gate.
    round-trips, `make_secret_hint` / `is_masked_or_empty`, database precedence
    via `repo_url` and `service_name`, per-domain `.env` fallback, `GET` hint-only
    responses without `decrypt_secret`, and mask-preserving `PUT`/`PATCH` updates.
+9. **Configurable sandbox profiles.** Resolve sandbox settings only through
+   `ResolvedProjectConfig.sandbox` (`config.sandbox`): `profile_id`, `ecosystem`,
+   `base_image`, package lists, `default_test_command`, resource limits,
+   `cached_image_tag`, `auto_detect`, and `source`. A linked
+   `SandboxProfile` takes precedence (`source = "database"`); an unlinked
+   project sets `auto_detect = True` (`source = "auto_detect"`).
+   - Reproducer and Verifier agent code MUST execute tests with
+     `app.sandbox.runner.run_in_sandbox()` rather than a host shell. Pass the
+     database-backed `cached_image_tag` when present; otherwise call
+     `SandboxImageBuilder.detect_and_build_for_repo(repo_dir, config.sandbox)`
+     to resolve the default ecosystem image.
+   - Build configured images only through `SandboxImageBuilder.build()` so
+     cache checks and per-`config_hash` locks are preserved. Never invoke
+     `docker build` directly from agents, API routes, or tools.
+   - Sandbox execution MUST remain offline (`network_mode="none"`), non-root
+     (`user="verifix"`), secret-free (`environment={}`), resource-limited, and
+     ephemeral with guaranteed `container.remove(force=True)`. Never pass
+     GitHub, LLM, Sentry, database, or encryption values into a sandbox.
 
 ## Phase gate
 
-Phase 1 and Phase 2 are implemented. Phase 3 (LangGraph agents) and Phase 4
-(Next.js UI) require explicit human approval before work starts. Do not commit,
+Phase 1 through Phase 4 are implemented. Phase 5 (hardening, deployment, and
+submission) requires explicit human approval before work starts. Do not commit,
 amend, push, or open pull requests unless the human asks.
 
 ## Verification commands

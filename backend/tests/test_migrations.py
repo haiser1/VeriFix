@@ -95,9 +95,7 @@ async def test_legacy_integration_rows_migrate_idempotently(tmp_path: Path) -> N
             assert vcs.token_hint == "ghp_••••9x2a"
             assert decrypt_secret(vcs.encrypted_token or "") == "ghp_legacy_token_9x2a"
 
-            obs = await session.get(
-                ObservabilityIntegration, project.observability_integration_id
-            )
+            obs = await session.get(ObservabilityIntegration, project.observability_integration_id)
             assert obs is not None
             assert obs.api_url == "https://sentry.example.com"
             assert obs.token_hint == "sntr••••abcd"
@@ -107,12 +105,61 @@ async def test_legacy_integration_rows_migrate_idempotently(tmp_path: Path) -> N
             assert llm.reasoning_model == "gpt-4.1"
             assert llm.api_key_hint == "sk-l••••wxyz"
 
-            assert (
-                await session.scalar(
-                    select(func.count()).select_from(VcsIntegration)
+            assert await session.scalar(select(func.count()).select_from(VcsIntegration)) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_schema_compatibility_adds_project_sandbox_column(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'project.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("CREATE TABLE projects (id TEXT PRIMARY KEY)")
+            await connection.run_sync(ensure_schema_compatibility)
+            await connection.run_sync(ensure_schema_compatibility)
+        async with engine.connect() as connection:
+            names = {
+                column["name"]
+                for column in await connection.run_sync(
+                    lambda sync: inspect(sync).get_columns("projects")
                 )
-                == 1
+            }
+            indexes = {
+                index["name"]
+                for index in await connection.run_sync(
+                    lambda sync: inspect(sync).get_indexes("projects")
+                )
+            }
+        assert "sandbox_profile_id" in names
+        assert "auto_remediate" in names
+        assert "ix_projects_sandbox_profile_id" in indexes
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_schema_compatibility_adds_notification_test_columns(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'notify.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TABLE notification_integrations (id TEXT PRIMARY KEY)"
             )
+            await connection.run_sync(ensure_schema_compatibility)
+            await connection.run_sync(ensure_schema_compatibility)
+        async with engine.connect() as connection:
+            names = {
+                column["name"]
+                for column in await connection.run_sync(
+                    lambda sync: inspect(sync).get_columns("notification_integrations")
+                )
+            }
+        assert {"last_tested_at", "last_test_status"} <= names
     finally:
         await engine.dispose()
 

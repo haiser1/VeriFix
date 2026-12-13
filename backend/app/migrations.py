@@ -36,27 +36,71 @@ _INCIDENT_COLUMN_UPGRADES = {
     "last_run_id": "VARCHAR(32)",
 }
 
+_PROJECT_COLUMN_UPGRADES = {
+    "sandbox_profile_id": "UUID",
+    "auto_remediate": "BOOLEAN NOT NULL DEFAULT TRUE",
+}
 
-def ensure_schema_compatibility(connection: Connection) -> None:
-    """Add Phase 3 incident columns to databases created by Phase 1.
+_NOTIFICATION_COLUMN_UPGRADES = {
+    "last_tested_at": "TIMESTAMP WITH TIME ZONE",
+    "last_test_status": "VARCHAR(16)",
+}
 
-    ``create_all`` only creates missing tables, so an existing ``incidents``
-    table keeps its Phase 1 columns. Add the columns remediation persistence
-    requires without touching existing rows. Safe to run repeatedly.
-    """
+
+def _add_missing_columns(
+    connection: Connection,
+    table: str,
+    upgrades: dict[str, str],
+) -> None:
     inspector = inspect(connection)
-    if not inspector.has_table("incidents"):
+    if not inspector.has_table(table):
         return
-    existing = {
-        column["name"] for column in inspector.get_columns("incidents")
-    }
-    for name, definition in _INCIDENT_COLUMN_UPGRADES.items():
+    existing = {column["name"] for column in inspector.get_columns(table)}
+    for name, definition in upgrades.items():
         if name in existing:
             continue
-        connection.exec_driver_sql(
-            f"ALTER TABLE incidents ADD COLUMN {name} {definition}"
-        )
-        logger.info("Added missing incidents.%s column", name)
+        connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        logger.info("Added missing %s.%s column", table, name)
+
+
+def ensure_schema_compatibility(connection: Connection) -> None:
+    """Add later-phase columns to databases created by an earlier release.
+
+    ``create_all`` only creates missing tables, so existing tables keep their
+    original columns. Add the columns remediation and sandbox persistence
+    require without touching existing rows. Safe to run repeatedly.
+    """
+    _add_missing_columns(connection, "incidents", _INCIDENT_COLUMN_UPGRADES)
+    _add_missing_columns(connection, "projects", _PROJECT_COLUMN_UPGRADES)
+    _add_missing_columns(connection, "notification_integrations", _NOTIFICATION_COLUMN_UPGRADES)
+    _ensure_project_sandbox_reference(connection)
+
+
+def _ensure_project_sandbox_reference(connection: Connection) -> None:
+    inspector = inspect(connection)
+    if not inspector.has_table("projects"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("projects")}
+    if "sandbox_profile_id" not in columns:
+        return
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_projects_sandbox_profile_id ON projects (sandbox_profile_id)"
+    )
+    if connection.dialect.name != "postgresql":
+        return
+    if not inspector.has_table("sandbox_profiles"):
+        return
+    foreign_keys = inspector.get_foreign_keys("projects")
+    if any(
+        foreign_key.get("constrained_columns") == ["sandbox_profile_id"]
+        for foreign_key in foreign_keys
+    ):
+        return
+    connection.exec_driver_sql(
+        "ALTER TABLE projects ADD CONSTRAINT fk_projects_sandbox_profile_id "
+        "FOREIGN KEY (sandbox_profile_id) REFERENCES sandbox_profiles (id) "
+        "ON DELETE SET NULL"
+    )
 
 
 def migrate_legacy_integrations(connection: Connection) -> int:
@@ -79,9 +123,7 @@ def migrate_legacy_integrations(connection: Connection) -> int:
         if not repo_url:
             continue
         existing = connection.execute(
-            select(Project.__table__.c.id).where(
-                Project.__table__.c.repo_url == repo_url
-            )
+            select(Project.__table__.c.id).where(Project.__table__.c.repo_url == repo_url)
         ).first()
         if existing is not None:
             continue

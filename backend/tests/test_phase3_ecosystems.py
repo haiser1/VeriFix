@@ -37,9 +37,7 @@ CASES = (
         "rust",
         None,
         "src/lib.rs",
-        "pub fn total(unit_price: i32, quantity: i32) -> i32 {\n"
-        "    unit_price * quantity\n"
-        "}\n",
+        "pub fn total(unit_price: i32, quantity: i32) -> i32 {\n    unit_price * quantity\n}\n",
         "cargo_test",
     ),
     (

@@ -36,9 +36,7 @@ def psycopg_connection_url(database_url: str) -> str:
 
 
 def incident_state_serde() -> JsonPlusSerializer:
-    return JsonPlusSerializer(
-        allowed_msgpack_modules=[("app.orchestrator.state", "TraceEvent")]
-    )
+    return JsonPlusSerializer(allowed_msgpack_modules=[("app.orchestrator.state", "TraceEvent")])
 
 
 def _is_postgres(database_url: str) -> bool:
@@ -54,8 +52,6 @@ async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
         return
 
     connection_url = psycopg_connection_url(settings.database_url)
-    async with AsyncPostgresSaver.from_conn_string(
-        connection_url, serde=serde
-    ) as saver:
+    async with AsyncPostgresSaver.from_conn_string(connection_url, serde=serde) as saver:
         await saver.setup()
         yield saver

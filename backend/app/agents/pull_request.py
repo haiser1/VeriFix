@@ -29,9 +29,7 @@ class PullRequestAgent:
         repo = state.get("repo_path", "")
         incident_id = str(state.get("incident_id", ""))
         if not repo or not incident_id:
-            return _escalated(
-                events, "Missing repository or incident id before PR creation"
-            )
+            return _escalated(events, "Missing repository or incident id before PR creation")
 
         hypothesis = state.get("root_cause_hypothesis") or {}
         repro_path = state.get("repro_script_path")

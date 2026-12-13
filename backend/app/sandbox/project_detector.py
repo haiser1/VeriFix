@@ -128,9 +128,7 @@ class ProjectRuntimeProfile:
             return [*prefix, "ruby", "-Itest", test_path]
         if self.test_runner == "phpunit":
             executable = (
-                "vendor/bin/phpunit"
-                if self.package_manager == "composer-vendor"
-                else "phpunit"
+                "vendor/bin/phpunit" if self.package_manager == "composer-vendor" else "phpunit"
             )
             return [executable, test_path]
         if self.test_runner == "dotnet_test":
@@ -280,8 +278,7 @@ def _node_profile(
     test_script = str(scripts.get("test") or "")
 
     is_nuxt = any(k in deps for k in ("nuxt", "nuxt3", "@nuxt/kit")) or any(
-        (repo / name).is_file()
-        for name in ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs")
+        (repo / name).is_file() for name in ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs")
     )
     is_ts = (repo / "tsconfig.json").is_file() or "typescript" in deps
     ecosystem: Ecosystem = "typescript" if is_ts else "javascript"
@@ -290,16 +287,20 @@ def _node_profile(
         "test" if (repo / "test").is_dir() and not (repo / "tests").is_dir() else "tests"
     )
     include_node_modules = (repo / "node_modules").is_dir()
-    framework = "nuxt" if is_nuxt else _framework(
-        " ".join(deps),
-        (
-            ("next", "next"),
-            ("@remix-run", "remix"),
-            ("@sveltejs/kit", "sveltekit"),
-            ("nest", "nestjs"),
-            ("react", "react"),
-            ("vue", "vue"),
-        ),
+    framework = (
+        "nuxt"
+        if is_nuxt
+        else _framework(
+            " ".join(deps),
+            (
+                ("next", "next"),
+                ("@remix-run", "remix"),
+                ("@sveltejs/kit", "sveltekit"),
+                ("nest", "nestjs"),
+                ("react", "react"),
+                ("vue", "vue"),
+            ),
+        )
     )
     package_manager = (
         "pnpm"
@@ -398,13 +399,9 @@ def _jvm_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProfile:
         repo, "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"
     )
     is_maven = (repo / "pom.xml").is_file()
-    is_kotlin = (repo / "src" / "main" / "kotlin").is_dir() or _has_suffix(
-        repo, {".kt"}
-    )
+    is_kotlin = (repo / "src" / "main" / "kotlin").is_dir() or _has_suffix(repo, {".kt"})
     ecosystem: Ecosystem = "kotlin" if is_kotlin else "java"
-    manifest = _read_text(
-        repo, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle"
-    )
+    manifest = _read_text(repo, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle")
     framework = _framework(
         manifest,
         (
@@ -419,9 +416,7 @@ def _jvm_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProfile:
     if is_maven and not is_gradle:
         runner: TestRunner = "maven_test"
         command = (
-            ["./mvnw", "-q", "test"]
-            if _has_executable(repo, "mvnw")
-            else ["mvn", "-q", "test"]
+            ["./mvnw", "-q", "test"] if _has_executable(repo, "mvnw") else ["mvn", "-q", "test"]
         )
         package_manager = "maven"
     else:
@@ -451,18 +446,12 @@ def _ruby_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProfile:
     manifest = _read_text(repo, "Gemfile", "Rakefile")
     framework = _framework(manifest, (("rails", "rails"), ("sinatra", "sinatra")))
     use_rspec = (
-        (repo / "spec").is_dir()
-        or (repo / ".rspec").is_file()
-        or "rspec" in manifest.lower()
+        (repo / "spec").is_dir() or (repo / ".rspec").is_file() or "rspec" in manifest.lower()
     )
     has_bundle = (repo / "Gemfile").is_file()
     if use_rspec:
         runner: TestRunner = "rspec"
-        command = (
-            ["bundle", "exec", "rspec"]
-            if has_bundle
-            else ["rspec"]
-        )
+        command = ["bundle", "exec", "rspec"] if has_bundle else ["rspec"]
         test_dir = "spec"
         filename = "repro_spec.rb"
     else:
@@ -497,14 +486,10 @@ def _ruby_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProfile:
 
 def _php_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProfile:
     manifest = _read_text(repo, "composer.json")
-    framework = _framework(
-        manifest, (("laravel/framework", "laravel"), ("symfony/", "symfony"))
-    )
+    framework = _framework(manifest, (("laravel/framework", "laravel"), ("symfony/", "symfony")))
     vendor_binary = repo / "vendor" / "bin" / "phpunit"
     package_manager = "composer-vendor" if vendor_binary.is_file() else "composer"
-    command = (
-        ["vendor/bin/phpunit"] if package_manager == "composer-vendor" else ["phpunit"]
-    )
+    command = ["vendor/bin/phpunit"] if package_manager == "composer-vendor" else ["phpunit"]
     return ProjectRuntimeProfile(
         ecosystem="php",
         test_runner="phpunit",
@@ -634,9 +619,7 @@ def _detect_base_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProf
         return _go_profile(repo, has_dockerfile)
     if (repo / "Cargo.toml").is_file():
         return _rust_profile(repo, has_dockerfile)
-    if _has_file(
-        repo, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle"
-    ):
+    if _has_file(repo, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle"):
         return _jvm_profile(repo, has_dockerfile)
     if _has_file(
         repo,
@@ -649,17 +632,18 @@ def _detect_base_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProf
         "tox.ini",
     ) or _has_suffix(repo, {".py"}):
         return _python_profile(repo, has_dockerfile)
-    if _has_file(repo, "Gemfile", "Rakefile", "config.ru") or _has_suffix(
-        repo, {".rb"}
-    ):
+    if _has_file(repo, "Gemfile", "Rakefile", "config.ru") or _has_suffix(repo, {".rb"}):
         return _ruby_profile(repo, has_dockerfile)
     if _has_file(repo, "composer.json", "phpunit.xml", "phpunit.xml.dist") or _has_suffix(
         repo, {".php"}
     ):
         return _php_profile(repo, has_dockerfile)
-    if _has_file(repo, "global.json") or any(repo.glob("*.csproj")) or any(
-        repo.glob("*.sln")
-    ) or _has_suffix(repo, {".cs", ".fs"}):
+    if (
+        _has_file(repo, "global.json")
+        or any(repo.glob("*.csproj"))
+        or any(repo.glob("*.sln"))
+        or _has_suffix(repo, {".cs", ".fs"})
+    ):
         return _dotnet_profile(repo, has_dockerfile)
     if (repo / "Package.swift").is_file() or _has_suffix(repo, {".swift"}):
         return _swift_profile(repo, has_dockerfile)
@@ -673,9 +657,7 @@ def _detect_base_profile(repo: Path, has_dockerfile: bool) -> ProjectRuntimeProf
         return _c_family_profile(repo, has_dockerfile)
     return replace(
         _python_profile(repo, has_dockerfile),
-        notes=(
-            "No supported project manifest was detected; defaulted to Python.",
-        ),
+        notes=("No supported project manifest was detected; defaulted to Python.",),
     )
 
 

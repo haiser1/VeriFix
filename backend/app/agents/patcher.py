@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-import asyncio
+import difflib
 import time
+from pathlib import Path
 from typing import Any
 
 from app.agents.common import AgentError, AgentServices, elapsed_ms
-from app.agents.models import PatchPlan
-from app.agents.prompts import PATCHER_SYSTEM, patcher_prompt, runtime_profile_prompt
+from app.agents.models import PatchPlan, RegressionTestPlan
+from app.agents.prompts import (
+    PATCHER_SYSTEM,
+    TEST_REPAIR_SYSTEM,
+    patcher_prompt,
+    runtime_profile_prompt,
+    test_repair_prompt,
+)
 from app.agents.test_results import extract_failed_tests, normalized_output_hash
-from app.agents.triage import code_evidence_for_state
+from app.agents.triage import code_evidence_for_state, failing_test_files
 from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
@@ -50,9 +57,7 @@ class PatcherAgent:
         repro_path = state.get("repro_script_path")
         keep_paths = [repro_path] if repro_path else []
         await services.git.reset_tracked(repo, keep_paths=keep_paths)
-        runtime_profile = detect_project_runtime(
-            repo, services.config.test_command_override
-        )
+        runtime_profile = detect_project_runtime(repo, services.config.test_command_override)
 
         baseline_update: dict[str, Any] = {}
         if not state.get("baseline_captured"):
@@ -67,7 +72,9 @@ class PatcherAgent:
         preserved_test_diff = state.get("test_diff") or ""
         if not preserved_test_diff.strip():
             preserved_test_diff = ""
+        rejected_test_diff = state.get("rejected_test_diff") or ""
         hypothesis = state.get("root_cause_hypothesis") or {}
+        evidence = code_evidence_for_state(services, state)
         try:
             plan = await services.llm.complete_json(
                 system_prompt=PATCHER_SYSTEM,
@@ -77,16 +84,13 @@ class PatcherAgent:
                     fix_strategy=str(hypothesis.get("fix_strategy", "")),
                     repro_path=str(state.get("repro_script_path", "")),
                     repro_code=str(state.get("repro_code", "")),
-                    repro_expected_failure=str(
-                        state.get("repro_expected_failure", "")
-                    ),
+                    repro_expected_failure=str(state.get("repro_expected_failure", "")),
                     repro_stdout=str(state.get("repro_stdout", "")),
                     repro_stderr=str(state.get("repro_stderr", "")),
                     prior_test_diff=preserved_test_diff,
-                    baseline_failures="\n".join(
-                        state.get("baseline_failed_tests") or []
-                    ),
-                    code_evidence=code_evidence_for_state(services, state),
+                    rejected_test_diff=rejected_test_diff,
+                    baseline_failures="\n".join(state.get("baseline_failed_tests") or []),
+                    code_evidence=evidence,
                     previous_failure=state.get("last_stderr", ""),
                     attempt=attempt,
                     runtime_profile=runtime_profile_prompt(runtime_profile),
@@ -108,13 +112,62 @@ class PatcherAgent:
         new_test_diff = plan.test_diff or ""
         if not new_test_diff.strip():
             new_test_diff = ""
+        if repro_path and new_test_diff and _diff_touches_path(new_test_diff, str(repro_path)):
+            new_test_diff = ""
+        failing_tests = [
+            path for path in failing_test_files(state) if not repro_path or path != str(repro_path)
+        ]
+        if attempt > 1 and not new_test_diff and failing_tests:
+            events.append(
+                await services.emit(
+                    state,
+                    node="patcher",
+                    event_type="tool_call",
+                    message="Requested targeted test_diff repair",
+                    attempt=attempt,
+                    data={"failing_tests": failing_tests},
+                )
+            )
+            try:
+                repaired = await services.llm.complete_json(
+                    system_prompt=TEST_REPAIR_SYSTEM,
+                    user_prompt=test_repair_prompt(
+                        failing_tests="\n".join(failing_tests),
+                        previous_failure=str(state.get("last_stderr") or ""),
+                        code_evidence=evidence,
+                        rejected_test_diff=rejected_test_diff,
+                    ),
+                    response_model=RegressionTestPlan,
+                )
+            except Exception as exc:
+                events.append(
+                    await services.emit(
+                        state,
+                        node="patcher",
+                        event_type="error",
+                        message=f"Test repair LLM failed: {exc}",
+                        attempt=attempt,
+                    )
+                )
+                raise AgentError("Test repair LLM failed") from exc
+            new_test_diff = (
+                _diff_from_full_files(repo, repaired.files)
+                if repaired.files
+                else repaired.test_diff
+            )
+            events.append(
+                await services.emit(
+                    state,
+                    node="patcher",
+                    event_type="tool_result",
+                    message="Generated targeted test_diff repair",
+                    attempt=attempt,
+                    data={"summary": repaired.summary, "test_diff": new_test_diff[:4000]},
+                )
+            )
         effective_test_diff = new_test_diff or preserved_test_diff
         app_validation = guard.validate(repo, plan.diff)
-        test_validation = (
-            guard.validate(repo, effective_test_diff)
-            if effective_test_diff
-            else None
-        )
+        test_validation = guard.validate(repo, effective_test_diff) if effective_test_diff else None
         validation_error = _validation_error(
             app_validation,
             test_validation,
@@ -128,13 +181,26 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch rejected by DiffGuard: {validation_error}",
                     attempt=attempt,
-                    data={"errors": validation_error.split("; ")},
+                    data={
+                        "errors": validation_error.split("; "),
+                        "diff": plan.diff[:4000],
+                        "test_diff": effective_test_diff[:4000],
+                    },
                 )
+            )
+            rejected = (
+                effective_test_diff
+                if test_validation is not None and not test_validation.passed
+                else ""
             )
             return {
                 **baseline_update,
                 "attempt_count": attempt,
                 "patch_diff": None,
+                "test_diff": effective_test_diff
+                if test_validation and test_validation.passed
+                else None,
+                "rejected_test_diff": rejected,
                 "patch_summary": plan.summary,
                 "files_changed": [],
                 "last_stderr": validation_error,
@@ -162,6 +228,7 @@ class PatcherAgent:
                 "attempt_count": attempt,
                 "patch_diff": None,
                 "test_diff": preserved_test_diff or None,
+                "rejected_test_diff": effective_test_diff,
                 "patch_summary": plan.summary,
                 "files_changed": [],
                 "last_stderr": str(exc),
@@ -174,15 +241,11 @@ class PatcherAgent:
         combined_diff = plan.diff
         if effective_test_diff:
             combined_diff = f"{combined_diff.rstrip()}\n{effective_test_diff}\n"
-        test_files = (
-            list(test_validation.files_changed) if test_validation is not None else []
-        )
+        test_files = list(test_validation.files_changed) if test_validation is not None else []
         test_note = ""
         if test_files:
             action = "included" if new_test_diff else "preserved"
-            test_note = (
-                f"; {action} test changes in {len(test_files)} file(s)"
-            )
+            test_note = f"; {action} test changes in {len(test_files)} file(s)"
         events.append(
             await services.emit(
                 state,
@@ -206,6 +269,7 @@ class PatcherAgent:
             "attempt_count": attempt,
             "patch_diff": combined_diff,
             "test_diff": effective_test_diff or None,
+            "rejected_test_diff": "",
             "patch_summary": plan.summary,
             "files_changed": list(files_changed),
             "last_stderr": "",
@@ -271,22 +335,38 @@ async def _run_suite(
     incident_id: str,
     phase: str,
 ) -> SandboxResult:
-    if profile.include_node_modules:
-        return await asyncio.to_thread(
-            services.sandbox.run,
-            str(repo),
-            profile.verify_command,
-            28,
-            {"incident": incident_id, "phase": phase},
-            True,
-        )
-    return await asyncio.to_thread(
-        services.sandbox.run,
+    return await services.sandbox.run(
         str(repo),
-        profile.verify_command,
+        services.effective_verify_command(profile.verify_command),
         28,
         {"incident": incident_id, "phase": phase},
+        profile.include_node_modules,
     )
+
+
+def _diff_from_full_files(repo: str, files: dict[str, str]) -> str:
+    root = Path(repo).resolve()
+    chunks: list[str] = []
+    for relative_path, content in files.items():
+        rel = Path(relative_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root) or not target.is_file() or target.is_symlink():
+            continue
+        old = target.read_text(encoding="utf-8", errors="replace")
+        if not content.endswith("\n"):
+            content += "\n"
+        if old == content:
+            continue
+        diff = difflib.unified_diff(
+            old.splitlines(keepends=True),
+            content.splitlines(keepends=True),
+            fromfile=f"a/{rel.as_posix()}",
+            tofile=f"b/{rel.as_posix()}",
+        )
+        chunks.append("".join(diff))
+    return "".join(chunks)
 
 
 def _validation_error(
@@ -306,6 +386,10 @@ def _validation_error(
     if len(combined) > max_files:
         errors.append(f"Patch changes {len(combined)} files; limit is {max_files}")
     return "; ".join(errors) if errors else None
+
+
+def _diff_touches_path(patch_diff: str, path: str) -> bool:
+    return f"a/{path}" in patch_diff or f"b/{path}" in patch_diff
 
 
 def _combined_files(app_validation: Any, test_validation: Any) -> list[str]:

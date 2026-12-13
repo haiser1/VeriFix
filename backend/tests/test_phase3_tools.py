@@ -24,11 +24,17 @@ def test_code_tools_read_and_search_repository(tmp_path: Path) -> None:
     assert "app/orders.py" in refs
     assert "tests/test_orders.py" in refs
 
-    evidence = tools.evidence_for_frames(
-        [{"filename": "app/orders.py", "lineno": 2}]
-    )
+    evidence = tools.evidence_for_frames([{"filename": "app/orders.py", "lineno": 2}])
     assert "### app/orders.py" in evidence
     assert "code = promo" in evidence
+
+
+def test_code_tools_find_local_imports(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    tools = CodeTools(repo, phase3_settings(tmp_path))
+
+    assert tools.related_files("tests/test_orders.py") == ["app/orders.py"]
+    assert tools.related_files("app/orders.py") == []
 
 
 def test_code_tools_reject_unsafe_paths(tmp_path: Path) -> None:
@@ -101,12 +107,9 @@ async def test_observability_fetches_scrubbed_spans_and_logs() -> None:
     assert "[REDACTED_SECRET]" in spans[0]["exception"]
     assert "[REDACTED_EMAIL]" in logs
     assert all(
-        request.headers["Authorization"] == "Bearer observability-secret"
-        for request in captured
+        request.headers["Authorization"] == "Bearer observability-secret" for request in captured
     )
-    assert all(
-        request.url.params["trace_id"] == "trace-123" for request in captured
-    )
+    assert all(request.url.params["trace_id"] == "trace-123" for request in captured)
 
 
 @pytest.mark.asyncio

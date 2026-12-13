@@ -37,10 +37,7 @@ async def list_incidents(
 ) -> IncidentListResponse:
     total = await session.scalar(select(func.count()).select_from(Incident))
     result = await session.execute(
-        select(Incident)
-        .order_by(Incident.last_seen_at.desc())
-        .limit(limit)
-        .offset(offset)
+        select(Incident).order_by(Incident.last_seen_at.desc()).limit(limit).offset(offset)
     )
     incidents = [IncidentRead.model_validate(item) for item in result.scalars()]
     return IncidentListResponse(items=incidents, total=int(total or 0))

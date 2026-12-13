@@ -210,8 +210,8 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
     fixed_source = (
         "def create_order(promo):\n"
         "    promo = promo or {}\n"
-        "    code = promo.get(\"code\", \"\")\n"
-        "    return {\"promo_code\": code}\n"
+        '    code = promo.get("code", "")\n'
+        '    return {"promo_code": code}\n'
     )
     second_patch = diff_for(repo, {"app/orders.py": fixed_source})
     llm = FakeLLM(
@@ -237,15 +237,11 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
             sandbox_result(1, stdout="1 failed"),
             sandbox_result(
                 1,
-                stdout=(
-                    "FAILED tests/test_orders.py::test_existing - AssertionError"
-                ),
+                stdout=("FAILED tests/test_orders.py::test_existing - AssertionError"),
             ),
             sandbox_result(
                 1,
-                stdout=(
-                    "FAILED tests/test_repro.py::test_repro - AssertionError"
-                ),
+                stdout=("FAILED tests/test_repro.py::test_repro - AssertionError"),
             ),
             sandbox_result(0, stdout="5 passed"),
         ]
@@ -350,4 +346,3 @@ async def test_remediation_service_handles_missing_incident(
     result = await service.run("missing")
 
     assert result.status == "not_found"
-

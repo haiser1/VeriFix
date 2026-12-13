@@ -5,8 +5,18 @@ import type {
   Incident,
   IncidentListResponse,
   IncidentTraceResponse,
+  IntegrationCategory,
+  IntegrationPayload,
+  IntegrationRecord,
+  IntegrationTestResponse,
+  Project,
+  ProjectPayload,
+  ProjectResolvedStatus,
   RemediationRunListResponse,
   RemediationStartResponse,
+  SandboxPreset,
+  SandboxProfile,
+  SandboxProfilePayload,
 } from "./types";
 
 export const API_BASE = (
@@ -39,6 +49,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       const body = (await response.json()) as { detail?: unknown };
       if (typeof body.detail === "string") {
         detail = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        detail = body.detail
+          .map((entry) => {
+            if (typeof entry === "string") return entry;
+            if (entry && typeof entry === "object" && "msg" in entry) {
+              return String((entry as { msg: unknown }).msg);
+            }
+            return JSON.stringify(entry);
+          })
+          .join("; ");
       }
     } catch {
       // Keep the HTTP fallback when the body is not JSON.
@@ -46,6 +66,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(detail, response.status);
   }
 
+  if (response.status === 204) {
+    return undefined as T;
+  }
   return (await response.json()) as T;
 }
 
@@ -101,6 +124,123 @@ export const verifixApi = {
       method: "POST",
       body: JSON.stringify({ scenario, auto_start: true }),
     });
+  },
+
+  listIntegrations(category: IntegrationCategory): Promise<IntegrationRecord[]> {
+    return request(`/api/v1/integrations/${category}`);
+  },
+
+  createIntegration(
+    category: IntegrationCategory,
+    payload: IntegrationPayload,
+  ): Promise<IntegrationRecord> {
+    return request(`/api/v1/integrations/${category}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateIntegration(
+    category: IntegrationCategory,
+    integrationId: string,
+    payload: IntegrationPayload,
+  ): Promise<IntegrationRecord> {
+    return request(
+      `/api/v1/integrations/${category}/${encodeURIComponent(integrationId)}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    );
+  },
+
+  deleteIntegration(
+    category: IntegrationCategory,
+    integrationId: string,
+  ): Promise<void> {
+    return request(
+      `/api/v1/integrations/${category}/${encodeURIComponent(integrationId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  testIntegration(
+    category: IntegrationCategory,
+    integrationId: string,
+  ): Promise<IntegrationTestResponse> {
+    return request(
+      `/api/v1/integrations/${category}/${encodeURIComponent(integrationId)}/test`,
+      { method: "POST" },
+    );
+  },
+
+  listProjects(): Promise<Project[]> {
+    return request("/api/v1/projects");
+  },
+
+  createProject(payload: ProjectPayload): Promise<Project> {
+    return request("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateProject(projectId: string, payload: ProjectPayload): Promise<Project> {
+    return request(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteProject(projectId: string): Promise<void> {
+    return request(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  getProjectResolvedStatus(projectId: string): Promise<ProjectResolvedStatus> {
+    return request(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/resolved-status`,
+    );
+  },
+
+  listSandboxProfiles(): Promise<SandboxProfile[]> {
+    return request("/api/v1/sandboxes");
+  },
+
+  listSandboxPresets(): Promise<SandboxPreset[]> {
+    return request("/api/v1/sandboxes/presets");
+  },
+
+  createSandboxProfile(
+    payload: SandboxProfilePayload,
+  ): Promise<SandboxProfile> {
+    return request("/api/v1/sandboxes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateSandboxProfile(
+    profileId: string,
+    payload: SandboxProfilePayload,
+  ): Promise<SandboxProfile> {
+    return request(`/api/v1/sandboxes/${encodeURIComponent(profileId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteSandboxProfile(profileId: string): Promise<void> {
+    return request(`/api/v1/sandboxes/${encodeURIComponent(profileId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  buildSandboxProfile(profileId: string, force = false): Promise<SandboxProfile> {
+    return request(
+      `/api/v1/sandboxes/${encodeURIComponent(profileId)}/build${
+        force ? "?force=true" : ""
+      }`,
+      { method: "POST" },
+    );
   },
 };
 

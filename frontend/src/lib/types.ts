@@ -114,3 +114,196 @@ export type StreamState =
   | "error";
 
 export type DemoScenario = "promo" | "fx" | "inventory";
+
+export type IntegrationCategory =
+  | "vcs"
+  | "observability"
+  | "llm"
+  | "notifications";
+
+export interface VcsIntegration {
+  id: string;
+  name: string;
+  provider: string;
+  api_url: string;
+  token_hint: string | null;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ObservabilityIntegration {
+  id: string;
+  name: string;
+  provider: string;
+  api_url: string | null;
+  logs_url: string | null;
+  org_slug: string | null;
+  token_hint: string | null;
+  has_webhook_secret: boolean;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LlmIntegration {
+  id: string;
+  name: string;
+  provider: string;
+  base_url: string | null;
+  fast_model: string;
+  reasoning_model: string;
+  api_key_hint: string | null;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationIntegration {
+  id: string;
+  name: string;
+  provider: string;
+  webhook_hint: string | null;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  created_at: string;
+}
+
+export type IntegrationRecord =
+  | VcsIntegration
+  | ObservabilityIntegration
+  | LlmIntegration
+  | NotificationIntegration;
+
+export interface IntegrationPayload {
+  name?: string;
+  provider?: string;
+  api_url?: string | null;
+  logs_url?: string | null;
+  org_slug?: string | null;
+  token?: string;
+  api_token?: string;
+  webhook_secret?: string;
+  base_url?: string | null;
+  fast_model?: string;
+  reasoning_model?: string;
+  api_key?: string;
+  webhook_url?: string;
+}
+
+export interface IntegrationTestResponse {
+  category: IntegrationCategory;
+  integration_id: string;
+  ok: boolean;
+  status_code: number | null;
+  message: string;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  repo_url: string;
+  default_branch: string;
+  service_name: string | null;
+  observability_project_slug: string | null;
+  vcs_integration_id: string | null;
+  observability_integration_id: string | null;
+  llm_integration_id: string | null;
+  notification_integration_id: string | null;
+  sandbox_profile_id: string | null;
+  branch_prefix: string;
+  confidence_threshold: number;
+  test_command_override: string | null;
+  auto_remediate: boolean;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectPayload {
+  name: string;
+  repo_url: string;
+  default_branch: string;
+  service_name: string | null;
+  observability_project_slug: string | null;
+  vcs_integration_id: string | null;
+  observability_integration_id: string | null;
+  llm_integration_id: string | null;
+  notification_integration_id: string | null;
+  sandbox_profile_id: string | null;
+  branch_prefix: string;
+  confidence_threshold: number;
+  test_command_override: string | null;
+  auto_remediate: boolean;
+  is_active: boolean;
+}
+
+export interface ProjectResolvedStatus {
+  project_id: string;
+  repo_url: string;
+  service_name: string | null;
+  default_branch: string;
+  branch_prefix: string;
+  confidence_threshold: number;
+  sources: Record<string, "database" | "env" | "none">;
+  vcs_configured: boolean;
+  observability_configured: boolean;
+  llm_configured: boolean;
+  notification_configured: boolean;
+  vcs_provider: string;
+  observability_provider: string;
+  llm_provider: string | null;
+  llm_fast_model: string | null;
+  llm_reasoning_model: string | null;
+  notification_provider: string;
+}
+
+export type SandboxEcosystem = "python" | "node" | "go";
+export type SandboxBuildStatus = "pending" | "building" | "ready" | "failed";
+
+export interface SandboxProfile {
+  id: string;
+  name: string;
+  ecosystem: SandboxEcosystem;
+  base_image: string;
+  system_packages: string[];
+  language_packages: string[];
+  default_test_command: string;
+  memory_limit_mb: number;
+  timeout_seconds: number;
+  config_hash: string;
+  cached_image_tag: string | null;
+  build_status: SandboxBuildStatus;
+  build_error: string | null;
+  last_built_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SandboxProfilePayload {
+  name: string;
+  ecosystem: SandboxEcosystem;
+  base_image: string;
+  system_packages: string[];
+  language_packages: string[];
+  default_test_command: string;
+  memory_limit_mb: number;
+  timeout_seconds: number;
+}
+
+export interface SandboxPreset {
+  key: string;
+  name: string;
+  ecosystem: SandboxEcosystem;
+  base_image: string;
+  system_packages: string[];
+  language_packages: string[];
+  default_test_command: string;
+  memory_limit_mb: number;
+  timeout_seconds: number;
+}

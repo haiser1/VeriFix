@@ -222,21 +222,20 @@ def test_phase3_dod(
     if os.environ.get("VERIFIX_RUN_DOD") != "1":
         pytest.skip("Set VERIFIX_RUN_DOD=1 to run the Phase 3 DoD check")
 
-    base_commit = os.environ.get(
-        "VERIFIX_DOD_BASE_COMMIT", DEFAULT_BASE_COMMIT
-    ).strip()
+    base_commit = os.environ.get("VERIFIX_DOD_BASE_COMMIT", DEFAULT_BASE_COMMIT).strip()
     repo_url = os.environ.get("VERIFIX_DOD_REPO_URL", DEFAULT_REPO_URL)
     live = os.environ.get("VERIFIX_DOD_PR") == "1"
-    incident_id = (
-        os.environ.get("VERIFIX_DOD_INCIDENT_ID", "").strip()
-        or f"p3{uuid4().hex[:6]}"
-    )
+    incident_id = os.environ.get("VERIFIX_DOD_INCIDENT_ID", "").strip() or f"p3{uuid4().hex[:6]}"
     if len(incident_id) > 32:
         pytest.skip("VERIFIX_DOD_INCIDENT_ID must be at most 32 characters")
 
-    config = asyncio.run(_live_config(repo_url)) if live else ResolvedProjectConfig(
-        repo_url=repo_url,
-        default_branch="main",
+    config = (
+        asyncio.run(_live_config(repo_url))
+        if live
+        else ResolvedProjectConfig(
+            repo_url=repo_url,
+            default_branch="main",
+        )
     )
     if config is None:
         pytest.skip(
@@ -252,9 +251,7 @@ def test_phase3_dod(
         github_pr_base_branch="main",
     )
     ops = GitOps(clone_settings)
-    info = asyncio.run(
-        ops.clone(repo_url, "phase3-dod", base_commit=base_commit, config=config)
-    )
+    info = asyncio.run(ops.clone(repo_url, "phase3-dod", base_commit=base_commit, config=config))
     repo = Path(info.path)
     assert info.resolved_commit == base_commit
     assert (repo / "app" / "orders.py").is_file()
@@ -265,9 +262,7 @@ def test_phase3_dod(
         repo,
         {"app/orders.py": original_orders + FIRST_ATTEMPT_SUFFIX},
     )
-    original_observability = (repo / "tests" / "test_observability.py").read_text(
-        encoding="utf-8"
-    )
+    original_observability = (repo / "tests" / "test_observability.py").read_text(encoding="utf-8")
     fixed_observability = original_observability.replace(
         STALE_OBSERVABILITY_REQUEST, UPDATED_OBSERVABILITY_REQUEST
     ).replace(
@@ -294,7 +289,7 @@ def test_phase3_dod(
                     "API model allows promo to be omitted."
                 ),
                 suspected_files=["app/orders.py"],
-                evidence=["promo_code = request.promo[\"code\"]"],
+                evidence=['promo_code = request.promo["code"]'],
                 fix_strategy=(
                     "Default a missing promo mapping to an empty mapping, derive "
                     "an empty promo code, and skip discounting."
@@ -360,9 +355,7 @@ def test_phase3_dod(
     async def run_service() -> Any:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
-        factory = async_sessionmaker(
-            engine, class_=AsyncSession, expire_on_commit=False
-        )
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         async with factory() as session:
             session.add(
                 Incident(

@@ -83,9 +83,7 @@ async def test_create_4_integrations_link_to_project_and_resolve(
     )
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
-    ) as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         vcs_res = await client.post(
             "/api/v1/integrations/vcs",
             json={
@@ -162,9 +160,7 @@ async def test_create_4_integrations_link_to_project_and_resolve(
         project_id = proj_res.json()["id"]
         assert proj_res.json()["repo_url"] == "acme/orders-api"
 
-        status_res = await client.get(
-            f"/api/v1/projects/{project_id}/resolved-status"
-        )
+        status_res = await client.get(f"/api/v1/projects/{project_id}/resolved-status")
         assert status_res.status_code == 200
         status_body = status_res.json()
         assert status_body["sources"] == {
@@ -221,6 +217,7 @@ async def test_resolver_matches_repo_url_and_service_name_with_env_fallback(
             session, service_name="billing-service", settings=settings
         )
         assert by_service.repo_url == "acme/billing-api"
+        assert by_service.auto_remediate is True
         assert by_service.vcs.token == "db-vcs-token-1234"
         assert by_service.llm.fast_model == "gpt-4.1-mini"
         assert by_service.llm.reasoning_model == "gpt-4.1"
@@ -257,9 +254,7 @@ async def test_get_endpoints_never_call_decrypt_and_put_preserves_masked_token(
     )
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
-    ) as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         created = await client.post(
             "/api/v1/integrations/vcs",
             json={
@@ -347,9 +342,7 @@ async def test_connection_tester_updates_status_and_webhook_hmac(
     monkeypatch.setattr("app.api.integrations._probe", _fake_probe)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
-    ) as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         obs_res = await client.post(
             "/api/v1/integrations/observability",
             json={
@@ -363,12 +356,30 @@ async def test_connection_tester_updates_status_and_webhook_hmac(
         assert obs_res.status_code == 201
         obs_id = obs_res.json()["id"]
 
-        test_res = await client.post(
-            f"/api/v1/integrations/observability/{obs_id}/test"
-        )
+        test_res = await client.post(f"/api/v1/integrations/observability/{obs_id}/test")
         assert test_res.status_code == 200
         assert test_res.json()["ok"] is True
         assert test_res.json()["last_test_status"] == "ok"
+
+        notif_res = await client.post(
+            "/api/v1/integrations/notifications",
+            json={
+                "name": "Slack Alerts",
+                "provider": "slack",
+                "webhook_url": "https://hooks.slack.com/services/T00/B00/XXXX1234",
+            },
+        )
+        assert notif_res.status_code == 201
+        notif_id = notif_res.json()["id"]
+
+        notif_test = await client.post(f"/api/v1/integrations/notifications/{notif_id}/test")
+        assert notif_test.status_code == 200
+        assert notif_test.json()["last_test_status"] == "ok"
+
+        notif_get = await client.get(f"/api/v1/integrations/notifications/{notif_id}")
+        assert notif_get.status_code == 200
+        assert notif_get.json()["last_test_status"] == "ok"
+        assert notif_get.json()["last_tested_at"] is not None
 
         proj_res = await client.post(
             "/api/v1/projects",
@@ -409,9 +420,7 @@ async def test_connection_tester_updates_status_and_webhook_hmac(
             },
         }
         raw_body = json.dumps(payload).encode("utf-8")
-        sig = hmac.new(
-            b"hmac-secret-key", raw_body, hashlib.sha256
-        ).hexdigest()
+        sig = hmac.new(b"hmac-secret-key", raw_body, hashlib.sha256).hexdigest()
 
         bad_webhook = await client.post(
             "/api/v1/webhooks/ingest",

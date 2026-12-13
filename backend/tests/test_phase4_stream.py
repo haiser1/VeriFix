@@ -88,6 +88,10 @@ async def test_stream_replays_events_and_finishes_terminal_run(
     assert "id: evt-1" in body
     assert "id: evt-2" in body
     assert "event: trace" in body
+    assert "event: status" in body
+    status_frame = next(frame for frame in body.split("\n\n") if "event: status" in frame)
+    assert '"run_id":"run-stream"' in status_frame
+    assert '"status":"resolved"' in status_frame
     assert "event: done" in body
     assert '"run_id":"run-stream"' in body
 
@@ -154,11 +158,15 @@ async def test_stream_falls_back_to_database_polling(
         cursor=None,
     )
     try:
-        first = await asyncio.wait_for(stream.__anext__(), timeout=3)
-        second = await asyncio.wait_for(stream.__anext__(), timeout=3)
+        frames = [await asyncio.wait_for(stream.__anext__(), timeout=3)]
+        while len(frames) < 4:
+            frames.append(await asyncio.wait_for(stream.__anext__(), timeout=3))
     finally:
         await stream.aclose()
         await producer
 
-    assert "id: evt-live" in first
-    assert "event: done" in second
+    status_frames = [frame for frame in frames if "event: status" in frame]
+    assert any('"status":"running"' in frame for frame in status_frames)
+    assert any('"status":"resolved"' in frame for frame in status_frames)
+    assert any("id: evt-live" in frame for frame in frames)
+    assert "event: done" in frames[-1]

@@ -7,6 +7,7 @@ from app.models.integrations import (
     VcsIntegration,
 )
 from app.models.remediation import RemediationEvent, RemediationRun
+from app.models.sandbox import SandboxProfile
 
 __all__ = [
     "Incident",
@@ -16,6 +17,7 @@ __all__ = [
     "Project",
     "RemediationEvent",
     "RemediationRun",
+    "SandboxProfile",
     "VcsIntegration",
     "utcnow",
 ]

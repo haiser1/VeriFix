@@ -18,6 +18,7 @@ from app.models import (
     NotificationIntegration,
     ObservabilityIntegration,
     Project,
+    SandboxProfile,
     VcsIntegration,
 )
 from app.schemas import (
@@ -37,12 +38,14 @@ async def _verify_fk_targets(
     obs_id: UUID | None = None,
     llm_id: UUID | None = None,
     notif_id: UUID | None = None,
+    sandbox_id: UUID | None = None,
 ) -> None:
     checks: list[tuple[type[object], UUID | None, str]] = [
         (VcsIntegration, vcs_id, "vcs_integration_id"),
         (ObservabilityIntegration, obs_id, "observability_integration_id"),
         (LlmIntegration, llm_id, "llm_integration_id"),
         (NotificationIntegration, notif_id, "notification_integration_id"),
+        (SandboxProfile, sandbox_id, "sandbox_profile_id"),
     ]
     for model, target_id, field_name in checks:
         if target_id is not None and await session.get(model, target_id) is None:
@@ -73,6 +76,7 @@ async def create_project(
         obs_id=payload.observability_integration_id,
         llm_id=payload.llm_integration_id,
         notif_id=payload.notification_integration_id,
+        sandbox_id=payload.sandbox_profile_id,
     )
     record = Project(
         name=payload.name,
@@ -84,9 +88,11 @@ async def create_project(
         observability_integration_id=payload.observability_integration_id,
         llm_integration_id=payload.llm_integration_id,
         notification_integration_id=payload.notification_integration_id,
+        sandbox_profile_id=payload.sandbox_profile_id,
         branch_prefix=payload.branch_prefix,
         confidence_threshold=payload.confidence_threshold,
         test_command_override=payload.test_command_override,
+        auto_remediate=payload.auto_remediate,
         is_active=payload.is_active,
     )
     session.add(record)
@@ -143,6 +149,9 @@ async def update_project(
         else None,
         notif_id=payload.notification_integration_id
         if "notification_integration_id" in payload.model_fields_set
+        else None,
+        sandbox_id=payload.sandbox_profile_id
+        if "sandbox_profile_id" in payload.model_fields_set
         else None,
     )
 
@@ -212,8 +221,7 @@ async def get_project_resolved_status(
             resolved.observability.api_url or resolved.observability.logs_url
         ),
         llm_configured=bool(
-            resolved.llm.provider
-            and (resolved.llm.api_key or resolved.llm.provider == "ollama")
+            resolved.llm.provider and (resolved.llm.api_key or resolved.llm.provider == "ollama")
         ),
         notification_configured=bool(resolved.notification.webhook_url),
         vcs_provider=resolved.vcs.provider,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,7 +24,8 @@ from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
 from app.orchestrator.graph import build_graph
 from app.orchestrator.state import IncidentState, TraceEventType, make_event
-from app.sandbox.runner import SandboxRunner
+from app.sandbox.executor import ConfiguredSandboxRunner
+from app.sandbox.runner import SandboxResult
 from app.tools.git_ops import GitError, GitOps
 
 logger = logging.getLogger(__name__)
@@ -55,6 +58,30 @@ class RemediationResult:
     failure_reason: str = ""
 
 
+class _AsyncSandboxAdapter:
+    """Adapt injected synchronous runners used by legacy tests and DoD checks."""
+
+    def __init__(self, runner: Any) -> None:
+        self._runner = runner
+
+    async def run(
+        self,
+        workspace: str,
+        command: list[str],
+        timeout_seconds: int | None = None,
+        labels: dict[str, str] | None = None,
+        include_node_modules: bool = False,
+    ) -> SandboxResult:
+        return await asyncio.to_thread(
+            self._runner.run,
+            workspace,
+            command,
+            timeout_seconds,
+            labels,
+            include_node_modules,
+        )
+
+
 class RemediationService:
     def __init__(
         self,
@@ -63,23 +90,19 @@ class RemediationService:
         session_factory: SessionFactory,
         redis: Any | None,
         checkpointer: Any | None = None,
-        sandbox_runner: SandboxRunner | None = None,
+        sandbox_runner: Any | None = None,
         llm_factory: LLMFactory = build_llm,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._redis = redis
-        self._checkpointer = checkpointer or InMemorySaver(
-            serde=incident_state_serde()
-        )
-        self._sandbox = sandbox_runner or SandboxRunner(settings)
-        self._owns_sandbox = sandbox_runner is None
+        self._checkpointer = checkpointer or InMemorySaver(serde=incident_state_serde())
+        self._sandbox = sandbox_runner
         self._llm_factory = llm_factory
         self._publisher = DurableEventPublisher(redis, session_factory)
 
     def close(self) -> None:
-        if self._owns_sandbox:
-            self._sandbox.close()
+        return None
 
     async def enqueue(self, incident_id: str) -> str | None:
         """Create a durable run unless another run is still active."""
@@ -117,9 +140,7 @@ class RemediationService:
         lock_acquired = False
         if self._redis is not None:
             try:
-                lock_acquired = bool(
-                    await self._redis.set(lock_key, run_id, nx=True, ex=3600)
-                )
+                lock_acquired = bool(await self._redis.set(lock_key, run_id, nx=True, ex=3600))
             except Exception as exc:  # noqa: BLE001 - Redis is not the source of truth
                 logger.warning("Remediation lock unavailable: %s", exc)
                 lock_acquired = True
@@ -159,13 +180,9 @@ class RemediationService:
         config: ResolvedProjectConfig | None = None
         try:
             async with self._session_factory() as session:
-                config = await resolve_project_config(
-                    session, incident.repo_url, self._settings
-                )
+                config = await resolve_project_config(session, incident.repo_url, self._settings)
             await self._set_status(incident_id, "triaging", run_id=run_id)
-            llm = self._llm_factory(
-                LLMRuntime.from_settings(self._settings), config
-            )
+            llm = self._llm_factory(LLMRuntime.from_settings(self._settings), config)
             await self._publish(
                 incident_id,
                 run_id,
@@ -181,22 +198,29 @@ class RemediationService:
                 base_commit=incident.base_commit,
                 config=config,
             )
-            services = AgentServices(
-                settings=self._settings,
-                config=config,
-                llm=llm,
-                publisher=self._publisher,
-                git=git,
-                sandbox=self._sandbox,
-            )
-            initial_state = _initial_state(incident, info.path, run_id)
-            graph = build_graph(services, checkpointer=self._checkpointer)
-            run_config = {
-                "configurable": {
-                    "thread_id": run.thread_id,
-                }
-            }
+            created: ConfiguredSandboxRunner | None = None
+            sandbox = self._sandbox
             try:
+                if sandbox is None:
+                    created = ConfiguredSandboxRunner(self._settings, config.sandbox)
+                    sandbox = created
+                elif not inspect.iscoroutinefunction(getattr(sandbox, "run", None)):
+                    sandbox = _AsyncSandboxAdapter(sandbox)
+                services = AgentServices(
+                    settings=self._settings,
+                    config=config,
+                    llm=llm,
+                    publisher=self._publisher,
+                    git=git,
+                    sandbox=sandbox,
+                )
+                initial_state = _initial_state(incident, info.path, run_id)
+                graph = build_graph(services, checkpointer=self._checkpointer)
+                run_config = {
+                    "configurable": {
+                        "thread_id": run.thread_id,
+                    }
+                }
                 async for node_update in graph.astream(
                     initial_state,
                     config=run_config,
@@ -226,16 +250,14 @@ class RemediationService:
                     failure_reason=str(values.get("failure_reason", "")),
                 )
             finally:
+                if created is not None:
+                    created.close()
                 await llm.aclose()
         except GitError as exc:
-            return await self._fail(
-                incident_id, run_id, f"Repository preparation failed: {exc}"
-            )
+            return await self._fail(incident_id, run_id, f"Repository preparation failed: {exc}")
         except Exception as exc:  # noqa: BLE001 - background jobs must not crash the app
             logger.exception("Remediation failed for incident %s", incident_id)
-            return await self._fail(
-                incident_id, run_id, f"Remediation failed: {exc}"
-            )
+            return await self._fail(incident_id, run_id, f"Remediation failed: {exc}")
 
     async def _load_records(
         self, incident_id: str, run_id: str
@@ -245,16 +267,12 @@ class RemediationService:
             run = await session.get(RemediationRun, run_id)
             return incident, run
 
-    async def _persist_update(
-        self, incident_id: str, run_id: str, update_payload: Any
-    ) -> None:
+    async def _persist_update(self, incident_id: str, run_id: str, update_payload: Any) -> None:
         if not isinstance(update_payload, dict):
             return
         for partial in update_payload.values():
             if isinstance(partial, dict) and isinstance(partial.get("status"), str):
-                await self._set_status(
-                    incident_id, str(partial["status"]), run_id=run_id
-                )
+                await self._set_status(incident_id, str(partial["status"]), run_id=run_id)
 
     async def _set_status(
         self, incident_id: str, status: str, *, run_id: str | None = None
@@ -265,9 +283,7 @@ class RemediationService:
             values["failure_reason"] = ""
         async with self._session_factory() as session:
             await session.execute(
-                update(Incident)
-                .where(Incident.incident_id == incident_id)
-                .values(**values)
+                update(Incident).where(Incident.incident_id == incident_id).values(**values)
             )
             if run_id is not None:
                 run_values: dict[str, Any] = {
@@ -275,9 +291,7 @@ class RemediationService:
                     "updated_at": now,
                 }
                 if status != "queued":
-                    run_values["started_at"] = func.coalesce(
-                        RemediationRun.started_at, now
-                    )
+                    run_values["started_at"] = func.coalesce(RemediationRun.started_at, now)
                     run_values["finished_at"] = None
                 if status in TERMINAL_RUN_STATUSES:
                     run_values["finished_at"] = now
@@ -328,9 +342,7 @@ class RemediationService:
             )
             await session.commit()
 
-    async def _fail(
-        self, incident_id: str, run_id: str, reason: str
-    ) -> RemediationResult:
+    async def _fail(self, incident_id: str, run_id: str, reason: str) -> RemediationResult:
         await self._finish_run(
             incident_id=incident_id,
             run_id=run_id,
@@ -383,12 +395,14 @@ async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
     reason = "Backend restarted before remediation finished; retry the incident"
     async with session_factory() as session:
         runs = (
-            await session.execute(
-                select(RemediationRun).where(
-                    RemediationRun.status.in_(ACTIVE_RUN_STATUSES)
+            (
+                await session.execute(
+                    select(RemediationRun).where(RemediationRun.status.in_(ACTIVE_RUN_STATUSES))
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if not runs:
             return 0
         run_ids = [run.run_id for run in runs]
@@ -419,9 +433,7 @@ async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
         return len(run_ids)
 
 
-def _initial_state(
-    incident: Incident, repo_path: str, run_id: str
-) -> IncidentState:
+def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentState:
     frames = incident.top_frames if isinstance(incident.top_frames, list) else []
     suspected = []
     for frame in frames:

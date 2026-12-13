@@ -58,6 +58,4 @@ def test_demo_declared_dependencies_are_covered_by_sandbox_requirements(
 
     assert demo_dependencies
     assert demo_dependencies <= sandbox_dependencies
-    assert "requirements.txt" in (SANDBOX_DIR / "Dockerfile").read_text(
-        encoding="utf-8"
-    )
+    assert "requirements.txt" in (SANDBOX_DIR / "Dockerfile").read_text(encoding="utf-8")

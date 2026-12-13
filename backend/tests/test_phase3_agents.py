@@ -8,7 +8,7 @@ import pytest
 
 from app.agents.common import AgentError, AgentServices
 from app.agents.escalation import EscalationAgent
-from app.agents.models import PatchPlan, ReproPlan, RootCauseHypothesis
+from app.agents.models import PatchPlan, RegressionTestPlan, ReproPlan, RootCauseHypothesis
 from app.agents.patcher import PatcherAgent
 from app.agents.pull_request import PullRequestAgent
 from app.agents.reproducer import ReproducerAgent, _looks_like_test_failure
@@ -35,11 +35,12 @@ def _services(
     sandbox: FakeSandbox,
     *,
     git_ops: Any | None = None,
+    config: Any | None = None,
 ) -> AgentServices:
     settings = phase3_settings(tmp_path)
     return AgentServices(
         settings=settings,
-        config=fake_config(),
+        config=config if config is not None else fake_config(),
         llm=llm,
         publisher=RecordingPublisher(),
         git=git_ops if git_ops is not None else GitOps(settings),
@@ -52,7 +53,7 @@ def _hypothesis() -> RootCauseHypothesis:
         summary="Missing promo crashes",
         root_cause="promo is optional but indexed directly",
         suspected_files=["app/orders.py", "app/missing.py", "../evil.py"],
-        evidence=["promo[\"code\"]"],
+        evidence=['promo["code"]'],
         fix_strategy="Default missing promo to an empty mapping",
         confidence=0.91,
     )
@@ -69,9 +70,7 @@ async def test_triage_sanitizes_suspected_files_and_emits_events(
         "repo_path": str(repo),
         "error_summary": "TypeError: NoneType",
         "stack_trace": "Traceback...",
-        "top_frames": [
-            {"filename": "app/orders.py", "lineno": 2, "function": "create_order"}
-        ],
+        "top_frames": [{"filename": "app/orders.py", "lineno": 2, "function": "create_order"}],
         "trace_id": None,
     }
 
@@ -147,10 +146,69 @@ async def test_reproducer_writes_failing_test_and_verifies_it(
 
     assert update["repro_verified"] is True
     assert update["status"] == "reproducing"
-    assert (repo / "tests" / "test_repro.py").read_text(encoding="utf-8").startswith(
-        "from app.orders"
+    assert (
+        (repo / "tests" / "test_repro.py").read_text(encoding="utf-8").startswith("from app.orders")
     )
     assert sandbox.calls[0]["labels"]["phase"] == "reproducer"
+    assert update["trace_events"][-1].event_type == "node_end"
+
+
+@pytest.mark.asyncio
+async def test_reproducer_repairs_invalid_reproduction_test(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    first = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code="def test_repro():\n    assert True\n",
+        summary="invalid request",
+    )
+    repaired = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code=(
+            "import pytest\n"
+            "from app.orders import create_order\n"
+            "\n"
+            "def test_repro():\n"
+            "    create_order(None)\n"
+        ),
+        summary="corrected reproduction",
+    )
+    llm = FakeLLM([first, repaired])
+    sandbox = FakeSandbox(
+        [
+            sandbox_result(
+                1,
+                stdout=(
+                    "FAILED tests/test_repro.py::test_repro - "
+                    "ValidationError: items.0.sku Field required"
+                ),
+            ),
+            sandbox_result(
+                1,
+                stdout=(
+                    "FAILED tests/test_repro.py::test_repro - "
+                    "TypeError: 'NoneType' object is not subscriptable"
+                ),
+            ),
+        ]
+    )
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "exception_type": "TypeError",
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+    }
+
+    update = await ReproducerAgent(_services(tmp_path, llm, sandbox))(state)
+
+    assert update["repro_verified"] is True
+    assert len(llm.calls) == 2
+    assert "Previous test code" in llm.calls[1]["user_prompt"]
+    assert "ValidationError" in llm.calls[1]["user_prompt"]
+    assert (repo / "tests" / "test_repro.py").read_text(encoding="utf-8") == repaired.test_code
+    assert [call["labels"]["phase"] for call in sandbox.calls] == [
+        "reproducer",
+        "reproducer",
+    ]
     assert update["trace_events"][-1].event_type == "node_end"
 
 
@@ -178,9 +236,7 @@ async def test_reproducer_rejects_environment_and_wrong_exception_failures(
             )
         ]
     )
-    infra = ReproducerAgent(
-        _services(tmp_path, FakeLLM([plan]), infra_sandbox)
-    )
+    infra = ReproducerAgent(_services(tmp_path, FakeLLM([plan]), infra_sandbox))
     update = await infra(state)
     assert update["repro_verified"] is False
     assert "environment" in str(update["failure_reason"])
@@ -198,10 +254,7 @@ async def test_reproducer_rejects_environment_and_wrong_exception_failures(
                 [
                     sandbox_result(
                         1,
-                        stdout=(
-                            "FAILED tests/test_repro.py::test_repro - "
-                            "KeyError: 'code'"
-                        ),
+                        stdout=("FAILED tests/test_repro.py::test_repro - KeyError: 'code'"),
                     )
                 ]
             ),
@@ -268,9 +321,7 @@ async def test_patcher_preserves_test_diff_and_sends_repro_context(
         repo,
         {
             "tests/test_orders.py": (
-                f"{original_test}\n\n"
-                "def test_seeded_regression():\n"
-                "    assert True\n"
+                f"{original_test}\n\ndef test_seeded_regression():\n    assert True\n"
             )
         },
     )
@@ -291,15 +342,21 @@ async def test_patcher_preserves_test_diff_and_sends_repro_context(
                 summary="second",
                 confidence=0.9,
             ),
+            RegressionTestPlan(
+                files={
+                    "tests/test_orders.py": (
+                        f"{original_test}\n\ndef test_seeded_regression():\n    assert True\n"
+                    )
+                },
+                summary="repair retained test",
+            ),
         ]
     )
     sandbox = FakeSandbox(
         [
             sandbox_result(
                 1,
-                stdout=(
-                    "FAILED tests/test_old.py::test_existing - AssertionError"
-                ),
+                stdout=("FAILED tests/test_old.py::test_existing - AssertionError"),
             )
         ]
     )
@@ -332,13 +389,235 @@ async def test_patcher_preserves_test_diff_and_sends_repro_context(
     second_state = dict(state)
     second_state.update(first)
     second_state["attempt_count"] = 1
+    second_state["last_stderr"] = "FAILED tests/test_orders.py::test_create_order - AssertionError"
     second = await agent(cast(IncidentState, second_state))
-    assert second["test_diff"] == test_patch
+    assert "test_seeded_regression" in second["test_diff"]
     assert "test_seeded_regression" in (repo / "tests" / "test_orders.py").read_text(
         encoding="utf-8"
     )
     assert "Regression-test updates preserved" in str(llm.calls[1]["user_prompt"])
+    assert "### tests/test_orders.py (failing test)" in str(llm.calls[1]["user_prompt"])
     assert len(sandbox.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_patcher_requests_targeted_test_diff_when_missing(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path)
+    original = (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    app_patch = diff_for(
+        repo, {"app/orders.py": original.replace("code = promo", "code = promo or {}")}
+    )
+    original_test = (repo / "tests" / "test_orders.py").read_text(encoding="utf-8")
+    test_patch = diff_for(
+        repo,
+        {
+            "tests/test_orders.py": (
+                f"{original_test}\n\ndef test_updated_expectation():\n    assert True\n"
+            )
+        },
+    )
+    llm = FakeLLM(
+        [
+            PatchPlan(diff=app_patch, summary="app fix", confidence=0.9),
+            RegressionTestPlan(test_diff=test_patch, summary="test fix"),
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 1,
+        "max_attempts": 3,
+        "baseline_captured": True,
+        "last_stderr": "FAILED tests/test_orders.py::test_create_order - AssertionError",
+    }
+
+    update = await agent(state)
+
+    assert llm.calls[1]["response_model"] == "RegressionTestPlan"
+    assert "### tests/test_orders.py (failing test)" in str(llm.calls[1]["user_prompt"])
+    assert update["test_diff"] == test_patch
+    assert "test_updated_expectation" in (repo / "tests" / "test_orders.py").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.asyncio
+async def test_patcher_builds_test_diff_from_full_file_repair(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    original = (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    app_patch = diff_for(
+        repo, {"app/orders.py": original.replace("code = promo", "code = promo or {}")}
+    )
+    test_path = repo / "tests" / "test_orders.py"
+    original_test = test_path.read_text(encoding="utf-8")
+    updated_test = f"{original_test}\n\ndef test_updated_expectation():\n    assert True\n"
+    llm = FakeLLM(
+        [
+            PatchPlan(diff=app_patch, summary="app fix", confidence=0.9),
+            RegressionTestPlan(files={"tests/test_orders.py": updated_test}, summary="test fix"),
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 1,
+        "max_attempts": 3,
+        "baseline_captured": True,
+        "last_stderr": "FAILED tests/test_orders.py::test_create_order - AssertionError",
+    }
+
+    update = await agent(state)
+
+    assert "test_updated_expectation" in update["test_diff"]
+    assert "test_updated_expectation" in test_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_patcher_keeps_rejected_test_diff_for_next_attempt(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path)
+    original = (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    app_patch = diff_for(
+        repo, {"app/orders.py": original.replace("code = promo", "code = promo or {}")}
+    )
+    bad_test_patch = (
+        "--- a/tests/test_orders.py\n"
+        "+++ b/tests/test_orders.py\n"
+        "@@ -100,3 +100,3 @@\n"
+        "-def test_old():\n"
+        "+def test_new():\n"
+        "     assert True\n"
+    )
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                diff=app_patch,
+                test_diff=bad_test_patch,
+                summary="first",
+                confidence=0.8,
+            ),
+            PatchPlan(diff=app_patch, summary="second", confidence=0.9),
+        ]
+    )
+    sandbox = FakeSandbox([sandbox_result(0, stdout="1 passed")])
+    agent = PatcherAgent(_services(tmp_path, llm, sandbox))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+    }
+
+    first = await agent(state)
+    assert "git apply" in first["last_stderr"]
+    assert first["rejected_test_diff"] == bad_test_patch
+
+    second = await agent(cast(IncidentState, {**state, **first, "attempt_count": 1}))
+    assert "Previous test_diff was rejected" in str(llm.calls[1]["user_prompt"])
+    assert "test_old" in str(llm.calls[1]["user_prompt"])
+    assert second["rejected_test_diff"] == ""
+
+
+@pytest.mark.asyncio
+async def test_patcher_preserves_valid_test_diff_when_app_diff_is_invalid(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path)
+    bad_app_patch = (
+        "--- a/app/orders.py\n+++ b/app/orders.py\n@@ -100,1 +100,1 @@\n-missing\n+still missing\n"
+    )
+    original_test = (repo / "tests" / "test_orders.py").read_text(encoding="utf-8")
+    test_patch = diff_for(
+        repo,
+        {
+            "tests/test_orders.py": (
+                f"{original_test}\n\ndef test_updated_expectation():\n    assert True\n"
+            )
+        },
+    )
+    llm = FakeLLM(
+        [PatchPlan(diff=bad_app_patch, test_diff=test_patch, summary="x", confidence=0.8)]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert "git apply" in update["last_stderr"]
+    assert update["test_diff"] == test_patch
+    assert update["rejected_test_diff"] == ""
+
+
+@pytest.mark.asyncio
+async def test_patcher_ignores_test_diff_for_untracked_repro(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    original = (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    app_patch = diff_for(
+        repo,
+        {
+            "app/orders.py": original.replace(
+                'code = promo["code"]', 'code = promo["code"] if promo else ""'
+            )
+        },
+    )
+    repro_path = "tests/test_repro.py"
+    (repo / repro_path).write_text(
+        "from app.orders import create_order\n\ndef test_repro():\n    create_order(None)\n",
+        encoding="utf-8",
+    )
+    repro_test_diff = (
+        f"diff --git a/{repro_path} b/{repro_path}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        f"+++ b/{repro_path}\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def test_repro():\n"
+        "+    assert False\n"
+    )
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                diff=app_patch,
+                test_diff=repro_test_diff,
+                summary="guard promo",
+                confidence=0.9,
+            )
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "repro_script_path": repro_path,
+        "repro_code": (repo / repro_path).read_text(encoding="utf-8"),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["test_diff"] is None
+    assert 'code = promo["code"] if promo else ""' in (repo / "app/orders.py").read_text(
+        encoding="utf-8"
+    )
+    assert not any(event.event_type == "error" for event in update["trace_events"])
 
 
 @pytest.mark.asyncio
@@ -350,8 +629,7 @@ async def test_reproducer_uses_go_runtime_profile(tmp_path: Path) -> None:
             ReproPlan(
                 test_path="repro_test.go",
                 test_code=(
-                    "package orders\n\nimport \"testing\"\n\n"
-                    "func TestMissingPromo(t *testing.T) {}\n"
+                    'package orders\n\nimport "testing"\n\nfunc TestMissingPromo(t *testing.T) {}\n'
                 ),
                 summary="missing promo",
             )
@@ -381,9 +659,7 @@ async def test_reproducer_rejects_unsafe_path_and_non_failing_test(
     tmp_path: Path,
 ) -> None:
     repo = make_repo(tmp_path)
-    unsafe = FakeLLM(
-        [ReproPlan(test_path="../evil.py", test_code="x = 1\n", summary="unsafe")]
-    )
+    unsafe = FakeLLM([ReproPlan(test_path="../evil.py", test_code="x = 1\n", summary="unsafe")])
     sandbox = FakeSandbox([])
     agent = ReproducerAgent(_services(tmp_path, unsafe, sandbox))
     state: IncidentState = {
@@ -429,8 +705,8 @@ async def test_patcher_applies_valid_patch_and_resets_previous_attempts(
             "app/orders.py": (
                 "def create_order(promo):\n"
                 "    promo = promo or {}\n"
-                "    code = promo.get(\"code\", \"\")\n"
-                "    return {\"promo_code\": code}\n"
+                '    code = promo.get("code", "")\n'
+                '    return {"promo_code": code}\n'
             )
         },
     )
@@ -451,9 +727,7 @@ async def test_patcher_applies_valid_patch_and_resets_previous_attempts(
     assert update["attempt_count"] == 1
     assert update["files_changed"] == ["app/orders.py"]
     assert update["confidence_score"] == 0.93
-    assert "promo = promo or {}" in (repo / "app" / "orders.py").read_text(
-        encoding="utf-8"
-    )
+    assert "promo = promo or {}" in (repo / "app" / "orders.py").read_text(encoding="utf-8")
     assert (repo / "tests" / "keep_me.py").exists()
     assert update["trace_events"][0].event_type == "node_start"
     assert sandbox.calls[0]["labels"]["phase"] == "baseline"
@@ -525,6 +799,27 @@ async def test_verifier_passes_and_scores_confidence(tmp_path: Path) -> None:
     assert update["confidence_score"] == 1.0
     assert update["status"] == "verifying"
     assert sandbox.calls[0]["labels"]["phase"] == "verifier"
+
+
+@pytest.mark.asyncio
+async def test_verifier_uses_profile_default_test_command(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    config = fake_config(sandbox={"default_test_command": "python -m pytest -q"})
+    sandbox = FakeSandbox([sandbox_result(0, stdout="3 passed")])
+    agent = VerifierAgent(_services(tmp_path, FakeLLM([]), sandbox, config=config))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "patch_diff": "diff --git a/x b/x",
+        "attempt_count": 1,
+        "repro_verified": True,
+        "files_changed": ["app/orders.py"],
+    }
+
+    update = await agent(state)
+
+    assert update["test_passed"] is True
+    assert sandbox.calls[0]["command"] == ["python", "-m", "pytest", "-q"]
 
 
 @pytest.mark.asyncio
@@ -658,9 +953,7 @@ async def test_pull_request_agent_commits_pushes_and_opens_pr(
     monkeypatch.setattr("app.agents.pull_request.GitHubPRClient", _FakePRClient)
     _FakePRClient.contexts.clear()
     fake_git = _FakeGit()
-    agent = PullRequestAgent(
-        _services(tmp_path, FakeLLM([]), FakeSandbox([]), git_ops=fake_git)
-    )
+    agent = PullRequestAgent(_services(tmp_path, FakeLLM([]), FakeSandbox([]), git_ops=fake_git))
     state: IncidentState = {
         "incident_id": "incident-1",
         "fingerprint": "fingerprint-1",
@@ -692,9 +985,7 @@ async def test_pull_request_agent_commits_pushes_and_opens_pr(
 @pytest.mark.asyncio
 async def test_pull_request_failure_escalates(tmp_path: Path) -> None:
     fake_git = _FakeGit(fail_push=True)
-    agent = PullRequestAgent(
-        _services(tmp_path, FakeLLM([]), FakeSandbox([]), git_ops=fake_git)
-    )
+    agent = PullRequestAgent(_services(tmp_path, FakeLLM([]), FakeSandbox([]), git_ops=fake_git))
     update = await agent(
         {
             "incident_id": "incident-1",
@@ -721,4 +1012,3 @@ async def test_escalation_agent_returns_human_review_reason(tmp_path: Path) -> N
     assert update["status"] == "escalated"
     assert update["failure_reason"] == "Unsafe patch"
     assert update["trace_events"][0].event_type == "node_end"
-
