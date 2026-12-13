@@ -6,6 +6,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -22,6 +24,12 @@ from app.api import (
     webhooks,
 )
 from app.config import Settings, get_settings
+from app.core.logging_config import (
+    RequestContextMiddleware,
+    configure_logging,
+    log_validation_failure,
+    request_log_fields,
+)
 from app.core.security import configure_encryption
 from app.db import Base, SessionFactory, build_engine
 from app.migrations import ensure_schema_compatibility, migrate_legacy_integrations
@@ -101,7 +109,7 @@ def create_app(
     if redis_client is not None:
         app.state.redis = redis_client
 
-    logging.basicConfig(level=app_settings.log_level.upper())
+    configure_logging(app_settings)
     configure_encryption(app_settings)
 
     app.add_middleware(
@@ -110,7 +118,9 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
+    app.add_middleware(RequestContextMiddleware)
 
     app.include_router(webhooks.router, prefix="/api/v1")
     app.include_router(incidents.router, prefix="/api/v1")
@@ -120,6 +130,29 @@ def create_app(
     app.include_router(sandboxes.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = jsonable_encoder(exc.errors())
+        log_validation_failure(request, errors, getattr(exc, "body", None))
+        return JSONResponse(
+            status_code=422,
+            content={"detail": errors},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(
+            "request.unhandled_exception",
+            exc_info=exc,
+            extra={"event": "http.unhandled_exception", **request_log_fields(request)},
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal Server Error"},
+        )
 
     @app.get("/healthz", response_model=HealthResponse)
     async def healthz(request: Request) -> JSONResponse:

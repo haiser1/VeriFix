@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     app_name: str = "VeriFix"
     app_env: str = "development"
     log_level: str = "INFO"
+    log_json: bool = True
 
     database_url: str = "postgresql+asyncpg://verifix:verifix@localhost:55432/verifix"
     redis_url: str = "redis://localhost:6379/0"

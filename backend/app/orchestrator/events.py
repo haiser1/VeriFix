@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from sqlalchemy import update
 
+from app.core.logging_config import bind_log_context, safe_error
 from app.db import SessionFactory
 from app.models import RemediationEvent, RemediationRun
 from app.orchestrator.state import TraceEvent
@@ -39,7 +40,15 @@ class RedisEventPublisher:
                 event.model_dump_json(),
             )
         except Exception as exc:  # noqa: BLE001 - observability is best-effort
-            logger.warning("Could not publish trace event: %s", exc)
+            logger.warning(
+                "trace.redis_publish_failed",
+                extra={
+                    "event": "trace.redis_publish_failed",
+                    "incident_id": event.incident_id,
+                    "run_id": event.run_id,
+                    "error": safe_error(exc),
+                },
+            )
 
 
 class DurableEventPublisher:
@@ -52,29 +61,44 @@ class DurableEventPublisher:
     async def emit(self, event: TraceEvent) -> None:
         if event.run_id:
             try:
-                async with self._session_factory() as session:
-                    session.add(
-                        RemediationEvent(
-                            event_id=event.event_id,
-                            run_id=event.run_id,
-                            incident_id=event.incident_id,
-                            node=event.node,
-                            event_type=event.event_type,
-                            message=event.message,
-                            attempt=event.attempt,
-                            duration_ms=event.duration_ms,
-                            data=event.data,
-                            timestamp=event.timestamp,
+                with bind_log_context(
+                    incident_id=event.incident_id,
+                    run_id=event.run_id,
+                    component="events",
+                ):
+                    async with self._session_factory() as session:
+                        session.add(
+                            RemediationEvent(
+                                event_id=event.event_id,
+                                run_id=event.run_id,
+                                incident_id=event.incident_id,
+                                node=event.node,
+                                event_type=event.event_type,
+                                message=event.message,
+                                attempt=event.attempt,
+                                duration_ms=event.duration_ms,
+                                data=event.data,
+                                timestamp=event.timestamp,
+                            )
                         )
-                    )
-                    await session.execute(
-                        update(RemediationRun)
-                        .where(RemediationRun.run_id == event.run_id)
-                        .values(event_count=RemediationRun.event_count + 1)
-                    )
-                    await session.commit()
+                        await session.execute(
+                            update(RemediationRun)
+                            .where(RemediationRun.run_id == event.run_id)
+                            .values(event_count=RemediationRun.event_count + 1)
+                        )
+                        await session.commit()
             except Exception as exc:  # noqa: BLE001 - Redis remains best-effort
-                logger.warning("Could not persist trace event: %s", exc)
+                logger.warning(
+                    "trace.persistence_failed",
+                    extra={
+                        "event": "trace.persistence_failed",
+                        "incident_id": event.incident_id,
+                        "run_id": event.run_id,
+                        "node": event.node,
+                        "event_type": event.event_type,
+                        "error": safe_error(exc),
+                    },
+                )
         await self._redis.emit(event)
 
 

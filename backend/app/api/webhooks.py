@@ -25,6 +25,7 @@ from app.core.config_resolver import (
     ResolvedProjectConfig,
     resolve_project_config,
 )
+from app.core.logging_config import request_log_fields, safe_error, safe_repo_slug
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
@@ -72,6 +73,10 @@ def _extract_service_name(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _payload_keys(payload: dict[str, Any]) -> list[str]:
+    return sorted(str(key)[:100] for key in payload)[:20]
+
+
 def verify_webhook_secret(
     provided_api_key: str,
     config: ResolvedProjectConfig,
@@ -114,6 +119,20 @@ async def ingest_webhook(
     settings: Settings = request.app.state.settings
     resolved_repo = x_verifix_repo or repo_url
     resolved_service = x_verifix_service or service_name or _extract_service_name(payload)
+    webhook_fields = {
+        **request_log_fields(request),
+        "repo": safe_repo_slug(resolved_repo),
+        "service": resolved_service[:128] if resolved_service else None,
+        "payload_keys": _payload_keys(payload),
+        "content_length": request.headers.get("content-length"),
+        "has_api_key": bool(request.headers.get("x-api-key")),
+        "has_signature": bool(
+            request.headers.get("sentry-hook-signature")
+            or request.headers.get("x-verifix-signature")
+            or request.headers.get("x-hub-signature-256")
+        ),
+    }
+    logger.info("webhook.received", extra={"event": "webhook.received", **webhook_fields})
 
     try:
         project_config = await resolve_project_config(
@@ -123,8 +142,16 @@ async def ingest_webhook(
             service_name=resolved_service,
         )
     except ConfigResolutionError as exc:
+        logger.warning(
+            "webhook.config_resolution_failed",
+            extra={
+                "event": "webhook.config_resolution_failed",
+                **webhook_fields,
+                "error": safe_error(exc),
+            },
+        )
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail=str(exc),
         ) from exc
 
@@ -142,6 +169,10 @@ async def ingest_webhook(
         raw_body=raw_body,
         provided_signature=provided_sig,
     ):
+        logger.warning(
+            "webhook.auth_failed",
+            extra={"event": "webhook.auth_failed", **webhook_fields},
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid webhook API key or signature",
@@ -149,6 +180,15 @@ async def ingest_webhook(
 
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if len(encoded) > settings.max_payload_bytes:
+        logger.warning(
+            "webhook.payload_too_large",
+            extra={
+                "event": "webhook.payload_too_large",
+                **webhook_fields,
+                "payload_bytes": len(encoded),
+                "max_payload_bytes": settings.max_payload_bytes,
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Webhook payload exceeds size limit",
@@ -163,10 +203,30 @@ async def ingest_webhook(
             project_config=project_config,
         )
     except PayloadParseError as exc:
+        logger.warning(
+            "webhook.payload_invalid",
+            extra={
+                "event": "webhook.payload_invalid",
+                **webhook_fields,
+                "error": safe_error(exc),
+            },
+        )
         raise HTTPException(
             status_code=422,
             detail=str(exc),
         ) from exc
+
+    logger.info(
+        "webhook.ingested",
+        extra={
+            "event": "webhook.ingested",
+            **webhook_fields,
+            "status": outcome.status,
+            "incident_id": outcome.incident_id,
+            "fingerprint": outcome.fingerprint,
+            "occurrence_count": outcome.occurrence_count,
+        },
+    )
 
     # Duplicates only bump occurrence_count; auto-remediate new incidents only.
     if project_config.auto_remediate and outcome.status == "accepted":
@@ -175,10 +235,37 @@ async def ingest_webhook(
             try:
                 run_id = await service.enqueue(outcome.incident_id)
             except Exception as exc:  # noqa: BLE001 - ingestion already persisted
-                logger.warning("Auto remediation enqueue failed: %s", exc)
+                logger.exception(
+                    "webhook.auto_remediation_failed",
+                    extra={
+                        "event": "webhook.auto_remediation_failed",
+                        **webhook_fields,
+                        "incident_id": outcome.incident_id,
+                        "error": safe_error(exc),
+                    },
+                )
             else:
                 if run_id is not None:
+                    logger.info(
+                        "webhook.remediation_queued",
+                        extra={
+                            "event": "webhook.remediation_queued",
+                            **webhook_fields,
+                            "incident_id": outcome.incident_id,
+                            "run_id": run_id,
+                        },
+                    )
                     background_tasks.add_task(service.run, outcome.incident_id, run_id)
+                else:
+                    logger.info(
+                        "webhook.remediation_not_queued",
+                        extra={
+                            "event": "webhook.remediation_not_queued",
+                            **webhook_fields,
+                            "incident_id": outcome.incident_id,
+                            "reason": "enqueue_returned_none",
+                        },
+                    )
 
     body = IngestResponse(
         status=outcome.status,
