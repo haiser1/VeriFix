@@ -18,6 +18,7 @@ from app.agents.common import AgentServices
 from app.agents.llm import LLMClient, build_llm
 from app.config import LLMRuntime, Settings
 from app.core.config_resolver import ResolvedProjectConfig, resolve_project_config
+from app.core.logging_config import bind_log_context, safe_error, safe_repo_slug
 from app.db import SessionFactory
 from app.models import Incident, RemediationRun, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
@@ -106,26 +107,46 @@ class RemediationService:
 
     async def enqueue(self, incident_id: str) -> str | None:
         """Create a durable run unless another run is still active."""
-        async with self._session_factory() as session:
-            incident = await session.get(Incident, incident_id)
-            if incident is None:
-                return None
-            active = await session.scalar(
-                select(RemediationRun)
-                .where(
-                    RemediationRun.incident_id == incident_id,
-                    RemediationRun.status.in_(ACTIVE_RUN_STATUSES),
+        with bind_log_context(incident_id=incident_id, component="remediation"):
+            async with self._session_factory() as session:
+                incident = await session.get(Incident, incident_id)
+                if incident is None:
+                    logger.info(
+                        "remediation.enqueue_skipped",
+                        extra={
+                            "event": "remediation.enqueue_skipped",
+                            "reason": "incident_not_found",
+                        },
+                    )
+                    return None
+                active = await session.scalar(
+                    select(RemediationRun)
+                    .where(
+                        RemediationRun.incident_id == incident_id,
+                        RemediationRun.status.in_(ACTIVE_RUN_STATUSES),
+                    )
+                    .order_by(RemediationRun.created_at.desc())
+                    .limit(1)
                 )
-                .order_by(RemediationRun.created_at.desc())
-                .limit(1)
-            )
-            if active is not None:
-                return active.run_id
-            run = _new_run(incident_id)
-            session.add(run)
-            incident.last_run_id = run.run_id
-            await session.commit()
-            return run.run_id
+                if active is not None:
+                    logger.info(
+                        "remediation.already_active",
+                        extra={
+                            "event": "remediation.already_active",
+                            "run_id": active.run_id,
+                            "status": active.status,
+                        },
+                    )
+                    return active.run_id
+                run = _new_run(incident_id)
+                session.add(run)
+                incident.last_run_id = run.run_id
+                await session.commit()
+                logger.info(
+                    "remediation.enqueued",
+                    extra={"event": "remediation.enqueued", "run_id": run.run_id},
+                )
+                return run.run_id
 
     async def run(self, incident_id: str, run_id: str | None = None) -> RemediationResult:
         if run_id is None:
@@ -136,15 +157,34 @@ class RemediationService:
                     status="not_found",
                     failure_reason="Incident not found",
                 )
+        with bind_log_context(
+            incident_id=incident_id,
+            run_id=run_id,
+            component="remediation",
+        ):
+            logger.info(
+                "remediation.started",
+                extra={"event": "remediation.started"},
+            )
+            return await self._run_with_lock(incident_id, run_id)
+
+    async def _run_with_lock(self, incident_id: str, run_id: str) -> RemediationResult:
         lock_key = f"{_LOCK_PREFIX}{incident_id}"
         lock_acquired = False
         if self._redis is not None:
             try:
                 lock_acquired = bool(await self._redis.set(lock_key, run_id, nx=True, ex=3600))
             except Exception as exc:  # noqa: BLE001 - Redis is not the source of truth
-                logger.warning("Remediation lock unavailable: %s", exc)
+                logger.warning(
+                    "remediation.lock_unavailable",
+                    extra={"event": "remediation.lock_unavailable", "error": safe_error(exc)},
+                )
                 lock_acquired = True
             if not lock_acquired:
+                logger.warning(
+                    "remediation.busy",
+                    extra={"event": "remediation.busy"},
+                )
                 return RemediationResult(
                     incident_id=incident_id,
                     run_id=run_id,
@@ -158,11 +198,21 @@ class RemediationService:
                 try:
                     await self._redis.delete(lock_key)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Could not release remediation lock: %s", exc)
+                    logger.warning(
+                        "remediation.lock_release_failed",
+                        extra={
+                            "event": "remediation.lock_release_failed",
+                            "error": safe_error(exc),
+                        },
+                    )
 
     async def _run_locked(self, incident_id: str, run_id: str) -> RemediationResult:
         incident, run = await self._load_records(incident_id, run_id)
         if incident is None:
+            logger.warning(
+                "remediation.record_missing",
+                extra={"event": "remediation.record_missing", "record": "incident"},
+            )
             return RemediationResult(
                 incident_id=incident_id,
                 run_id=run_id,
@@ -170,6 +220,10 @@ class RemediationService:
                 failure_reason="Incident not found",
             )
         if run is None:
+            logger.warning(
+                "remediation.record_missing",
+                extra={"event": "remediation.record_missing", "record": "run"},
+            )
             return RemediationResult(
                 incident_id=incident_id,
                 run_id=run_id,
@@ -181,6 +235,14 @@ class RemediationService:
         try:
             async with self._session_factory() as session:
                 config = await resolve_project_config(session, incident.repo_url, self._settings)
+            logger.info(
+                "remediation.config_resolved",
+                extra={
+                    "event": "remediation.config_resolved",
+                    "repo": safe_repo_slug(config.repo_url),
+                    "sandbox_source": config.sandbox.source,
+                },
+            )
             await self._set_status(incident_id, "triaging", run_id=run_id)
             llm = self._llm_factory(LLMRuntime.from_settings(self._settings), config)
             await self._publish(
@@ -254,9 +316,17 @@ class RemediationService:
                     created.close()
                 await llm.aclose()
         except GitError as exc:
+            logger.error(
+                "remediation.git_failed",
+                extra={"event": "remediation.git_failed", "error": safe_error(exc)},
+                exc_info=exc,
+            )
             return await self._fail(incident_id, run_id, f"Repository preparation failed: {exc}")
         except Exception as exc:  # noqa: BLE001 - background jobs must not crash the app
-            logger.exception("Remediation failed for incident %s", incident_id)
+            logger.exception(
+                "remediation.failed",
+                extra={"event": "remediation.failed", "error": safe_error(exc)},
+            )
             return await self._fail(incident_id, run_id, f"Remediation failed: {exc}")
 
     async def _load_records(
@@ -341,8 +411,23 @@ class RemediationService:
                 )
             )
             await session.commit()
+        logger.info(
+            "remediation.finished",
+            extra={
+                "event": "remediation.finished",
+                "status": status,
+                "attempt_count": attempt_count,
+                "confidence_score": confidence_score,
+                "pr_url": pr_url,
+                "failure_reason": safe_error(failure_reason) or None,
+            },
+        )
 
     async def _fail(self, incident_id: str, run_id: str, reason: str) -> RemediationResult:
+        logger.error(
+            "remediation.escalated",
+            extra={"event": "remediation.escalated", "failure_reason": safe_error(reason)},
+        )
         await self._finish_run(
             incident_id=incident_id,
             run_id=run_id,

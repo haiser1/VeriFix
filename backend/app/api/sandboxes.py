@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging_config import bind_log_context, safe_error
 from app.db import SessionFactory, get_db_session
 from app.models import SandboxProfile, utcnow
 from app.sandbox.builder import SandboxImageBuilder
@@ -95,50 +96,90 @@ async def _build_in_background(
     *,
     force: bool = False,
 ) -> None:
-    async with session_factory() as session:
-        record = await session.get(SandboxProfile, profile_id)
-        if record is None or record.config_hash != expected_hash:
-            return
-        ecosystem = record.ecosystem
-        dockerfile = render_dockerfile(
-            ecosystem,
-            record.base_image,
-            list(record.system_packages or []),
-            list(record.language_packages or []),
-        )
-
-    builder: SandboxImageBuilder | None = None
-    try:
-        builder = SandboxImageBuilder()
-        image_tag = await builder.build(ecosystem, expected_hash, dockerfile, force=force)
-    except Exception as exc:  # noqa: BLE001 - background build failures are persisted
-        logger.warning("Sandbox image build failed for %s: %s", profile_id, exc)
+    with bind_log_context(component="sandbox_build"):
         async with session_factory() as session:
             record = await session.get(SandboxProfile, profile_id)
             if record is None or record.config_hash != expected_hash:
+                logger.info(
+                    "sandbox.build_skipped",
+                    extra={
+                        "event": "sandbox.build_skipped",
+                        "profile_id": str(profile_id),
+                        "reason": "profile_missing_or_stale_hash",
+                    },
+                )
                 return
-            record.build_status = "failed"
-            record.build_error = str(exc)[:4000]
-            record.last_built_at = utcnow()
-            await session.commit()
-        return
-    finally:
-        if builder is not None:
-            builder.close()
+            ecosystem = record.ecosystem
+            dockerfile = render_dockerfile(
+                ecosystem,
+                record.base_image,
+                list(record.system_packages or []),
+                list(record.language_packages or []),
+            )
 
-    async with session_factory() as session:
-        record = await session.get(SandboxProfile, profile_id)
-        if record is None:
+        logger.info(
+            "sandbox.build_started",
+            extra={
+                "event": "sandbox.build_started",
+                "profile_id": str(profile_id),
+                "ecosystem": ecosystem,
+                "config_hash": expected_hash,
+                "force": force,
+            },
+        )
+        builder: SandboxImageBuilder | None = None
+        try:
+            builder = SandboxImageBuilder()
+            image_tag = await builder.build(ecosystem, expected_hash, dockerfile, force=force)
+        except Exception as exc:  # noqa: BLE001 - background build failures are persisted
+            logger.exception(
+                "sandbox.build_failed",
+                extra={
+                    "event": "sandbox.build_failed",
+                    "profile_id": str(profile_id),
+                    "ecosystem": ecosystem,
+                    "error": safe_error(exc),
+                },
+            )
+            async with session_factory() as session:
+                record = await session.get(SandboxProfile, profile_id)
+                if record is None or record.config_hash != expected_hash:
+                    return
+                record.build_status = "failed"
+                record.build_error = str(exc)[:4000]
+                record.last_built_at = utcnow()
+                await session.commit()
             return
-        if record.config_hash != expected_hash:
-            record.build_status = "pending"
-            record.cached_image_tag = None
-        else:
-            record.build_status = "ready"
-            record.build_error = None
-            record.cached_image_tag = image_tag
-            record.last_built_at = utcnow()
-        await session.commit()
+        finally:
+            if builder is not None:
+                builder.close()
+
+        async with session_factory() as session:
+            record = await session.get(SandboxProfile, profile_id)
+            if record is None:
+                return
+            if record.config_hash != expected_hash:
+                record.build_status = "pending"
+                record.cached_image_tag = None
+                status_value = "pending"
+            else:
+                record.build_status = "ready"
+                record.build_error = None
+                record.cached_image_tag = image_tag
+                record.last_built_at = utcnow()
+                status_value = "ready"
+            await session.commit()
+
+        logger.info(
+            "sandbox.build_finished",
+            extra={
+                "event": "sandbox.build_finished",
+                "profile_id": str(profile_id),
+                "ecosystem": ecosystem,
+                "status": status_value,
+                "image_tag": image_tag,
+            },
+        )
 
 
 @router.get("/presets", response_model=list[SandboxPresetResponse])
