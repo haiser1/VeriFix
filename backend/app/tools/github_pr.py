@@ -26,9 +26,7 @@ from app.config import Settings
 from app.core.config_resolver import ResolvedProjectConfig
 from app.sandbox.diff_guard import touches_sensitive_files
 
-_SAFE_HEAD_BRANCH = re.compile(
-    r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$"
-)
+_SAFE_HEAD_BRANCH = re.compile(r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$")
 _SAFE_SLUG_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 CONFIDENCE_POLICY_NOTE = (
@@ -84,9 +82,7 @@ def parse_repo_slug(repo_url: str) -> tuple[str, str]:
     if "://" not in repo_url and not repo_url.startswith("git@"):
         bare = repo_url.removesuffix(".git").strip("/")
         parts = bare.split("/")
-        if len(parts) == 2 and all(
-            _SAFE_SLUG_PART.fullmatch(part) for part in parts
-        ):
+        if len(parts) == 2 and all(_SAFE_SLUG_PART.fullmatch(part) for part in parts):
             return parts[0], parts[1]
         raise GitHubError(f"Invalid GitHub repository slug: {bare}")
 
@@ -241,9 +237,7 @@ class GitHubPRClient:
                 None,
             )
         except _TransientGitHubError as exc:
-            raise GitHubError(
-                f"GitHub API unavailable while checking existing PRs: {exc}"
-            ) from exc
+            raise GitHubError(f"GitHub API unavailable while checking existing PRs: {exc}") from exc
         data = response.json()
         if not isinstance(data, list):
             return None
@@ -256,10 +250,7 @@ class GitHubPRClient:
                     url=str(item["html_url"]),
                     draft=bool(item.get("draft", False)),
                     head_branch=head_branch,
-                    base_branch=str(
-                        item.get("base", {}).get("ref")
-                        or self._config.default_branch
-                    ),
+                    base_branch=str(item.get("base", {}).get("ref") or self._config.default_branch),
                 )
             except (KeyError, TypeError, ValueError):
                 continue
@@ -323,9 +314,7 @@ class GitHubPRClient:
         if not resolved_repo_url:
             raise GitHubError("No repository configured for pull request")
         resolved_base_branch = (
-            base_branch
-            or self._config.default_branch
-            or self._settings.github_pr_base_branch
+            base_branch or self._config.default_branch or self._settings.github_pr_base_branch
         )
         if not resolved_base_branch.strip() or resolved_base_branch == head_branch:
             raise GitHubError("Invalid base branch")
@@ -343,9 +332,7 @@ class GitHubPRClient:
             "draft": draft,
         }
         try:
-            response = await self._send(
-                "POST", f"/repos/{owner}/{repo}/pulls", payload
-            )
+            response = await self._send("POST", f"/repos/{owner}/{repo}/pulls", payload)
         except _TransientGitHubError as exc:
             raise GitHubError(f"GitHub API unavailable after retries: {exc}") from exc
 
@@ -444,14 +431,11 @@ def incident_draft_decision(
     settings: Settings,
     threshold: float | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    effective_threshold = (
-        threshold if threshold is not None else settings.pr_confidence_threshold
-    )
+    effective_threshold = threshold if threshold is not None else settings.pr_confidence_threshold
     reasons: list[str] = []
     if context.confidence_score < effective_threshold:
         reasons.append(
-            f"Confidence {context.confidence_score:.2f} is below "
-            f"{effective_threshold:.2f}"
+            f"Confidence {context.confidence_score:.2f} is below {effective_threshold:.2f}"
         )
     if touches_sensitive_files(context.files_changed):
         reasons.append("Auth or migration files are touched")

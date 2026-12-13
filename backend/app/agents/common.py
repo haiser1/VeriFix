@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -21,7 +22,7 @@ class AgentError(RuntimeError):
 
 
 class SandboxProtocol(Protocol):
-    def run(
+    async def run(
         self,
         workspace: str,
         command: list[str],
@@ -39,6 +40,18 @@ class AgentServices:
     publisher: EventPublisher
     git: GitOps
     sandbox: SandboxProtocol
+
+    def effective_verify_command(self, profile_command: list[str]) -> list[str]:
+        if self.config.test_command_override:
+            return list(profile_command)
+        default = self.config.sandbox.default_test_command
+        if not default:
+            return list(profile_command)
+        try:
+            command = shlex.split(default.strip())
+        except ValueError:
+            return list(profile_command)
+        return command or list(profile_command)
 
     async def emit(
         self,

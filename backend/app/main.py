@@ -11,7 +11,16 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.api import demo, hitl, incidents, integrations, projects, stream, webhooks
+from app.api import (
+    demo,
+    hitl,
+    incidents,
+    integrations,
+    projects,
+    sandboxes,
+    stream,
+    webhooks,
+)
 from app.config import Settings, get_settings
 from app.core.security import configure_encryption
 from app.db import Base, SessionFactory, build_engine
@@ -48,26 +57,28 @@ def create_app(
                 app.state.session_factory = factory
                 resources.push_async_callback(engine.dispose)
             if owns_redis:
-                app.state.redis = Redis.from_url(
-                    app_settings.redis_url, decode_responses=True
-                )
+                app.state.redis = Redis.from_url(app_settings.redis_url, decode_responses=True)
                 resources.push_async_callback(app.state.redis.aclose)
 
             try:
-                interrupted = await reconcile_interrupted_runs(
-                    app.state.session_factory
-                )
+                interrupted = await reconcile_interrupted_runs(app.state.session_factory)
                 if interrupted:
                     logger.warning(
                         "Marked %s interrupted remediation run(s) after startup",
                         interrupted,
                     )
+                stuck_builds = await sandboxes.reconcile_interrupted_sandbox_builds(
+                    app.state.session_factory
+                )
+                if stuck_builds:
+                    logger.warning(
+                        "Marked %s interrupted sandbox build(s) after startup",
+                        stuck_builds,
+                    )
             except Exception as exc:  # noqa: BLE001 - migrations may not have run yet
-                logger.warning("Could not reconcile interrupted runs: %s", exc)
+                logger.warning("Could not reconcile interrupted work: %s", exc)
 
-            checkpointer = await resources.enter_async_context(
-                open_checkpointer(app_settings)
-            )
+            checkpointer = await resources.enter_async_context(open_checkpointer(app_settings))
             app.state.checkpointer = checkpointer
             remediation_service = RemediationService(
                 settings=app_settings,
@@ -106,6 +117,7 @@ def create_app(
     app.include_router(hitl.router, prefix="/api/v1")
     app.include_router(demo.router, prefix="/api/v1")
     app.include_router(stream.router, prefix="/api/v1")
+    app.include_router(sandboxes.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
 

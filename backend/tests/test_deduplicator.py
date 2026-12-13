@@ -14,9 +14,10 @@ def test_normalize_filename_strips_absolute_prefixes() -> None:
     assert normalize_filename("/srv/orders/app/orders.py") == "app/orders.py"
     assert normalize_filename(r"C:\srv\orders\app\orders.py") == "app/orders.py"
     assert normalize_filename("./app/billing.py") == "app/billing.py"
-    assert normalize_filename(
-        "/usr/lib/python3.12/site-packages/starlette/routing.py"
-    ) == "starlette/routing.py"
+    assert (
+        normalize_filename("/usr/lib/python3.12/site-packages/starlette/routing.py")
+        == "starlette/routing.py"
+    )
 
 
 def test_fingerprint_is_stable_and_frame_sensitive() -> None:

@@ -119,7 +119,7 @@ def test_detects_maven_java_spring(tmp_path: Path) -> None:
 
 
 def test_detects_gradle_kotlin(tmp_path: Path) -> None:
-    _write(tmp_path, "build.gradle.kts", "plugins { kotlin(\"jvm\") }")
+    _write(tmp_path, "build.gradle.kts", 'plugins { kotlin("jvm") }')
     _write(tmp_path, "src/main/kotlin/App.kt", "fun main() = Unit\n")
 
     profile = detect_project_runtime(tmp_path)
@@ -208,9 +208,7 @@ def test_detects_swift_elixir_and_dart(tmp_path: Path) -> None:
 def test_custom_command_override_keeps_detected_language(tmp_path: Path) -> None:
     _write(tmp_path, "go.mod", "module example.com/orders\n")
 
-    profile = detect_project_runtime(
-        tmp_path, "go test ./... -run TestRepro -count=1"
-    )
+    profile = detect_project_runtime(tmp_path, "go test ./... -run TestRepro -count=1")
 
     assert profile.ecosystem == "go"
     assert profile.test_runner == "custom"

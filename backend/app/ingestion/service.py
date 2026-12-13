@@ -32,9 +32,7 @@ class IngestOutcome:
 
 
 async def _find_by_fingerprint(session: AsyncSession, fingerprint: str) -> Incident | None:
-    result = await session.execute(
-        select(Incident).where(Incident.fingerprint == fingerprint)
-    )
+    result = await session.execute(select(Incident).where(Incident.fingerprint == fingerprint))
     return result.scalar_one_or_none()
 
 
@@ -92,11 +90,14 @@ def _build_incident(
         if project_config is not None and project_config.repo_url
         else settings.default_repo_url
     )
+    service_name = draft.service_name
+    if service_name in ("", "unknown") and project_config is not None:
+        service_name = project_config.service_name or service_name
     return Incident(
         incident_id=uuid4().hex,
         fingerprint=fingerprint,
         source=draft.source,
-        service_name=(draft.service_name or "unknown")[:128],
+        service_name=(service_name or "unknown")[:128],
         environment=(draft.environment or "unknown")[:32],
         exception_type=(draft.exception_type or "Error")[:256],
         error_summary=draft.error_summary[:2000],
@@ -170,9 +171,7 @@ async def process_ingest(
         if outcome is not None:
             return outcome
 
-    incident = _build_incident(
-        draft, fingerprint, scrubbed, settings, project_config
-    )
+    incident = _build_incident(draft, fingerprint, scrubbed, settings, project_config)
     session.add(incident)
     try:
         await session.commit()

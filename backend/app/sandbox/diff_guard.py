@@ -10,8 +10,10 @@ A patch is only accepted when:
 from __future__ import annotations
 
 import ast
+import contextlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -70,15 +72,14 @@ class DiffGuard:
         if len(patch_diff.encode("utf-8")) > self._settings.max_patch_bytes:
             return DiffValidation(
                 passed=False,
-                errors=(
-                    f"Patch exceeds the {self._settings.max_patch_bytes} byte limit",
-                ),
+                errors=(f"Patch exceeds the {self._settings.max_patch_bytes} byte limit",),
             )
         if not repo.is_dir() or not (repo / ".git").exists():
             return DiffValidation(
                 passed=False,
                 errors=(f"Repository directory is not a git checkout: {repo}",),
             )
+        patch_diff = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
         try:
             return self._validate(repo, patch_diff)
         except DiffGuardError as exc:
@@ -86,16 +87,19 @@ class DiffGuard:
 
     def apply(self, repo_dir: str | Path, patch_diff: str) -> None:
         repo = Path(repo_dir).resolve()
-        check = self._git(["apply", "--check", "--whitespace=nowarn", "-"], repo, patch_diff)
+        patch_diff = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
+        check = self._git(
+            ["apply", "--check", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff
+        )
         if check.returncode != 0:
             raise DiffGuardError(f"git apply --check failed: {check.stderr.strip()}")
-        applied = self._git(["apply", "--whitespace=nowarn", "-"], repo, patch_diff)
+        applied = self._git(["apply", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff)
         if applied.returncode != 0:
             raise DiffGuardError(f"git apply failed: {applied.stderr.strip()}")
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
         check = self._git(
-            ["apply", "--check", "--whitespace=nowarn", "-"], repo, patch_diff
+            ["apply", "--check", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff
         )
         if check.returncode != 0:
             return DiffValidation(
@@ -103,7 +107,7 @@ class DiffGuard:
                 errors=(f"git apply --check failed: {check.stderr.strip()}",),
             )
 
-        numstat = self._git(["apply", "--numstat", "-"], repo, patch_diff)
+        numstat = self._git(["apply", "--numstat", "--recount", "-"], repo, patch_diff)
         if numstat.returncode != 0:
             return DiffValidation(
                 passed=False,
@@ -117,8 +121,7 @@ class DiffGuard:
             return DiffValidation(
                 passed=False,
                 errors=(
-                    f"Patch changes {len(entries)} files; limit is "
-                    f"{self._settings.diff_max_files}",
+                    f"Patch changes {len(entries)} files; limit is {self._settings.diff_max_files}",
                 ),
             )
 
@@ -143,9 +146,7 @@ class DiffGuard:
         worktree = temp_parent / "wt"
         worktree_added = False
         try:
-            added = self._git(
-                ["worktree", "add", "--detach", str(worktree), "HEAD"], repo
-            )
+            added = self._git(["worktree", "add", "--detach", str(worktree), "HEAD"], repo)
             if added.returncode != 0:
                 return DiffValidation(
                     passed=False,
@@ -154,7 +155,7 @@ class DiffGuard:
             worktree_added = True
 
             applied = self._git(
-                ["apply", "--index", "--whitespace=nowarn", "-"], worktree, patch_diff
+                ["apply", "--index", "--recount", "--whitespace=nowarn", "-"], worktree, patch_diff
             )
             if applied.returncode != 0:
                 return DiffValidation(
@@ -162,9 +163,7 @@ class DiffGuard:
                     errors=(f"Patch failed in validation worktree: {applied.stderr.strip()}",),
                 )
 
-            staged = self._git(
-                ["diff", "--cached", "--name-only", "-z", "--"], worktree
-            )
+            staged = self._git(["diff", "--cached", "--name-only", "-z", "--"], worktree)
             if staged.returncode != 0:
                 return DiffValidation(
                     passed=False,
@@ -229,6 +228,101 @@ class DiffGuard:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DiffGuardError(f"git command failed to run: {exc}") from exc
+
+
+_REDACTION = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+")
+
+
+def _repair_scrubbed_context(repo: Path, patch_diff: str) -> str:
+    """Restore scrubbed context/removed lines from the repository before applying."""
+    lines = patch_diff.splitlines()
+    cache: dict[str, list[str] | None] = {}
+    repaired: list[str] = []
+    current_path: str | None = None
+    old_line = 0
+    for line in lines:
+        if line.startswith("+++ "):
+            target = line[4:].split("\t", 1)[0]
+            if target.startswith("b/"):
+                target = target[2:]
+            current_path = None if target == "/dev/null" else target
+            repaired.append(line)
+            continue
+        if line.startswith("@@ "):
+            match = _HUNK.match(line)
+            if match:
+                old_line = int(match.group(1))
+            repaired.append(line)
+            continue
+        if not current_path or line[:1] not in (" ", "-", "+"):
+            repaired.append(line)
+            continue
+        if _REDACTION.search(line):
+            file_lines = _repo_lines(repo, current_path, cache)
+            if file_lines:
+                actual = _match_scrubbed_line(file_lines, line[1:], old_line)
+                if actual is not None:
+                    line = f"{line[0]}{actual}"
+        repaired.append(line)
+        if line[:1] in (" ", "-"):
+            old_line += 1
+    return "\n".join(repaired) + ("\n" if repaired else "")
+
+
+def _repo_lines(repo: Path, path: str, cache: dict[str, list[str] | None]) -> list[str] | None:
+    if path in cache:
+        return cache[path]
+    cache[path] = None
+    candidate = (repo / path).resolve()
+    if candidate.is_relative_to(repo) and candidate.is_file() and not candidate.is_symlink():
+        with contextlib.suppress(OSError):
+            cache[path] = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+    return cache[path]
+
+
+def _match_scrubbed_line(file_lines: list[str], content: str, expected_line: int) -> str | None:
+    parts = _REDACTION.split(content)
+    pattern = "".join(
+        re.escape(part) + (".*?" if index < len(parts) - 1 else "")
+        for index, part in enumerate(parts)
+    )
+    matcher = re.compile(f"^{pattern}$")
+    matches = [
+        (line_number, line)
+        for line_number, line in enumerate(file_lines, start=1)
+        if matcher.match(line)
+    ]
+    if not matches:
+        return None
+    return min(matches, key=lambda item: abs(item[0] - expected_line))[1]
+
+
+def _normalize_patch(patch_diff: str) -> str:
+    lines = patch_diff.splitlines()
+    normalized: list[str] = []
+    header_pending = False
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            header_pending = True
+        elif (
+            line.startswith("--- ")
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("+++ ")
+        ):
+            if not header_pending:
+                old = line[4:].split("\t", 1)[0]
+                new = lines[index + 1][4:].split("\t", 1)[0]
+                old_path = old[2:] if old.startswith("a/") else old
+                new_path = new[2:] if new.startswith("b/") else new
+                git_old = f"a/{new_path}" if old_path == "/dev/null" else f"a/{old_path}"
+                git_new = f"b/{old_path}" if new_path == "/dev/null" else f"b/{new_path}"
+                if git_old.startswith("a/") and git_new.startswith("b/"):
+                    normalized.append(f"diff --git {git_old} {git_new}")
+            header_pending = False
+        normalized.append(line)
+    result = "\n".join(normalized)
+    return result if result.endswith("\n") else f"{result}\n"
 
 
 def _parse_int(value: str) -> int:

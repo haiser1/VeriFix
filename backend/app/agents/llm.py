@@ -34,9 +34,10 @@ _PROVIDER_BASES = {
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "ollama": "http://localhost:11434/v1",
-    "google": "https://generativelanguage.googleapis.com/v1beta/openai/"
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai/",
 }
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_MAX_OUTPUT_TOKEN_LIMIT = 16_384
 
 
 class LLMError(RuntimeError):
@@ -52,6 +53,10 @@ class _TransientLLMError(Exception):
 
 
 class _InvalidLLMOutput(LLMError):
+    pass
+
+
+class _OutputTruncated(_InvalidLLMOutput):
     pass
 
 
@@ -86,12 +91,10 @@ def build_llm(
         raise LLMNotConfigured("An LLM API key is required for this provider")
 
     base_url = (
-        config.llm.base_url or runtime.api_base or _PROVIDER_BASES[provider]
-    ).strip().rstrip("/")
+        (config.llm.base_url or runtime.api_base or _PROVIDER_BASES[provider]).strip().rstrip("/")
+    )
     if not base_url:
-        raise LLMNotConfigured(
-            "LLM_API_BASE is required for the openai_compatible provider"
-        )
+        raise LLMNotConfigured("LLM_API_BASE is required for the openai_compatible provider")
     return OpenAICompatibleLLM(
         api_key=api_key,
         model=model,
@@ -158,6 +161,7 @@ class OpenAICompatibleLLM:
             {"role": "user", "content": scrub_text(user_prompt)},
         ]
         last_error = "LLM returned no usable structured output"
+        max_tokens = self._max_output_tokens
         for attempt in range(1, self._max_attempts + 1):
             attempt_messages = list(messages)
             if attempt > 1:
@@ -175,13 +179,19 @@ class OpenAICompatibleLLM:
                 "model": self._model,
                 "messages": attempt_messages,
                 "temperature": 0,
-                "max_tokens": self._max_output_tokens,
+                "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
             }
             try:
                 data = await self._request(payload)
                 content = _extract_content(data)
                 return response_model.model_validate_json(_strip_json_fence(content))
+            except _OutputTruncated as exc:
+                last_error = str(exc)
+                max_tokens = min(
+                    max_tokens * 2,
+                    max(_MAX_OUTPUT_TOKEN_LIMIT, self._max_output_tokens),
+                )
             except _InvalidLLMOutput as exc:
                 last_error = str(exc)
             except (ValidationError, ValueError, json.JSONDecodeError):
@@ -207,8 +217,7 @@ class OpenAICompatibleLLM:
             raise _TransientLLMError(f"HTTP {response.status_code}")
         if response.status_code >= 400:
             raise LLMError(
-                f"LLM API returned HTTP {response.status_code}: "
-                f"{scrub_text(response.text)[:300]}"
+                f"LLM API returned HTTP {response.status_code}: {scrub_text(response.text)[:300]}"
             )
         try:
             return response.json()
@@ -228,9 +237,13 @@ def _extract_content(data: object) -> str:
     message = first.get("message")
     if not isinstance(message, dict):
         raise _InvalidLLMOutput("LLM response has no message")
+    finish_reason = first.get("finish_reason")
+    if finish_reason == "length":
+        raise _OutputTruncated("LLM output was truncated at max_tokens before completing JSON")
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
-        raise _InvalidLLMOutput("LLM response content is empty")
+        detail = f" (finish_reason={finish_reason!r})" if finish_reason else ""
+        raise _InvalidLLMOutput(f"LLM response content is empty{detail}")
     return content
 
 

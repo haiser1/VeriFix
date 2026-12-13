@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import Any
 
@@ -53,30 +52,19 @@ class VerifierAgent:
                 failure=failure,
                 stdout="",
                 stderr="",
+                failed_tests=extract_failed_tests(failure),
                 events=events,
             )
 
         repo = state.get("repo_path", "")
-        profile = detect_project_runtime(
-            repo, services.config.test_command_override
+        profile = detect_project_runtime(repo, services.config.test_command_override)
+        result = await services.sandbox.run(
+            str(repo),
+            services.effective_verify_command(profile.verify_command),
+            28,
+            {"incident": incident_id, "phase": "verifier"},
+            profile.include_node_modules,
         )
-        if profile.include_node_modules:
-            result = await asyncio.to_thread(
-                services.sandbox.run,
-                str(repo),
-                profile.verify_command,
-                28,
-                {"incident": incident_id, "phase": "verifier"},
-                True,
-            )
-        else:
-            result = await asyncio.to_thread(
-                services.sandbox.run,
-                str(repo),
-                profile.verify_command,
-                28,
-                {"incident": incident_id, "phase": "verifier"},
-            )
         combined = f"{result.stdout}\n{result.stderr}"
         current_failed = extract_failed_tests(combined)
         baseline_failed = {
@@ -85,18 +73,13 @@ class VerifierAgent:
             if not _same_test(item, state.get("repro_script_path"))
         }
         repro_failed = any(
-            _same_test(item, state.get("repro_script_path"))
-            for item in current_failed
+            _same_test(item, state.get("repro_script_path")) for item in current_failed
         )
-        new_failures = [
-            item for item in current_failed if item not in baseline_failed
-        ]
+        new_failures = [item for item in current_failed if item not in baseline_failed]
         baseline_captured = bool(state.get("baseline_captured"))
-        unchanged_baseline = (
-            baseline_captured
-            and str(state.get("baseline_output_hash", ""))
-            == normalized_output_hash(combined)
-        )
+        unchanged_baseline = baseline_captured and str(
+            state.get("baseline_output_hash", "")
+        ) == normalized_output_hash(combined)
         test_passed = (
             not result.timed_out
             and result.exit_code == 0
@@ -114,9 +97,7 @@ class VerifierAgent:
                 node="verifier",
                 event_type="sandbox_output",
                 message=(
-                    "Sandbox test suite passed"
-                    if test_passed
-                    else "Sandbox test suite failed"
+                    "Sandbox test suite passed" if test_passed else "Sandbox test suite failed"
                 ),
                 attempt=attempt,
                 duration_ms=elapsed_ms(started),
@@ -158,13 +139,10 @@ class VerifierAgent:
                 "confidence_score": confidence,
                 "confidence_components": components,
                 "verification_summary": summary,
-                "verification_stdout": result.stdout[
-                    : services.settings.agent_max_tool_chars
-                ],
-                "verification_stderr": result.stderr[
-                    : services.settings.agent_max_tool_chars
-                ],
+                "verification_stdout": result.stdout[: services.settings.agent_max_tool_chars],
+                "verification_stderr": result.stderr[: services.settings.agent_max_tool_chars],
                 "last_stderr": "",
+                "last_failed_tests": [],
                 "failure_reason": "",
                 "status": "verifying",
                 "trace_events": events,
@@ -186,6 +164,7 @@ class VerifierAgent:
             failure=failure,
             stdout=result.stdout,
             stderr=result.stderr,
+            failed_tests=current_failed,
             events=events,
         )
 
@@ -199,6 +178,7 @@ async def _failure_update(
     failure: str,
     stdout: str,
     stderr: str,
+    failed_tests: list[str],
     events: list[TraceEvent],
 ) -> dict[str, Any]:
     if not failure.strip():
@@ -230,6 +210,7 @@ async def _failure_update(
         "test_passed": False,
         "last_stderr": cleaned,
         "last_error_hash": error_hash,
+        "last_failed_tests": failed_tests[:50],
         "verification_stdout": stdout[:12000],
         "verification_stderr": stderr[:12000],
         "verification_summary": reason,
@@ -255,9 +236,7 @@ def _verification_failure(
             f"{repro_path or 'unknown path'}\n{output}"
         )
     if new_failures:
-        return "New test failures introduced: " + ", ".join(new_failures[:20]) + (
-            f"\n{output}"
-        )
+        return "New test failures introduced: " + ", ".join(new_failures[:20]) + (f"\n{output}")
     if current_failed:
         unchanged = [item for item in current_failed if item in baseline_failed]
         if unchanged and len(unchanged) == len(current_failed):
@@ -282,9 +261,7 @@ def _confidence(state: IncidentState) -> tuple[float, dict[str, float]]:
         "repro_verified": 0.20 if state.get("repro_verified") else 0.0,
         "attempt_penalty": -0.05 * max(0, int(state.get("attempt_count", 1)) - 1),
         "sensitive_files": (
-            -0.10
-            if touches_sensitive_files(state.get("files_changed") or [])
-            else 0.0
+            -0.10 if touches_sensitive_files(state.get("files_changed") or []) else 0.0
         ),
     }
     score = sum(components.values())

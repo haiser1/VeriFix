@@ -79,9 +79,7 @@ def _parse_timestamp(value: Any) -> datetime | None:
 def _format_stack(frames: list[Frame], exception_type: str, error_summary: str) -> str:
     lines = ["Traceback (most recent call last):"]
     for frame in frames:
-        lines.append(
-            f'  File "{frame.filename}", line {frame.lineno or 0}, in {frame.function}'
-        )
+        lines.append(f'  File "{frame.filename}", line {frame.lineno or 0}, in {frame.function}')
         if frame.context_line:
             lines.append(f"    {frame.context_line.strip()}")
     lines.append(f"{exception_type}: {error_summary}".strip())
@@ -193,9 +191,7 @@ def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
     service_name = (
         tags.get("service") or tags.get("service_name") or tags.get("app_name") or "unknown"
     )
-    environment = (
-        _as_str(event.get("environment")) or tags.get("environment") or "unknown"
-    )
+    environment = _as_str(event.get("environment")) or tags.get("environment") or "unknown"
 
     culprit = _as_str(event.get("culprit"))
     if not culprit and frames:
@@ -275,9 +271,7 @@ def _parse_otel(payload: dict[str, Any]) -> IncidentDraft:
             or "unknown"
         )
 
-        scope_spans = _as_list(
-            resource_span.get("scopeSpans") or resource_span.get("scope_spans")
-        )
+        scope_spans = _as_list(resource_span.get("scopeSpans") or resource_span.get("scope_spans"))
         for scope_span_raw in scope_spans:
             scope_span = _as_dict(scope_span_raw)
             for span_raw in _as_list(scope_span.get("spans")):
@@ -289,10 +283,7 @@ def _parse_otel(payload: dict[str, Any]) -> IncidentDraft:
                 for event_raw in _as_list(span.get("events")):
                     event = _as_dict(event_raw)
                     candidate = _otel_attributes(event.get("attributes"))
-                    if (
-                        _as_str(event.get("name")) == "exception"
-                        or candidate.get("exception.type")
-                    ):
+                    if _as_str(event.get("name")) == "exception" or candidate.get("exception.type"):
                         exception_attrs = candidate
                         break
 
@@ -333,8 +324,7 @@ def _parse_otel(payload: dict[str, Any]) -> IncidentDraft:
                     source="otel",
                     exception_type=exception_type,
                     error_summary=error_summary,
-                    stack_trace=stack_text
-                    or _format_stack(frames, exception_type, error_summary),
+                    stack_trace=stack_text or _format_stack(frames, exception_type, error_summary),
                     frames=frames,
                     trace_id=trace_id,
                     service_name=service_name,

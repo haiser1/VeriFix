@@ -102,9 +102,7 @@ async def simulate_demo_incident(
         assert service is not None
         run_id = await service.enqueue(outcome.incident_id)
         if run_id is not None:
-            background_tasks.add_task(
-                service.run, outcome.incident_id, run_id
-            )
+            background_tasks.add_task(service.run, outcome.incident_id, run_id)
 
     queued = run_id is not None
     return DemoSimulationResponse(
@@ -175,9 +173,7 @@ def build_demo_payload(
     }
 
 
-_SCENARIOS: dict[
-    Scenario, tuple[str, str, str, list[dict[str, Any]]]
-] = {
+_SCENARIOS: dict[Scenario, tuple[str, str, str, list[dict[str, Any]]]] = {
     "promo": (
         "TypeError",
         "'NoneType' object is not subscriptable",
@@ -209,18 +205,14 @@ _SCENARIOS: dict[
                 "function": "order_total_endpoint",
                 "lineno": 49,
                 "in_app": True,
-                "context_line": (
-                    "return orders.get_order_total(order_id, currency)"
-                ),
+                "context_line": ("return orders.get_order_total(order_id, currency)"),
             },
             {
                 "filename": "app/orders.py",
                 "function": "get_order_total",
                 "lineno": 47,
                 "in_app": True,
-                "context_line": (
-                    'converted = convert_total(int(order["total_cents"]), currency)'
-                ),
+                "context_line": ('converted = convert_total(int(order["total_cents"]), currency)'),
             },
             {
                 "filename": "app/billing.py",
@@ -228,8 +220,7 @@ _SCENARIOS: dict[
                 "lineno": 28,
                 "in_app": True,
                 "context_line": (
-                    'amount = amount * (1 - rates["regional_discount"]) '
-                    '* rates["rate"]'
+                    'amount = amount * (1 - rates["regional_discount"]) * rates["rate"]'
                 ),
             },
         ],

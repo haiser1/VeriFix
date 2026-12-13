@@ -6,6 +6,18 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.repo import RepoUrlError, normalize_repo_slug
+from app.schemas.sandbox import (
+    SandboxPresetResponse as SandboxPresetResponse,
+)
+from app.schemas.sandbox import (
+    SandboxProfileCreate as SandboxProfileCreate,
+)
+from app.schemas.sandbox import (
+    SandboxProfileResponse as SandboxProfileResponse,
+)
+from app.schemas.sandbox import (
+    SandboxProfileUpdate as SandboxProfileUpdate,
+)
 
 
 class Frame(BaseModel):
@@ -327,6 +339,8 @@ class NotificationIntegrationRead(BaseModel):
     name: str
     provider: str
     webhook_hint: str | None
+    last_tested_at: datetime | None
+    last_test_status: str | None
     created_at: datetime
 
 
@@ -345,9 +359,11 @@ class ProjectCreate(_StrictModel):
     observability_integration_id: UUID | None = None
     llm_integration_id: UUID | None = None
     notification_integration_id: UUID | None = None
+    sandbox_profile_id: UUID | None = None
     branch_prefix: str = Field(default="fix/verifix-", min_length=1, max_length=128)
     confidence_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     test_command_override: str | None = Field(default=None, max_length=1024)
+    auto_remediate: bool = True
     is_active: bool = True
 
     @field_validator("repo_url")
@@ -369,9 +385,11 @@ class ProjectUpdate(_StrictModel):
     observability_integration_id: UUID | None = None
     llm_integration_id: UUID | None = None
     notification_integration_id: UUID | None = None
+    sandbox_profile_id: UUID | None = None
     branch_prefix: str | None = Field(default=None, min_length=1, max_length=128)
     confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     test_command_override: str | None = Field(default=None, max_length=1024)
+    auto_remediate: bool | None = None
     is_active: bool | None = None
 
     @field_validator("repo_url")
@@ -398,9 +416,11 @@ class ProjectRead(BaseModel):
     observability_integration_id: UUID | None
     llm_integration_id: UUID | None
     notification_integration_id: UUID | None
+    sandbox_profile_id: UUID | None
     branch_prefix: str
     confidence_threshold: float
     test_command_override: str | None
+    auto_remediate: bool
     is_active: bool
     created_at: datetime
     updated_at: datetime

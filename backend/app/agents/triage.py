@@ -13,6 +13,7 @@ from app.agents.common import (
 )
 from app.agents.models import RootCauseHypothesis
 from app.agents.prompts import TRIAGE_SYSTEM, runtime_profile_prompt, triage_prompt
+from app.agents.test_results import extract_failed_tests
 from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.project_detector import detect_project_runtime
 from app.tools.code_tools import CodeToolError, CodeTools
@@ -39,27 +40,40 @@ class TriageAgent:
         repo = state.get("repo_path", "")
         if not repo:
             raise AgentError("Triage requires a hydrated repository path")
-        runtime_profile = detect_project_runtime(
-            repo, services.config.test_command_override
-        )
+        runtime_profile = detect_project_runtime(repo, services.config.test_command_override)
         code = CodeTools(repo, services.settings)
         frames = state.get("top_frames") or []
         code_evidence = code.evidence_for_frames(frames)
         files = [
             item
             for item in (
-                safe_relative_file(repo, str(frame.get("filename", "")))
-                for frame in frames
+                safe_relative_file(repo, str(frame.get("filename", ""))) for frame in frames
             )
             if item
         ][:5]
+        related: list[str] = []
+        for frame_path in reversed(files):
+            for dependency in code.related_files(frame_path):
+                if dependency in files or dependency in related:
+                    continue
+                try:
+                    code_evidence += (
+                        f"\n\n### {dependency}\n{code.read_code_slice(dependency, 1, 240)}"
+                    )
+                except CodeToolError:
+                    continue
+                related.append(dependency)
+                if len(related) >= 4:
+                    break
+            if len(related) >= 4:
+                break
         events.append(
             await services.emit(
                 state,
                 node="triage",
                 event_type="tool_result",
                 message="Loaded bounded repository evidence",
-                data={"files": files},
+                data={"files": files + related},
             )
         )
 
@@ -72,9 +86,7 @@ class TriageAgent:
             except (TypeError, ValueError):
                 lineno = 1
             try:
-                blame = await code.git_blame(
-                    path, max(1, lineno - 2), lineno + 2
-                )
+                blame = await code.git_blame(path, max(1, lineno - 2), lineno + 2)
             except CodeToolError:
                 continue
             code_evidence = f"{code_evidence}\n\n### git blame: {path}\n{blame}"
@@ -104,9 +116,7 @@ class TriageAgent:
             except CodeToolError:
                 refs = ""
             if refs:
-                code_evidence = (
-                    f"{code_evidence}\n\n### symbol references: {symbol}\n{refs}"
-                )
+                code_evidence = f"{code_evidence}\n\n### symbol references: {symbol}\n{refs}"
             events.append(
                 await services.emit(
                     state,
@@ -130,9 +140,7 @@ class TriageAgent:
             trace_id = state.get("trace_id")
             spans = await obs.fetch_otel_spans(trace_id)
             logs = await obs.fetch_surrounding_logs(trace_id)
-            observability_evidence = (
-                f"Spans: {spans[:20]}\n\nLogs:\n{logs}"
-            )
+            observability_evidence = f"Spans: {spans[:20]}\n\nLogs:\n{logs}"
             events.append(
                 await services.emit(
                     state,
@@ -188,8 +196,7 @@ class TriageAgent:
                 dict.fromkeys(
                     item
                     for item in (
-                        safe_relative_file(repo, str(frame.get("filename", "")))
-                        for frame in frames
+                        safe_relative_file(repo, str(frame.get("filename", ""))) for frame in frames
                     )
                     if item
                 )
@@ -219,6 +226,24 @@ class TriageAgent:
         }
 
 
+def failing_test_files(state: IncidentState) -> list[str]:
+    """Test files named by the verifier's last failure, for test_diff repairs."""
+    paths: list[str] = []
+    test_ids = extract_failed_tests(str(state.get("last_stderr") or ""))
+    if not test_ids:
+        test_ids = list(state.get("last_failed_tests") or [])
+    for test_id in test_ids:
+        path = test_id.split("::", 1)[0].strip()
+        if not path or path in paths:
+            continue
+        if not path.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs")):
+            continue
+        paths.append(path)
+        if len(paths) >= 2:
+            break
+    return paths
+
+
 def code_evidence_for_state(services: AgentServices, state: IncidentState) -> str:
     """Reusable bounded code evidence for patcher/reproducer prompts."""
     repo = state.get("repo_path", "")
@@ -226,11 +251,33 @@ def code_evidence_for_state(services: AgentServices, state: IncidentState) -> st
         return "No repository available."
     tools = CodeTools(repo, services.settings)
     chunks: list[str] = []
-    for path in state.get("suspected_files") or []:
+    suspected = list(state.get("suspected_files") or [])
+    for path in suspected:
         try:
             chunks.append(f"### {path}\n{tools.read_code_slice(path, 1, 240)}")
         except CodeToolError:
             continue
+    for path in failing_test_files(state):
+        if path in suspected:
+            continue
+        try:
+            chunks.append(f"### {path} (failing test)\n{tools.read_code_slice(path, 1, 240)}")
+        except CodeToolError:
+            continue
+    related: list[str] = []
+    for path in reversed(suspected):
+        for dependency in tools.related_files(path):
+            if dependency in suspected or dependency in related:
+                continue
+            try:
+                chunks.append(f"### {dependency}\n{tools.read_code_slice(dependency, 1, 240)}")
+            except CodeToolError:
+                continue
+            related.append(dependency)
+            if len(related) >= 4:
+                break
+        if len(related) >= 4:
+            break
     if not chunks:
         chunks.append(tools.evidence_for_frames(state.get("top_frames") or []))
     return "\n\n".join(chunks)

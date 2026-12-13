@@ -6,6 +6,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -18,6 +19,7 @@ from app.models import (
     NotificationIntegration,
     ObservabilityIntegration,
     Project,
+    SandboxProfile,
     VcsIntegration,
 )
 
@@ -65,6 +67,24 @@ class ResolvedNotificationConfig(BaseModel):
     webhook_url: str | None = None
 
 
+class ResolvedSandboxConfig(BaseModel):
+    """Effective sandbox image/profile, or an auto-detection instruction."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profile_id: UUID | None = None
+    ecosystem: str | None = None
+    base_image: str | None = None
+    system_packages: list[str] = Field(default_factory=list)
+    language_packages: list[str] = Field(default_factory=list)
+    default_test_command: str | None = None
+    memory_limit_mb: int = 512
+    timeout_seconds: int = 30
+    cached_image_tag: str | None = None
+    auto_detect: bool = True
+    source: Literal["database", "auto_detect"] = "auto_detect"
+
+
 class ResolvedProjectConfig(BaseModel):
     """Effective project config plus per-domain provenance."""
 
@@ -77,15 +97,13 @@ class ResolvedProjectConfig(BaseModel):
     branch_prefix: str = "fix/verifix-"
     confidence_threshold: float = 0.85
     test_command_override: str | None = None
+    auto_remediate: bool = True
 
     vcs: ResolvedVcsConfig = Field(default_factory=ResolvedVcsConfig)
-    observability: ResolvedObservabilityConfig = Field(
-        default_factory=ResolvedObservabilityConfig
-    )
+    observability: ResolvedObservabilityConfig = Field(default_factory=ResolvedObservabilityConfig)
     llm: ResolvedLlmConfig = Field(default_factory=ResolvedLlmConfig)
-    notification: ResolvedNotificationConfig = Field(
-        default_factory=ResolvedNotificationConfig
-    )
+    notification: ResolvedNotificationConfig = Field(default_factory=ResolvedNotificationConfig)
+    sandbox: ResolvedSandboxConfig = Field(default_factory=ResolvedSandboxConfig)
     sources: dict[str, ConfigSource] = Field(default_factory=dict)
 
     @model_validator(mode="before")
@@ -277,15 +295,37 @@ def _resolve_notification(
         sources["notification"] = "database"
         return ResolvedNotificationConfig(
             provider=record.provider or "slack",
-            webhook_url=_decrypt(
-                "notification.webhook_url", record.encrypted_webhook_url
-            ),
+            webhook_url=_decrypt("notification.webhook_url", record.encrypted_webhook_url),
         )
     env_webhook = _secret(settings.notification_webhook_url)
     sources["notification"] = "env" if env_webhook else "none"
     return ResolvedNotificationConfig(
         provider=settings.notification_provider or "slack",
         webhook_url=env_webhook,
+    )
+
+
+def _resolve_project_sandbox(project: Project) -> ResolvedSandboxConfig:
+    if "sandbox_profile" in sa_inspect(project).unloaded:
+        return ResolvedSandboxConfig()
+    return _resolve_sandbox(project.sandbox_profile)
+
+
+def _resolve_sandbox(record: SandboxProfile | None) -> ResolvedSandboxConfig:
+    if record is None:
+        return ResolvedSandboxConfig()
+    return ResolvedSandboxConfig(
+        profile_id=record.id,
+        ecosystem=record.ecosystem,
+        base_image=record.base_image,
+        system_packages=list(record.system_packages or []),
+        language_packages=list(record.language_packages or []),
+        default_test_command=record.default_test_command,
+        memory_limit_mb=record.memory_limit_mb,
+        timeout_seconds=record.timeout_seconds,
+        cached_image_tag=record.cached_image_tag,
+        auto_detect=False,
+        source="database",
     )
 
 
@@ -299,15 +339,14 @@ def resolve_project_record(
     return ResolvedProjectConfig(
         project_id=project.id,
         repo_url=project.repo_url or effective.default_repo_url,
-        default_branch=project.default_branch
-        or effective.github_pr_base_branch
-        or "main",
+        default_branch=project.default_branch or effective.github_pr_base_branch or "main",
         service_name=project.service_name,
         branch_prefix=project.branch_prefix or "fix/verifix-",
         confidence_threshold=project.confidence_threshold
         if project.confidence_threshold is not None
         else effective.pr_confidence_threshold,
         test_command_override=project.test_command_override,
+        auto_remediate=project.auto_remediate,
         vcs=_resolve_vcs(project.vcs_integration, effective, sources),
         observability=_resolve_observability(
             project.observability_integration,
@@ -316,9 +355,8 @@ def resolve_project_record(
             sources,
         ),
         llm=_resolve_llm(project.llm_integration, effective, sources),
-        notification=_resolve_notification(
-            project.notification_integration, effective, sources
-        ),
+        notification=_resolve_notification(project.notification_integration, effective, sources),
+        sandbox=_resolve_project_sandbox(project),
         sources=sources,
     )
 
@@ -341,10 +379,12 @@ def resolve_env_fallback(
         branch_prefix="fix/verifix-",
         confidence_threshold=effective.pr_confidence_threshold,
         test_command_override=None,
+        auto_remediate=True,
         vcs=_resolve_vcs(None, effective, sources),
         observability=_resolve_observability(None, None, effective, sources),
         llm=_resolve_llm(None, effective, sources),
         notification=_resolve_notification(None, effective, sources),
+        sandbox=ResolvedSandboxConfig(),
         sources=sources,
     )
 
@@ -366,6 +406,7 @@ async def resolve_project_config(
             selectinload(Project.observability_integration),
             selectinload(Project.llm_integration),
             selectinload(Project.notification_integration),
+            selectinload(Project.sandbox_profile),
         )
     )
 
@@ -377,15 +418,11 @@ async def resolve_project_config(
             normalized_repo = normalize_repo_slug(repo_url)
         except RepoUrlError as exc:
             raise ConfigResolutionError(str(exc)) from exc
-        result = await db.execute(
-            base_stmt.where(Project.repo_url == normalized_repo).limit(1)
-        )
+        result = await db.execute(base_stmt.where(Project.repo_url == normalized_repo).limit(1))
         project = result.scalar_one_or_none()
 
     if project is None and service_name:
-        result = await db.execute(
-            base_stmt.where(Project.service_name == service_name).limit(1)
-        )
+        result = await db.execute(base_stmt.where(Project.service_name == service_name).limit(1))
         project = result.scalar_one_or_none()
 
     if project is None and not repo_url and not service_name:

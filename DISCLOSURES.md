@@ -6,7 +6,7 @@ AI Hackathon. This file records every third-party library, SDK, API, Docker
 image, and foundation model used by the project, as required by the hackathon
 compliance rules.
 
-_Last updated: Phase 4 live trace UI and HITL dashboard (December 2026)._
+_Last updated: Configurable sandbox profiles and offline runner (December 2026)._
 
 ## Python packages (backend + demo target service)
 
@@ -68,7 +68,11 @@ transitive packages (including `langchain-core`, `langsmith`, and
 | python:3.12-slim | Backend / demo service runtime base | Python Software Foundation License and Debian OSS licenses |
 | postgres:16-alpine | Primary datastore | PostgreSQL License |
 | redis:7-alpine | Deduplication / rate-limit state | BSD-3-Clause (Redis 7.2 and earlier) |
-| verifix-sandbox:latest | Ephemeral multi-language test sandbox, built from `backend/sandbox/Dockerfile` with Python packages from `backend/sandbox/requirements.txt` (pytest/FastAPI/Pydantic/httpx/sentry-sdk/uvicorn) plus Node 22, Go, Rust/Cargo, Java/Maven, Gradle 8.10.2, Ruby/RSpec, PHP/PHPUnit, Elixir, .NET 8, and C/C++/CMake | Python Software Foundation License, Debian OSS licenses, and the respective upstream runtime/tool licenses |
+| python:3.11-slim / python:3.12-slim | Allowlisted Python base images for configurable sandbox profiles | Python Software Foundation License and Debian OSS licenses |
+| node:20-alpine / node:22-alpine | Allowlisted Node.js base images for configurable sandbox profiles | MIT and Alpine OSS licenses |
+| golang:1.22-alpine / golang:1.23-alpine | Allowlisted Go base images for configurable sandbox profiles | BSD-3-Clause and Alpine OSS licenses |
+| verifix-sbx-&lt;ecosystem&gt;:&lt;hash&gt; | Deterministic per-profile sandbox images built on demand from the allowlisted base images, configured system/language packages, and the generated non-root Dockerfile | Python Software Foundation License, MIT, BSD-3-Clause, and the respective upstream runtime/tool licenses |
+| verifix-sandbox:latest | Legacy ephemeral multi-language test sandbox, built from `backend/sandbox/Dockerfile` with Python packages from `backend/sandbox/requirements.txt` (pytest/FastAPI/Pydantic/httpx/sentry-sdk/uvicorn) plus Node 22, Go, Rust/Cargo, Java/Maven, Gradle 8.10.2, Ruby/RSpec, PHP/PHPUnit, Elixir, .NET 8, and C/C++/CMake | Python Software Foundation License, Debian OSS licenses, and the respective upstream runtime/tool licenses |
 
 The backend image additionally installs the Debian `git` and `ca-certificates`
 packages for repository operations, and installs the `cryptography` wheel through
@@ -77,6 +81,14 @@ listed above, is run with `network_mode=none`, and never receives GitHub,
 observability, or LLM secrets. Project dependencies must already be present in
 the copied workspace (for example `node_modules` or vendored modules), because
 the sandbox cannot download packages.
+
+Configurable sandbox profiles build `verifix-sbx-*` images on demand from
+allowlisted base images at `/api/v1/sandboxes`. Builds run on the host Docker
+daemon and may access package registries; execution containers remain offline,
+non-root, memory/CPU limited, secret-free, and are always removed. Profiles are
+stored in PostgreSQL and linked to projects through `projects.sandbox_profile_id`.
+Connection tests for notification webhooks persist only the test timestamp and
+ok/error status; the webhook URL remains encrypted.
 
 ## External APIs and foundation models
 

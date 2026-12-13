@@ -13,7 +13,7 @@ import { useMemo } from "react";
 import { Activity, Check, Circle, Hand, X } from "lucide-react";
 
 import type { RemediationRun, TraceEvent } from "@/lib/types";
-import { safeNumber, safeString, shortId } from "@/lib/format";
+import { safeNumber, safeString, shortId, statusLabel } from "@/lib/format";
 
 type PhaseState = "pending" | "active" | "done" | "waiting" | "error";
 
@@ -66,16 +66,19 @@ function latest(events: TraceEvent[], nodes: string[]): TraceEvent | undefined {
 
 function deriveState(
   phaseId: string,
-  run: RemediationRun | null,
+  status: string | null,
   events: TraceEvent[],
 ): PhaseState {
-  if (!run) {
+  if (!status) {
     return "pending";
   }
 
+  const terminal =
+    status === "escalated" || status === "failed" || status === "interrupted";
+
   if (phaseId === "ingest") {
-    if (run.status === "queued") return "active";
-    return events.length > 0 || run.status !== "queued" ? "done" : "pending";
+    if (status === "queued") return "active";
+    return "done";
   }
 
   if (phaseId === "review") {
@@ -87,9 +90,9 @@ function deriveState(
       );
       return decisionValue === "approved" ? "done" : "error";
     }
-    if (run.status === "awaiting_approval") return "waiting";
-    if (run.status === "resolved") return "done";
-    if (run.status === "escalated") return "error";
+    if (status === "awaiting_approval") return "waiting";
+    if (status === "resolved") return "done";
+    if (status === "escalated") return "error";
     return "pending";
   }
 
@@ -112,22 +115,23 @@ function deriveState(
     const laterPhaseRan =
       phaseId === "patch" &&
       (events.some((event) => event.node === "verifier") ||
-        ["verifying", "awaiting_approval", "resolved"].includes(run.status));
+        ["verifying", "awaiting_approval", "resolved"].includes(status));
     const verificationFinished =
       phaseId === "verify" &&
-      ["awaiting_approval", "resolved"].includes(run.status);
+      ["awaiting_approval", "resolved"].includes(status);
     if (laterPhaseRan || verificationFinished) return "done";
+    if (terminal) return "error";
     return "active";
   }
 
   const current =
-    (run.status === "triaging" && phaseId === "triage") ||
-    (run.status === "reproducing" && phaseId === "reproduce") ||
-    (run.status === "patching" && phaseId === "patch") ||
-    (run.status === "verifying" && phaseId === "verify");
+    (status === "triaging" && phaseId === "triage") ||
+    (status === "reproducing" && phaseId === "reproduce") ||
+    (status === "patching" && phaseId === "patch") ||
+    (status === "verifying" && phaseId === "verify");
   if (current) return "active";
 
-  if (run.status === "awaiting_approval" || run.status === "resolved") {
+  if (status === "awaiting_approval" || status === "resolved") {
     return "done";
   }
 
@@ -137,7 +141,7 @@ function deriveState(
 function phaseSubtitle(
   phaseId: string,
   events: TraceEvent[],
-  run: RemediationRun | null,
+  status: string | null,
 ): string {
   if (phaseId === "triage") {
     const end = events.find(
@@ -165,6 +169,15 @@ function phaseSubtitle(
         event.node === "verifier" && event.event_type === "sandbox_output",
     );
     if (failed) return failed.message.toLowerCase().includes("failed") ? "failed" : "passed";
+    const lastVerify = latest(events, ["verifier"]);
+    if (
+      status &&
+      ["escalated", "failed", "interrupted"].includes(status) &&
+      lastVerify &&
+      lastVerify.event_type !== "node_end"
+    ) {
+      return "failed";
+    }
   }
   if (phaseId === "open_pr") {
     const opened = events.find(
@@ -172,19 +185,21 @@ function phaseSubtitle(
     );
     if (opened) return opened.data.draft === true ? "draft PR" : "PR opened";
   }
-  if (phaseId === "review" && run) {
-    if (run.status === "awaiting_approval") return "awaiting decision";
-    if (run.status === "resolved") return "approved";
-    if (run.status === "escalated") return "escalated";
+  if (phaseId === "review" && status) {
+    if (status === "awaiting_approval") return "awaiting decision";
+    if (status === "resolved") return "approved";
+    if (status === "escalated") return "escalated";
   }
   return PHASES.find((phase) => phase.id === phaseId)?.subtitle ?? "";
 }
 
 export function AgentGraph({
   run,
+  status,
   events,
 }: {
   run: RemediationRun | null;
+  status: string | null;
   events: TraceEvent[];
 }) {
   const nodes = useMemo<AgentFlowNode[]>(() => {
@@ -194,13 +209,13 @@ export function AgentGraph({
       position: { x: index * 190, y: 0 },
       data: {
         label: phase.label,
-        subtitle: phaseSubtitle(phase.id, events, run),
-        state: deriveState(phase.id, run, events),
+        subtitle: phaseSubtitle(phase.id, events, status),
+        state: deriveState(phase.id, status, events),
       },
       draggable: false,
       selectable: false,
     }));
-  }, [events, run]);
+  }, [events, status]);
 
   const edges = useMemo<Edge[]>(
     () =>
@@ -248,6 +263,7 @@ export function AgentGraph({
       </div>
       <div className="h-[240px] overflow-hidden rounded-xl border border-slate-800/60 bg-[radial-gradient(circle_at_50%_20%,rgba(14,116,144,0.08),transparent_55%)]">
         <ReactFlow
+          key={`${run?.run_id ?? "none"}:${status ?? "none"}`}
           nodes={nodes}
           edges={edges}
           nodeTypes={NODE_TYPES}
@@ -256,7 +272,7 @@ export function AgentGraph({
           nodesDraggable={false}
           nodesConnectable={false}
           elementsSelectable={false}
-          panOnDrag
+          panOnDrag={false}
           zoomOnScroll={false}
           minZoom={0.25}
           maxZoom={1.4}
@@ -268,6 +284,10 @@ export function AgentGraph({
       {run ? (
         <p className="mt-2 px-1 font-mono text-[10px] text-slate-600">
           thread {shortId(run.thread_id, 16)} · {events.length} streamed event(s)
+        </p>
+      ) : status ? (
+        <p className="mt-2 px-1 font-mono text-[10px] text-slate-600">
+          pipeline {statusLabel(status)} · waiting for the run trace
         </p>
       ) : null}
     </section>

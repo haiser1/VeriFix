@@ -90,9 +90,7 @@ async def _decide(
 
     now = utcnow()
     new_status = "resolved" if decision == "approved" else "escalated"
-    failure_reason = "" if decision == "approved" else (
-        reason or "Rejected by human reviewer"
-    )
+    failure_reason = "" if decision == "approved" else (reason or "Rejected by human reviewer")
 
     run.status = new_status
     run.finished_at = now
@@ -151,16 +149,10 @@ async def _awaiting_run(
     incident_id: str,
     run_id: str | None,
 ) -> RemediationRun:
-    stmt = select(RemediationRun).where(
-        RemediationRun.incident_id == incident_id
-    )
+    stmt = select(RemediationRun).where(RemediationRun.incident_id == incident_id)
     if run_id is not None:
         stmt = stmt.where(RemediationRun.run_id == run_id)
-    stmt = (
-        stmt.order_by(RemediationRun.created_at.desc())
-        .limit(1)
-        .with_for_update()
-    )
+    stmt = stmt.order_by(RemediationRun.created_at.desc()).limit(1).with_for_update()
     run = await session.scalar(stmt)
     if run is None:
         raise HTTPException(
@@ -170,10 +162,7 @@ async def _awaiting_run(
     if run.status != "awaiting_approval":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Remediation run is not awaiting human approval "
-                f"(status={run.status})"
-            ),
+            detail=(f"Remediation run is not awaiting human approval (status={run.status})"),
         )
     return run
 

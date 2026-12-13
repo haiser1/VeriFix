@@ -76,9 +76,10 @@ Phase 3 (cyclic LangGraph engine):
   OpenAI, OpenRouter, Groq, Ollama, or a custom gateway) and consumes encrypted
   per-project `ResolvedProjectConfig` values.
 - Python repositories run a dependency-import preflight inside the sandbox before
-  reproduction. Sandbox packages are defined in `backend/sandbox/requirements.txt`
-  rather than inline in the Dockerfile, and a unit test fails when the demo
-  target declares a dependency the sandbox contract does not cover.
+  reproduction. Auto-detected Python images install the ecosystem defaults
+  (`fastapi`, `httpx`, `pydantic`, `pytest`, `sentry-sdk`, `uvicorn`) plus the
+  detected repository requirements; Node.js images include `tsx` and `vitest`.
+  Linked sandbox profiles can extend the package list per project.
 - Confidence is documented as a deterministic heuristic policy, not a calibrated
   probability. Components are emitted in trace events and the PR body states
   that human approval remains authoritative.
@@ -87,12 +88,13 @@ Phase 4 (live trace UI and human approval):
 
 - `GET /api/v1/incidents/{incident_id}/stream?run_id=&last_event_id=` streams the
   durable PostgreSQL event history, then live Redis events. It honors
-  `Last-Event-ID`/`last_event_id`, de-duplicates by `event_id`, falls back to DB
-  polling when Redis is unavailable, sends heartbeats, and closes with a terminal
-  `done` frame.
+  `Last-Event-ID`/`last_event_id`, de-duplicates by `event_id`, emits `status`
+  frames whenever the run status changes, falls back to DB polling when Redis is
+  unavailable, sends heartbeats, and closes with a terminal `done` frame.
 - The Next.js command center lists incidents with status filters, deduplication
   counts, service/environment, last-seen time, and run history; it preserves the
-  selected incident in the URL.
+  selected incident in the URL. Run status updates arrive over SSE, with a slower
+  30-second HTTP fallback for incident metadata.
 - React Flow renders `Ingest → Triage → Reproduce → Patch → Verify → Open PR →
   Human review`, driven by trace events and verifier retry attempts.
 - The trace console replays durable events, then follows the live SSE stream,
@@ -128,10 +130,17 @@ curl http://localhost:8000/healthz
 ```
 
 The backend container mounts `/var/run/docker.sock` so it can create ephemeral
-sandbox containers. The `verifix-sandbox:latest` image must exist on the host
-before running remediation; rebuild it after changing `backend/sandbox/`. The
-image includes the Python test dependencies used by the bundled demo target,
-including `sentry-sdk`.
+sandbox containers. Remediation uses linked sandbox profiles or builds an
+auto-detected ecosystem image on demand. The legacy `verifix-sandbox:latest`
+image is only needed by the integration test fixtures; rebuild it after changing
+`backend/sandbox/`.
+
+Configurable sandbox profiles are managed at `/api/v1/sandboxes` and linked to
+projects with `sandbox_profile_id`. Profile images are built on demand from
+allowlisted Python, Node.js, or Go base images, tagged
+`verifix-sbx-<ecosystem>:<hash>`, cached on the host, and executed offline with
+`network_mode=none`, a non-root `verifix` user, memory/CPU limits, an empty
+environment, and guaranteed container removal.
 Docker socket access is effectively root-equivalent on the host, so run this
 stack only on a trusted development machine.
 
@@ -443,7 +452,7 @@ the GitHub token through the hybrid integration resolver (set
 | Check | Result |
 | --- | --- |
 | Backend unit suite | 159 passed, 11 deselected; mypy strict (`app` + `tests`) and ruff clean |
-| SSE stream tests | Replay, live delivery, reconnect cursor, missing incident/run, terminal `done`, and Redis-outage DB polling fallback |
+| SSE stream tests | Replay, live delivery, reconnect cursor, missing incident/run, `status` transitions, terminal `done`, and Redis-outage DB polling fallback |
 | Live SSE smoke | Replayed persisted trace, then delivered live events with `id`, `event: trace`, JSON data, and terminal `done`; quoted `Last-Event-ID` reconnect verified |
 | Incident command center | Headless-browser checked incident queue, status filters, dedup counts, service/environment, last-seen time, run history, and URL persistence |
 | Agent graph and trace UI | Screenshot-verified phase states, attempt badges, retry/escalation routing, expandable trace payloads, copyable IDs, and auto-follow behavior |

@@ -97,9 +97,7 @@ def _obs_read(record: ObservabilityIntegration) -> ObservabilityIntegrationRead:
     )
 
 
-async def _get_or_404[T](
-    session: AsyncSession, model: type[T], item_id: UUID, label: str
-) -> T:
+async def _get_or_404[T](session: AsyncSession, model: type[T], item_id: UUID, label: str) -> T:
     record = await session.get(model, item_id)
     if record is None:
         raise HTTPException(
@@ -118,9 +116,7 @@ async def _get_or_404[T](
 async def list_vcs_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[VcsIntegrationRead]:
-    result = await session.execute(
-        select(VcsIntegration).order_by(VcsIntegration.created_at.asc())
-    )
+    result = await session.execute(select(VcsIntegration).order_by(VcsIntegration.created_at.asc()))
     return [VcsIntegrationRead.model_validate(item) for item in result.scalars()]
 
 
@@ -199,9 +195,7 @@ async def list_observability_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[ObservabilityIntegrationRead]:
     result = await session.execute(
-        select(ObservabilityIntegration).order_by(
-            ObservabilityIntegration.created_at.asc()
-        )
+        select(ObservabilityIntegration).order_by(ObservabilityIntegration.created_at.asc())
     )
     return [_obs_read(item) for item in result.scalars()]
 
@@ -310,9 +304,7 @@ async def delete_observability_integration(
 async def list_llm_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[LlmIntegrationRead]:
-    result = await session.execute(
-        select(LlmIntegration).order_by(LlmIntegration.created_at.asc())
-    )
+    result = await session.execute(select(LlmIntegration).order_by(LlmIntegration.created_at.asc()))
     return [LlmIntegrationRead.model_validate(item) for item in result.scalars()]
 
 
@@ -397,13 +389,9 @@ async def list_notification_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[NotificationIntegrationRead]:
     result = await session.execute(
-        select(NotificationIntegration).order_by(
-            NotificationIntegration.created_at.asc()
-        )
+        select(NotificationIntegration).order_by(NotificationIntegration.created_at.asc())
     )
-    return [
-        NotificationIntegrationRead.model_validate(item) for item in result.scalars()
-    ]
+    return [NotificationIntegrationRead.model_validate(item) for item in result.scalars()]
 
 
 @router.post(
@@ -515,13 +503,9 @@ async def test_integration_connection(
 ) -> IntegrationTestResponse:
     now = utcnow()
     if category == "vcs":
-        record = await _get_or_404(
-            session, VcsIntegration, integration_id, "VCS integration"
-        )
+        record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
         token = _decrypt_for_test(record.encrypted_token)
-        ok, status_code, message = await _test_vcs(
-            record.api_url, token, repo_url=repo_url
-        )
+        ok, status_code, message = await _test_vcs(record.api_url, token, repo_url=repo_url)
         record.last_tested_at = now
         record.last_test_status = "ok" if ok else "error"
         await session.commit()
@@ -560,9 +544,7 @@ async def test_integration_connection(
         )
 
     if category == "llm":
-        llm_record = await _get_or_404(
-            session, LlmIntegration, integration_id, "LLM integration"
-        )
+        llm_record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
         api_key = _decrypt_for_test(llm_record.encrypted_api_key)
         ok, status_code, message = await _test_llm(
             llm_record.provider, llm_record.base_url, api_key
@@ -585,14 +567,17 @@ async def test_integration_connection(
     )
     webhook_url = _decrypt_for_test(notif_record.encrypted_webhook_url)
     ok, status_code, message = await _test_notification(webhook_url)
+    notif_record.last_tested_at = now
+    notif_record.last_test_status = "ok" if ok else "error"
+    await session.commit()
     return IntegrationTestResponse(
         category=category,
         integration_id=integration_id,
         ok=ok,
         status_code=status_code,
         message=message,
-        last_tested_at=now,
-        last_test_status="ok" if ok else "error",
+        last_tested_at=notif_record.last_tested_at,
+        last_test_status=notif_record.last_test_status,
     )
 
 
@@ -673,9 +658,7 @@ async def _probe(
 ) -> tuple[bool, int | None, str]:
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            response = await client.request(
-                method, url, headers=headers, json=json_body
-            )
+            response = await client.request(method, url, headers=headers, json=json_body)
     except httpx.HTTPError as exc:
         return False, None, f"Connection failed: {exc}"
 

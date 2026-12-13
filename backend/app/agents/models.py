@@ -33,3 +33,11 @@ class PatchPlan(BaseModel):
     test_diff: str | None = Field(default=None, max_length=200_000)
     summary: str = Field(min_length=1, max_length=2000)
     confidence: float = Field(ge=0.0, le=1.0)
+
+
+class RegressionTestPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    files: dict[str, str] = Field(default_factory=dict)
+    test_diff: str = Field(default="", max_length=200_000)
+    summary: str = Field(min_length=1, max_length=2000)

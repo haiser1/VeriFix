@@ -89,8 +89,7 @@ def test_psycopg_connection_url_conversion() -> None:
         == "postgresql://verifix:p%40ss@db.example.com:55432/verifix?sslmode=require"
     )
     assert (
-        psycopg_connection_url("postgresql://user@localhost/db")
-        == "postgresql://user@localhost/db"
+        psycopg_connection_url("postgresql://user@localhost/db") == "postgresql://user@localhost/db"
     )
     with pytest.raises(ValueError, match="PostgreSQL"):
         psycopg_connection_url("sqlite+aiosqlite:///tmp/test.db")
@@ -246,9 +245,7 @@ async def test_llm_client_retries_invalid_structured_output(
                 }
             )
         )
-        return httpx.Response(
-            200, json={"choices": [{"message": {"content": content}}]}
-        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     async def no_sleep(_seconds: float) -> None:
         return None
@@ -277,6 +274,75 @@ async def test_llm_client_retries_invalid_structured_output(
 
     assert result.test_path == "tests/test_repro.py"
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_llm_client_increases_output_budget_after_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budgets: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        budgets.append(json.loads(request.content)["max_tokens"])
+        if len(budgets) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"content": ""},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "test_path": "tests/test_repro.py",
+                                    "test_code": "def test_repro():\n    assert False\n",
+                                    "summary": "repro",
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://llm.example.com/v1",
+    )
+    client = OpenAICompatibleLLM(
+        api_key="secret",
+        model="test-model",
+        base_url="https://llm.example.com/v1",
+        timeout_seconds=1,
+        max_output_tokens=128,
+        http_client=http,
+    )
+    try:
+        result = await client.complete_json(
+            system_prompt="system",
+            user_prompt="user",
+            response_model=ReproPlan,
+        )
+    finally:
+        await http.aclose()
+
+    assert result.test_path == "tests/test_repro.py"
+    assert budgets == [128, 256]
 
 
 @pytest.mark.asyncio

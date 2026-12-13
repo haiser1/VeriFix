@@ -57,9 +57,7 @@ def _client(
         repo_url="owner/repo",
         default_branch=settings.github_pr_base_branch,
         github_token=(
-            settings.github_token.get_secret_value()
-            if settings.github_token is not None
-            else None
+            settings.github_token.get_secret_value() if settings.github_token is not None else None
         ),
         observability_provider=settings.observability_provider,
     )
@@ -143,9 +141,7 @@ async def test_rejects_unsafe_branches() -> None:
     client, http = _client(settings, handler)
     try:
         with pytest.raises(GitHubError, match="non fix"):
-            await client.create_pull_request(
-                REPO_URL, "main", "main", "title", "body", draft=True
-            )
+            await client.create_pull_request(REPO_URL, "main", "main", "title", "body", draft=True)
         with pytest.raises(GitHubError, match="Invalid base"):
             await client.create_pull_request(
                 REPO_URL,
@@ -352,9 +348,7 @@ async def test_closes_pull_request_by_url() -> None:
     settings = Settings(github_token="test-token")
     client, http = _client(settings, handler)
     try:
-        closed = await client.close_pull_request(
-            REPO_URL, "https://github.com/owner/repo/pull/7"
-        )
+        closed = await client.close_pull_request(REPO_URL, "https://github.com/owner/repo/pull/7")
     finally:
         await http.aclose()
 
@@ -388,9 +382,7 @@ def test_parse_pull_request_number() -> None:
 
     assert parse_pull_request_number(7) == 7
     assert parse_pull_request_number("7") == 7
-    assert (
-        parse_pull_request_number("https://github.com/owner/repo/pull/42") == 42
-    )
+    assert parse_pull_request_number("https://github.com/owner/repo/pull/42") == 42
     with pytest.raises(GitHubError):
         parse_pull_request_number("https://example.com/owner/repo/pull/42")
     with pytest.raises(GitHubError):

@@ -13,8 +13,10 @@ class EscalationAgent:
         self._services = services
 
     async def __call__(self, state: IncidentState) -> dict[str, Any]:
-        reason = state.get("failure_reason") or state.get("last_stderr") or (
-            "Remediation could not be completed safely"
+        reason = (
+            state.get("failure_reason")
+            or state.get("last_stderr")
+            or ("Remediation could not be completed safely")
         )
         event: TraceEvent = await self._services.emit(
             state,

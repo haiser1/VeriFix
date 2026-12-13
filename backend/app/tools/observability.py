@@ -46,9 +46,7 @@ class ObservabilityTools:
         self._config = config
         self._payload = incident_payload or {}
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(15.0)
-        )
+        self._client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15.0))
         self._headers = {
             "Accept": "application/json",
             "User-Agent": "VeriFix-Agent",
@@ -63,9 +61,7 @@ class ObservabilityTools:
     async def fetch_otel_spans(self, trace_id: str | None) -> list[dict[str, Any]]:
         if not trace_id:
             return []
-        data = await self._fetch(
-            {"trace_id": trace_id, "kind": "spans", "limit": 50}
-        )
+        data = await self._fetch({"trace_id": trace_id, "kind": "spans", "limit": 50})
         if data is None:
             return []
         if isinstance(data, list):
@@ -110,9 +106,7 @@ class ObservabilityTools:
         try:
             response = await self._request(url, params)
         except _TransientObservabilityError as exc:
-            raise ObservabilityError(
-                f"Observability request failed after retries: {exc}"
-            ) from exc
+            raise ObservabilityError(f"Observability request failed after retries: {exc}") from exc
         except httpx.HTTPError as exc:
             raise ObservabilityError(f"Observability request failed: {exc}") from exc
         try:
@@ -135,7 +129,5 @@ class ObservabilityTools:
         if response.status_code in _RETRYABLE_STATUS:
             raise _TransientObservabilityError(f"HTTP {response.status_code}")
         if response.status_code >= 400:
-            raise ObservabilityError(
-                f"Observability returned HTTP {response.status_code}"
-            )
+            raise ObservabilityError(f"Observability returned HTTP {response.status_code}")
         return response

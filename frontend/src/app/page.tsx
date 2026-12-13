@@ -5,11 +5,13 @@ import {
   AlertCircle,
   CheckCircle2,
   Loader2,
+  Settings,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { AgentGraph } from "@/components/AgentGraph";
 import { DemoControls } from "@/components/DemoControls";
@@ -53,11 +55,21 @@ export default function HomePage() {
   const [autoFollow, setAutoFollow] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const detailRequest = useRef(0);
+  const selectedIdRef = useRef(selectedId);
 
-  const selectedRun = useMemo(
-    () => runs.find((run) => run.run_id === selectedRunId) ?? runs[0] ?? null,
-    [runs, selectedRunId],
-  );
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  const selectedRun = useMemo(() => {
+    if (selectedRunId) {
+      return runs.find((run) => run.run_id === selectedRunId) ?? null;
+    }
+    return runs[0] ?? null;
+  }, [runs, selectedRunId]);
+
+  const graphStatus = selectedRun?.status ?? incident?.status ?? null;
 
   const loadIncidents = useCallback(async (silent = false) => {
     if (!silent) setLoadingIncidents(true);
@@ -82,12 +94,14 @@ export default function HomePage() {
   const refreshDetail = useCallback(
     async (silent = false) => {
       if (!selectedId) return;
+      const requestId = ++detailRequest.current;
       if (!silent) setLoadingDetail(true);
       try {
         const [detail, runList] = await Promise.all([
           verifixApi.getIncident(selectedId),
           verifixApi.listRuns(selectedId),
         ]);
+        if (detailRequest.current !== requestId) return;
         setIncident(detail);
         setRuns(runList.items);
         setSelectedRunId((current) => {
@@ -98,9 +112,10 @@ export default function HomePage() {
         });
         if (!silent) setError(null);
       } catch (requestError) {
+        if (detailRequest.current !== requestId) return;
         if (!silent) setError(messageFromError(requestError));
       } finally {
-        if (!silent) setLoadingDetail(false);
+        if (detailRequest.current === requestId && !silent) setLoadingDetail(false);
       }
     },
     [selectedId],
@@ -135,7 +150,7 @@ export default function HomePage() {
     void refreshDetail();
     const timer = window.setInterval(() => {
       void refreshDetail(true);
-    }, 6_000);
+    }, 30_000);
     return () => window.clearInterval(timer);
   }, [refreshDetail, reloadNonce]);
 
@@ -187,12 +202,29 @@ export default function HomePage() {
     });
   }, []);
 
+  const handleStreamStatus = useCallback((run: RemediationRun) => {
+    if (run.incident_id !== selectedIdRef.current) return;
+    setRuns((current) => {
+      const index = current.findIndex((item) => item.run_id === run.run_id);
+      if (index === -1) return [run, ...current];
+      const next = [...current];
+      next[index] = run;
+      return next;
+    });
+    setIncident((current) =>
+      current && current.incident_id === run.incident_id
+        ? { ...current, status: run.status }
+        : current,
+    );
+  }, []);
+
   const streamState = useIncidentStream({
     incidentId: selectedId,
     runId: selectedRunId,
     enabled: traceReady && selectedRunId !== null,
     lastEventId: traceCursor,
     onEvent: handleStreamEvent,
+    onStatus: handleStreamStatus,
     onDone: () => {
       void refreshDetail(true);
     },
@@ -206,9 +238,13 @@ export default function HomePage() {
       const response = retry
         ? await verifixApi.retryRemediation(selectedId)
         : await verifixApi.startRemediation(selectedId);
+      if (selectedIdRef.current !== selectedId) return;
       if (response.run_id) {
         setSelectedRunId(response.run_id);
       }
+      setIncident((current) =>
+        current ? { ...current, status: "queued" } : current,
+      );
       setNotice(response.message);
       setReloadNonce((value) => value + 1);
       await refreshDetail(true);
@@ -232,6 +268,7 @@ export default function HomePage() {
         run_id: selectedRun.run_id,
         reason,
       });
+      if (selectedIdRef.current !== selectedId) return;
       setNotice(response.message);
       setIncident((current) =>
         current ? { ...current, status: response.status } : current,
@@ -275,6 +312,7 @@ export default function HomePage() {
   const selectIncident = (incidentId: string) => {
     setSelectedId(incidentId);
     setSelectedRunId(null);
+    setRuns([]);
     setTrace([]);
     setTraceCursor(null);
     setTraceReady(false);
@@ -315,6 +353,13 @@ export default function HomePage() {
               <Activity className="h-3 w-3 text-emerald-400" />
               {incidents.length} in queue
             </span>
+            <Link
+              href="/manage"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
+            >
+              <Settings className="h-3 w-3" />
+              Manage
+            </Link>
             <DemoControls busyScenario={demoBusy} onSimulate={handleDemo} />
           </div>
         </div>
@@ -384,7 +429,7 @@ export default function HomePage() {
                 streamState={streamState}
               />
 
-              <AgentGraph run={selectedRun} events={trace} />
+              <AgentGraph run={selectedRun} status={graphStatus} events={trace} />
 
               <div className="grid min-h-0 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
                 <TraceConsole

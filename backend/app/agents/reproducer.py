@@ -13,12 +13,14 @@ from app.agents.models import ReproPlan
 from app.agents.prompts import (
     REPRODUCER_SYSTEM,
     reproducer_prompt,
+    reproducer_repair_prompt,
     runtime_profile_prompt,
 )
 from app.agents.triage import code_evidence_for_state
 from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.dependency_probe import dependency_preflight_command
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
+from app.sandbox.runner import SandboxResult
 
 _ALLOWED_TEST_EXTENSIONS = frozenset(
     {
@@ -89,17 +91,12 @@ class ReproducerAgent:
         if not root_cause:
             raise AgentError("Reproducer requires a root-cause hypothesis")
 
-        profile = detect_project_runtime(
-            repo, services.config.test_command_override
-        )
+        profile = detect_project_runtime(repo, services.config.test_command_override)
         preflight_command = (
-            dependency_preflight_command(repo)
-            if profile.ecosystem == "python"
-            else None
+            dependency_preflight_command(repo) if profile.ecosystem == "python" else None
         )
         if preflight_command is not None:
-            preflight = await asyncio.to_thread(
-                services.sandbox.run,
+            preflight = await services.sandbox.run(
                 str(repo),
                 preflight_command,
                 15,
@@ -132,19 +129,20 @@ class ReproducerAgent:
                     "status": "escalated",
                     "trace_events": events,
                 }
+        user_prompt = reproducer_prompt(
+            error_summary=state.get("error_summary", ""),
+            root_cause=root_cause,
+            code_evidence=code_evidence_for_state(services, state),
+            ecosystem=profile.ecosystem,
+            test_runner=profile.test_runner,
+            test_extension=profile.preferred_test_extension,
+            test_dir=profile.preferred_test_dir,
+            runtime_profile=runtime_profile_prompt(profile),
+        )
         try:
             plan = await services.llm.complete_json(
                 system_prompt=REPRODUCER_SYSTEM,
-                user_prompt=reproducer_prompt(
-                    error_summary=state.get("error_summary", ""),
-                    root_cause=root_cause,
-                    code_evidence=code_evidence_for_state(services, state),
-                    ecosystem=profile.ecosystem,
-                    test_runner=profile.test_runner,
-                    test_extension=profile.preferred_test_extension,
-                    test_dir=profile.preferred_test_dir,
-                    runtime_profile=runtime_profile_prompt(profile),
-                ),
+                user_prompt=user_prompt,
                 response_model=ReproPlan,
             )
         except Exception as exc:
@@ -179,65 +177,100 @@ class ReproducerAgent:
 
         target = repo / test_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(plan.test_code, encoding="utf-8")
-        events.append(
-            await services.emit(
-                state,
-                node="reproducer",
-                event_type="tool_call",
-                message=f"Generated reproduction test at {test_path}",
-                data={"test_path": test_path},
-            )
-        )
-
         command = profile.repro_command(test_path)
-        if profile.include_node_modules:
-            result = await asyncio.to_thread(
-                services.sandbox.run,
-                str(repo),
-                command,
-                25,
-                {"incident": incident_id, "phase": "reproducer"},
-                True,
-            )
-        else:
-            result = await asyncio.to_thread(
-                services.sandbox.run,
-                str(repo),
-                command,
-                25,
-                {"incident": incident_id, "phase": "reproducer"},
-            )
-        combined = f"{result.stdout}\n{result.stderr}"
         expected_failure = plan.expected_failure or str(
             hypothesis.get("expected_failure_signature", "")
         )
-        mismatch = _reproduction_mismatch(
-            combined,
-            exit_code=result.exit_code,
-            timed_out=result.timed_out,
-            expected_exception=str(state.get("exception_type", "")),
-            expected_failure=expected_failure,
-        )
-        verified = mismatch is None
-        events.append(
-            await services.emit(
-                state,
-                node="reproducer",
-                event_type="sandbox_output",
-                message=(
-                    "Reproduction test failed as expected"
-                    if verified
-                    else "Reproduction test did not prove the bug"
-                ),
-                duration_ms=elapsed_ms(started),
-                data={
-                    "exit_code": result.exit_code,
-                    "timed_out": result.timed_out,
-                    "stderr": result.stderr[:2000],
-                },
+        combined = ""
+        mismatch = "Reproduction did not run"
+        result: SandboxResult | None = None
+        verified = False
+        for attempt in range(2):
+            if attempt:
+                try:
+                    plan = await services.llm.complete_json(
+                        system_prompt=REPRODUCER_SYSTEM,
+                        user_prompt=reproducer_repair_prompt(
+                            original_prompt=user_prompt,
+                            previous_code=plan.test_code,
+                            failure_output=combined,
+                            mismatch=mismatch,
+                            exception_type=str(state.get("exception_type", "")),
+                            test_path=test_path,
+                        ),
+                        response_model=ReproPlan,
+                    )
+                except Exception as exc:
+                    events.append(
+                        await services.emit(
+                            state,
+                            node="reproducer",
+                            event_type="error",
+                            message=f"Reproducer repair LLM failed: {exc}",
+                        )
+                    )
+                    break
+                expected_failure = plan.expected_failure or str(
+                    hypothesis.get("expected_failure_signature", "")
+                )
+                events.append(
+                    await services.emit(
+                        state,
+                        node="reproducer",
+                        event_type="tool_call",
+                        message=f"Generated corrected reproduction test at {test_path}",
+                        data={"test_path": test_path},
+                    )
+                )
+            target.write_text(plan.test_code, encoding="utf-8")
+            if attempt == 0:
+                events.append(
+                    await services.emit(
+                        state,
+                        node="reproducer",
+                        event_type="tool_call",
+                        message=f"Generated reproduction test at {test_path}",
+                        data={"test_path": test_path},
+                    )
+                )
+            result = await services.sandbox.run(
+                str(repo),
+                command,
+                25,
+                {"incident": incident_id, "phase": "reproducer"},
+                profile.include_node_modules,
             )
-        )
+            combined = f"{result.stdout}\n{result.stderr}"
+            outcome = _reproduction_mismatch(
+                combined,
+                exit_code=result.exit_code,
+                timed_out=result.timed_out,
+                expected_exception=str(state.get("exception_type", "")),
+                expected_failure=expected_failure,
+            )
+            mismatch = outcome or ""
+            verified = outcome is None
+            events.append(
+                await services.emit(
+                    state,
+                    node="reproducer",
+                    event_type="sandbox_output",
+                    message=(
+                        "Reproduction test failed as expected"
+                        if verified
+                        else "Reproduction test did not prove the bug"
+                    ),
+                    duration_ms=elapsed_ms(started),
+                    data={
+                        "exit_code": result.exit_code,
+                        "timed_out": result.timed_out,
+                        "stderr": result.stderr[:2000],
+                    },
+                )
+            )
+            if verified or not _repairable_reproduction(mismatch):
+                break
+        assert result is not None
         if not verified:
             events.append(
                 await services.emit(
@@ -279,6 +312,13 @@ class ReproducerAgent:
             "status": "reproducing",
             "trace_events": events,
         }
+
+
+def _repairable_reproduction(mismatch: str | None) -> bool:
+    if mismatch is None:
+        return False
+    lowered = mismatch.lower()
+    return "environment" not in lowered and "timed out" not in lowered
 
 
 def _safe_test_path(

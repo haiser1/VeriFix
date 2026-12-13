@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { traceStreamUrl } from "@/lib/api";
-import type { StreamState, TraceEvent } from "@/lib/types";
+import type { RemediationRun, StreamState, TraceEvent } from "@/lib/types";
 
 interface StreamOptions {
   incidentId: string | null;
@@ -11,6 +11,7 @@ interface StreamOptions {
   enabled: boolean;
   lastEventId?: string | null;
   onEvent: (event: TraceEvent) => void;
+  onStatus: (run: RemediationRun) => void;
   onDone?: () => void;
 }
 
@@ -20,14 +21,15 @@ export function useIncidentStream({
   enabled,
   lastEventId,
   onEvent,
+  onStatus,
   onDone,
 }: StreamOptions): StreamState {
   const [state, setState] = useState<StreamState>("idle");
-  const handlers = useRef({ onEvent, onDone });
+  const handlers = useRef({ onEvent, onStatus, onDone });
 
   useEffect(() => {
-    handlers.current = { onEvent, onDone };
-  }, [onEvent, onDone]);
+    handlers.current = { onEvent, onStatus, onDone };
+  }, [onEvent, onStatus, onDone]);
 
   useEffect(() => {
     if (!enabled || !incidentId || !runId) {
@@ -59,6 +61,20 @@ export function useIncidentStream({
             (message as MessageEvent<string>).data,
           ) as TraceEvent;
           handlers.current.onEvent(event);
+        } catch {
+          // Ignore malformed frames and keep the stream alive.
+        }
+      });
+
+      source.addEventListener("status", (message) => {
+        if (disposed) {
+          return;
+        }
+        try {
+          const run = JSON.parse(
+            (message as MessageEvent<string>).data,
+          ) as RemediationRun;
+          handlers.current.onStatus(run);
         } catch {
           // Ignore malformed frames and keep the stream alive.
         }

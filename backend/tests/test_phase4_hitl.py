@@ -134,9 +134,7 @@ async def test_decision_rejects_run_not_awaiting_approval(
 ) -> None:
     await _seed(session_factory, run_status="verifying")
 
-    response = await client.post(
-        "/api/v1/incidents/incident-hitl/approve", json={}
-    )
+    response = await client.post("/api/v1/incidents/incident-hitl/approve", json={})
 
     assert response.status_code == 409
     assert "not awaiting human approval" in response.json()["detail"]

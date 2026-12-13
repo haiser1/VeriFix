@@ -60,7 +60,7 @@ class FakeSandbox:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
-    def run(
+    async def run(
         self,
         workspace: str,
         command: list[str],
@@ -146,16 +146,14 @@ def make_repo(tmp_path: Path) -> Path:
     (repo / "tests").mkdir()
     (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
     (repo / "app" / "orders.py").write_text(
-        "def create_order(promo):\n"
-        "    code = promo[\"code\"]\n"
-        "    return {\"promo_code\": code}\n",
+        'def create_order(promo):\n    code = promo["code"]\n    return {"promo_code": code}\n',
         encoding="utf-8",
     )
     (repo / "tests" / "test_orders.py").write_text(
         "from app.orders import create_order\n"
         "\n"
         "def test_create_order():\n"
-        "    assert create_order({\"code\": \"SAVE10\"})[\"promo_code\"] == \"SAVE10\"\n",
+        '    assert create_order({"code": "SAVE10"})["promo_code"] == "SAVE10"\n',
         encoding="utf-8",
     )
     git(repo, "add", "-A")

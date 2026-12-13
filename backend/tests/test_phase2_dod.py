@@ -17,6 +17,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.dod]
 
 DEFAULT_REPO_URL = "https://github.com/haiser1/VeriFix.git"
 
+
 def _demo_layout(repo: Path) -> tuple[Path, str]:
     nested = repo / "demo-target-service"
     if nested.is_dir():
@@ -57,17 +58,11 @@ def test_phase2_dod(sandbox_runner: SandboxRunner, tmp_path: Path) -> None:
         repo_url=repo_url,
         default_branch=settings.github_pr_base_branch,
         github_token=(
-            settings.github_token.get_secret_value()
-            if settings.github_token is not None
-            else None
+            settings.github_token.get_secret_value() if settings.github_token is not None else None
         ),
     )
     ops = GitOps(settings)
-    info = asyncio.run(
-        ops.clone(
-            repo_url, "phase2-dod", base_commit=base_commit, config=config
-        )
-    )
+    info = asyncio.run(ops.clone(repo_url, "phase2-dod", base_commit=base_commit, config=config))
     repo = Path(info.path)
     demo, patch_prefix = _demo_layout(repo)
     assert info.resolved_commit == base_commit

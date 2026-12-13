@@ -28,9 +28,7 @@ from app.ingestion.scrubber import scrub_text
 _BRANCH_PREFIX = "fix/sre-copilot-"
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]{0,199}$")
 _SAFE_INCIDENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_BRANCH = re.compile(
-    r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$"
-)
+_SAFE_BRANCH = re.compile(r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$")
 _SAFE_REMOTE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _SCP_URL = re.compile(r"^git@(?P<host>[A-Za-z0-9.-]+):(?P<path>[A-Za-z0-9._~/-]+)$")
 _BLAME_HEADER = re.compile(r"^[0-9a-f]{40} \d+ \d+")
@@ -154,9 +152,7 @@ class GitOps:
         await self._git(
             ["-C", str(destination), "config", "user.email", self._settings.git_author_email]
         )
-        await self._git(
-            ["-C", str(destination), "config", "advice.detachedHead", "false"]
-        )
+        await self._git(["-C", str(destination), "config", "advice.detachedHead", "false"])
         token = config.vcs.token if config is not None else None
         with self._git_credentials(clone_url, token) as (fetch_url, environment):
             await self._git(
@@ -235,9 +231,7 @@ class GitOps:
         if not _SAFE_INCIDENT_ID.fullmatch(incident_id):
             raise GitError("Incident id contains unsupported characters")
         prefix = (
-            config.branch_prefix
-            if config is not None and config.branch_prefix
-            else _BRANCH_PREFIX
+            config.branch_prefix if config is not None and config.branch_prefix else _BRANCH_PREFIX
         )
         branch = f"{prefix}{incident_id[:8]}"
         if branch in {"main", "master", "fix/main", "fix/master"}:
@@ -284,9 +278,7 @@ class GitOps:
         through ``keep_paths``; every path is repository-relative and validated.
         """
         repo = self._workspace_repo(repo_dir)
-        normalized_keep = [
-            _safe_relative_path(path) for path in (keep_paths or [])
-        ]
+        normalized_keep = [_safe_relative_path(path) for path in (keep_paths or [])]
         await self._git(["-C", str(repo), "reset", "--hard", "-q", "HEAD"])
         clean_args = ["-C", str(repo), "clean", "-fdq"]
         for path in normalized_keep:
@@ -302,9 +294,7 @@ class GitOps:
     ) -> None:
         repo = self._workspace_repo(repo_dir)
         allowed_prefix = (
-            config.branch_prefix
-            if config is not None and config.branch_prefix
-            else None
+            config.branch_prefix if config is not None and config.branch_prefix else None
         )
         is_allowed_custom = (
             allowed_prefix is not None
@@ -319,9 +309,7 @@ class GitOps:
         if not _SAFE_REMOTE.fullmatch(remote):
             raise GitError(f"Invalid remote name: {remote}")
 
-        remote_url = (
-            await self._git(["-C", str(repo), "remote", "get-url", remote])
-        ).strip()
+        remote_url = (await self._git(["-C", str(repo), "remote", "get-url", remote])).strip()
         validate_repo_url(remote_url, self._settings)
 
         token = config.vcs.token if config is not None else None
@@ -406,10 +394,14 @@ class GitOps:
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
     ) -> str:
-        environment = env if env is not None else {
-            **os.environ,
-            "GIT_TERMINAL_PROMPT": "0",
-        }
+        environment = (
+            env
+            if env is not None
+            else {
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
         try:
             process = await asyncio.create_subprocess_exec(
                 "git",
@@ -463,9 +455,7 @@ def _parse_blame(output: str) -> list[BlameLine]:
             current["author"] = line[7:]
         elif line.startswith("author-time "):
             try:
-                current["author_time"] = datetime.fromtimestamp(
-                    int(line[12:]), tz=UTC
-                )
+                current["author_time"] = datetime.fromtimestamp(int(line[12:]), tz=UTC)
             except (ValueError, OverflowError, OSError):
                 current["author_time"] = None
         elif line.startswith("summary "):

@@ -157,9 +157,7 @@ async def test_rejects_unsafe_git_operations(
 def test_git_credentials_use_askpass_for_https(tmp_path: Path) -> None:
     ops = GitOps(_settings(tmp_path))
 
-    with ops._git_credentials(
-        "git@github.com:owner/repo.git", token="secret-token"
-    ) as (url, env):
+    with ops._git_credentials("git@github.com:owner/repo.git", token="secret-token") as (url, env):
         assert url == "https://github.com/owner/repo.git"
         askpass = Path(env["GIT_ASKPASS"])
         assert askpass.is_file()

@@ -17,7 +17,9 @@ Analyze the scrubbed incident, observability evidence, and repository code.
 Identify the most likely root cause and the smallest safe fix strategy.
 Use the detected runtime profile to interpret the project; do not assume Python
 or Node.js. Only cite files that appear in the evidence. Never invent repository
-content. Return a single structured root-cause hypothesis."""
+content. If imported helper or response-model code is in the evidence, the fix
+strategy must honor its signatures and required types; never assume a helper or
+model accepts None. Return a single structured root-cause hypothesis."""
 
 REPRODUCER_SYSTEM = """You are the Reproducer agent in VeriFix.
 Create a minimal, deterministic regression test using the detected runtime
@@ -28,7 +30,12 @@ the fix. It must not use the network, sleep, external services, or credentials.
 Return the test path, test code, a short summary, and the exact expected failure
 signature or assertion the test should produce before the fix. The reproduction
 must exercise application code; import, collection, environment, and timeout
-failures are not valid reproductions."""
+failures are not valid reproductions. The test must run the application call
+normally and exit non-zero on the current unmodified code: do not catch or
+assert the incident's exception, because such a test would pass before the fix.
+Use valid inputs for every required request or model field visible in the
+evidence. When prior sandbox output is provided, treat it as authoritative and
+correct the test accordingly."""
 
 PATCHER_SYSTEM = """You are the Patch Architect agent in VeriFix.
 Produce a unified git diff that fixes the verified root cause with the smallest
@@ -40,9 +47,26 @@ than five files combined with the test diff. The reproduction test is
 authoritative: the patched behavior must satisfy its assertions exactly. Put
 application changes in ``diff`` and regression-test updates in ``test_diff``.
 When existing tests encode the old buggy behavior, update or remove those
-expectations in ``test_diff`` instead of preserving the bug. When a previous
+expectations in ``test_diff`` instead of preserving the bug. Failing test files
+named in the previous failure output appear under "(failing test)" in the code
+evidence; inspect them and repair their obsolete expectations. When a previous
 attempt failed, use its failure output and the preserved test diff to change the
-approach rather than repeating the same patch."""
+approach rather than repeating the same patch. If a test_diff was rejected by
+DiffGuard, correct its context and re-emit it; never drop a needed test update
+just because the patch did not apply."""
+
+TEST_REPAIR_SYSTEM = """You reconcile existing tests with an already-fixed bug.
+Return the complete corrected content of each failing test file in ``files`` as
+a map from repository-relative path to full file text. Do not return a diff and
+do not change application code or the reproduction test. Preserve every
+unrelated test in the file exactly. Use only code that exists in the provided
+files; never invent endpoints, payloads, or context. If a test used the fixed
+crash only to generate an unhandled exception, switch its request to another
+still-present failure path already in the test suite and update the expected
+exception type or status to match. Update stale crash assertions to the
+corrected success response. A stale crash test must change both the request and
+the expected result, not only the final assertion."""
+
 
 VERIFY_SYSTEM = """You are the Verifier agent in VeriFix. Verification is mostly
 deterministic: sandbox exit codes and test runner output are authoritative. Use
@@ -114,6 +138,31 @@ def reproducer_prompt(
     )
 
 
+def reproducer_repair_prompt(
+    *,
+    original_prompt: str,
+    previous_code: str,
+    failure_output: str,
+    mismatch: str,
+    exception_type: str,
+    test_path: str,
+) -> str:
+    return (
+        f"{original_prompt}\n\n"
+        "Your previous reproduction test did not prove the bug.\n"
+        f"Test path (keep it): {test_path}\n"
+        f"Previous test code:\n{previous_code[:12000]}\n\n"
+        f"Sandbox failure output:\n{failure_output[:8000]}\n\n"
+        f"Validation problem: {mismatch}\n"
+        f"Rewrite the test so it fails on the current unmodified code with the "
+        f"incident's {exception_type or 'original'} exception. Fix every invalid "
+        "input reported above, include all required fields, and let the "
+        "application call run normally so it exits non-zero before the fix. Do "
+        "not catch or assert the incident's exception, and do not write a test "
+        "that passes before the fix."
+    )
+
+
 def patcher_prompt(
     *,
     error_summary: str,
@@ -125,6 +174,7 @@ def patcher_prompt(
     repro_stdout: str,
     repro_stderr: str,
     prior_test_diff: str,
+    rejected_test_diff: str,
     baseline_failures: str,
     code_evidence: str,
     previous_failure: str,
@@ -143,6 +193,13 @@ def patcher_prompt(
         if prior_test_diff.strip()
         else ""
     )
+    rejected_test_section = (
+        f"Previous test_diff was rejected; correct its context against the current "
+        f"test files and re-emit it (do not drop the test update):\n"
+        f"{rejected_test_diff[:12000]}\n\n"
+        if rejected_test_diff.strip()
+        else ""
+    )
     return (
         f"Attempt: {attempt}\n"
         f"{profile_section}"
@@ -155,7 +212,28 @@ def patcher_prompt(
         f"Reproduction output before the fix:\n"
         f"{repro_stdout[:4000]}\n{repro_stderr[:4000]}\n\n"
         f"{prior_test_section}"
+        f"{rejected_test_section}"
         f"{baseline_section}"
         f"Previous failure output:\n{previous_failure[:8000]}\n\n"
         f"Relevant code:\n{code_evidence[:14000]}\n"
+    )
+
+
+def test_repair_prompt(
+    *,
+    failing_tests: str,
+    previous_failure: str,
+    code_evidence: str,
+    rejected_test_diff: str = "",
+) -> str:
+    rejected_section = (
+        f"Previous test_diff was rejected; correct its context:\n{rejected_test_diff[:12000]}\n\n"
+        if rejected_test_diff.strip()
+        else ""
+    )
+    return (
+        f"Failing tests to update:\n{failing_tests[:4000]}\n\n"
+        f"Verifier failure output:\n{previous_failure[:8000]}\n\n"
+        f"{rejected_section}"
+        f"Current failing-test code:\n{code_evidence[:16000]}\n"
     )

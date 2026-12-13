@@ -18,6 +18,37 @@ new file mode 100644
 +
 """
 
+RECOUNT_PATCH = """diff --git a/app/main.py b/app/main.py
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,7 +1,8 @@
+ def add(a, b):
+-    return a + b
++    return a + b
++
++
++def subtract(a, b):
++    return a - b
+"""
+
+MULTI_FILE_PATCH = """--- a/app/main.py
++++ b/app/main.py
+@@ -1,2 +1,4 @@
+ def add(a, b):
+-    return a + b
++    return a + b
++
++
++def subtract(a, b):
++    return a - b
+--- a/app/billing.py
++++ b/app/billing.py
+@@ -1,2 +1,2 @@
+ def total(value):
+-    return value
++    return value * 2
+"""
+
 TRAVERSAL_PATCH = """diff --git a/../evil.py b/../evil.py
 new file mode 100644
 --- /dev/null
@@ -72,17 +103,40 @@ def _diff_for(repo: Path, changes: dict[str, str]) -> str:
     return diff
 
 
+def test_scrubbed_context_is_restored_from_repository(repo: Path, guard: DiffGuard) -> None:
+    main = repo / "app" / "main.py"
+    main.write_text(
+        'def add(a, b):\n    return a + b\n\nCONTACT = "public@example.com"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "email fixture")
+    patch = (
+        "--- a/app/main.py\n"
+        "+++ b/app/main.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        " def add(a, b):\n"
+        "-    return a + b\n"
+        "+    return a + b + 1\n"
+        " \n"
+        ' CONTACT = "[REDACTED_EMAIL]"\n'
+    )
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+    guard.apply(repo, patch)
+    text = main.read_text(encoding="utf-8")
+    assert "return a + b + 1" in text
+    assert "public@example.com" in text
+
+
 def test_valid_patch_passes(repo: Path, guard: DiffGuard) -> None:
     patch = _diff_for(
         repo,
         {
             "app/main.py": (
-                "def add(a, b):\n"
-                "    return a + b\n"
-                "\n"
-                "\n"
-                "def subtract(a, b):\n"
-                "    return a - b\n"
+                "def add(a, b):\n    return a + b\n\n\ndef subtract(a, b):\n    return a - b\n"
             )
         },
     )
@@ -94,6 +148,28 @@ def test_valid_patch_passes(repo: Path, guard: DiffGuard) -> None:
     assert validation.additions == 4
     assert validation.deletions == 0
     assert validation.errors == ()
+
+
+def test_hunk_counts_and_final_newline_are_normalized(repo: Path, guard: DiffGuard) -> None:
+    patch = RECOUNT_PATCH.rstrip("\n")
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+    assert validation.files_changed == ("app/main.py",)
+
+    guard.apply(repo, patch)
+    assert "def subtract" in (repo / "app/main.py").read_text(encoding="utf-8")
+
+
+def test_multi_file_patch_without_git_headers_is_normalized(repo: Path, guard: DiffGuard) -> None:
+    validation = guard.validate(repo, MULTI_FILE_PATCH)
+
+    assert validation.passed is True, validation.errors
+    assert set(validation.files_changed) == {"app/main.py", "app/billing.py"}
+
+    guard.apply(repo, MULTI_FILE_PATCH)
+    assert "def subtract" in (repo / "app/main.py").read_text(encoding="utf-8")
+    assert "value * 2" in (repo / "app/billing.py").read_text(encoding="utf-8")
 
 
 def test_apply_writes_valid_patch(repo: Path, guard: DiffGuard) -> None:
@@ -119,10 +195,7 @@ def test_syntax_error_is_rejected(repo: Path, guard: DiffGuard) -> None:
 
 
 def test_more_than_five_files_is_rejected(repo: Path, guard: DiffGuard) -> None:
-    changes = {
-        f"f{index}.py": f"value_{index} = {index}\n# changed\n"
-        for index in range(1, 7)
-    }
+    changes = {f"f{index}.py": f"value_{index} = {index}\n# changed\n" for index in range(1, 7)}
     patch = _diff_for(repo, changes)
 
     validation = guard.validate(repo, patch)
@@ -139,9 +212,7 @@ def test_new_file_patch_passes_and_applies(repo: Path, guard: DiffGuard) -> None
     assert validation.additions == 3
 
     guard.apply(repo, NEW_FILE_PATCH)
-    assert "assert 1 + 1 == 2" in (repo / "tests/test_smoke.py").read_text(
-        encoding="utf-8"
-    )
+    assert "assert 1 + 1 == 2" in (repo / "tests/test_smoke.py").read_text(encoding="utf-8")
 
 
 def test_path_traversal_is_rejected(repo: Path, guard: DiffGuard) -> None:

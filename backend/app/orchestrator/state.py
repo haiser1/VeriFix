@@ -76,6 +76,7 @@ class IncidentState(TypedDict, total=False):
     max_attempts: int
     last_stderr: str
     last_error_hash: str
+    last_failed_tests: list[str]
     baseline_captured: bool
     baseline_exit_code: int | None
     baseline_failed_tests: list[str]
@@ -86,6 +87,7 @@ class IncidentState(TypedDict, total=False):
     confidence_score: float
     confidence_components: dict[str, float]
     test_diff: str | None
+    rejected_test_diff: str
     pr_url: str | None
     status: AgentStatus
     trace_events: Annotated[list[TraceEvent], operator.add]

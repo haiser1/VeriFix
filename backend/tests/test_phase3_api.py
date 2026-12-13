@@ -66,4 +66,3 @@ async def test_remediation_endpoint_returns_not_found_and_unavailable(
     await _add_incident(session_factory, "incident-api")
     response = await client.post("/api/v1/incidents/incident-api/remediate")
     assert response.status_code == 503
-

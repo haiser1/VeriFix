@@ -10,10 +10,23 @@ from app.db import SessionFactory
 from app.ingestion.deduplicator import compute_fingerprint
 from app.ingestion.parsers import parse_payload
 from app.ingestion.scrubber import scrub_json
-from app.models import Incident
+from app.models import Incident, Project
 from tests.conftest import SENTRY_SECRETS
 
 INGEST_URL = "/api/v1/webhooks/ingest"
+
+
+class FakeRemediationService:
+    def __init__(self) -> None:
+        self.enqueued: list[str] = []
+        self.ran: list[tuple[str, str | None]] = []
+
+    async def enqueue(self, incident_id: str) -> str:
+        self.enqueued.append(incident_id)
+        return "run-auto"
+
+    async def run(self, incident_id: str, run_id: str | None = None) -> None:
+        self.ran.append((incident_id, run_id))
 
 
 async def test_ten_identical_webhooks_create_one_incident(
@@ -55,6 +68,79 @@ async def test_ten_identical_webhooks_create_one_incident(
     assert "[REDACTED" in stored
 
 
+async def test_webhook_auto_remediates_accepted_incidents_by_default(
+    client: httpx.AsyncClient,
+    test_app: Any,
+    sentry_payload: dict[str, Any],
+) -> None:
+    service = FakeRemediationService()
+    test_app.state.remediation_service = service
+
+    first = await client.post(INGEST_URL, json=sentry_payload)
+    second = await client.post(INGEST_URL, json=sentry_payload)
+
+    assert first.status_code == 202
+    assert second.json()["status"] == "duplicate"
+    assert service.enqueued == [first.json()["incident_id"]]
+    assert service.ran == [(first.json()["incident_id"], "run-auto")]
+
+
+async def test_webhook_query_service_name_maps_to_project_service(
+    client: httpx.AsyncClient,
+    sentry_payload: dict[str, Any],
+    session_factory: SessionFactory,
+) -> None:
+    async with session_factory() as session:
+        session.add(
+            Project(
+                name="ambar",
+                repo_url="example/ambar",
+                service_name="ambar",
+                auto_remediate=False,
+            )
+        )
+        await session.commit()
+    sentry_payload["data"]["event"]["tags"] = {}
+
+    response = await client.post(
+        f"{INGEST_URL}?service_name=ambar",
+        json=sentry_payload,
+    )
+
+    assert response.status_code == 202
+    async with session_factory() as session:
+        incident = await session.get(Incident, response.json()["incident_id"])
+    assert incident is not None
+    assert incident.service_name == "ambar"
+    assert incident.repo_url == "example/ambar"
+
+
+async def test_webhook_respects_project_auto_remediate_disabled(
+    client: httpx.AsyncClient,
+    test_app: Any,
+    sentry_payload: dict[str, Any],
+    session_factory: SessionFactory,
+) -> None:
+    async with session_factory() as session:
+        session.add(
+            Project(
+                name="manual-only",
+                repo_url="example/orders-api",
+                service_name="orders-api",
+                auto_remediate=False,
+            )
+        )
+        await session.commit()
+    service = FakeRemediationService()
+    test_app.state.remediation_service = service
+
+    response = await client.post(INGEST_URL, json=sentry_payload)
+
+    assert response.status_code == 202
+    assert service.enqueued == []
+    assert service.ran == []
+
+
 async def test_distinct_errors_create_distinct_incidents(
     client: httpx.AsyncClient,
     sentry_payload: dict[str, Any],
@@ -83,9 +169,7 @@ async def test_cross_source_events_share_fingerprint(
     otel_draft = parse_payload(otel_payload)
     assert compute_fingerprint(
         sentry_draft.exception_type, sentry_draft.frames, sentry_draft.culprit
-    ) == compute_fingerprint(
-        otel_draft.exception_type, otel_draft.frames, otel_draft.culprit
-    )
+    ) == compute_fingerprint(otel_draft.exception_type, otel_draft.frames, otel_draft.culprit)
 
     first = await client.post(INGEST_URL, json=sentry_payload)
     second = await client.post(INGEST_URL, json=otel_payload)

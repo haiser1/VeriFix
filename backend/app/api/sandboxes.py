@@ -1,0 +1,317 @@
+"""CRUD, presets, and background builds for configurable sandbox profiles."""
+
+from __future__ import annotations
+
+import logging
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    status,
+)
+from pydantic import ValidationError
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import SessionFactory, get_db_session
+from app.models import SandboxProfile, utcnow
+from app.sandbox.builder import SandboxImageBuilder
+from app.sandbox.dockerfile_gen import compute_config_hash, render_dockerfile
+from app.schemas.sandbox import (
+    SandboxPresetResponse,
+    SandboxProfileCreate,
+    SandboxProfileResponse,
+    SandboxProfileUpdate,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
+
+_BUILD_FIELDS = frozenset({"ecosystem", "base_image", "system_packages", "language_packages"})
+
+SANDBOX_PRESETS: tuple[SandboxPresetResponse, ...] = (
+    SandboxPresetResponse(
+        key="python-312-pytest-httpx",
+        name="Python 3.12 Pytest + HTTPX",
+        ecosystem="python",
+        base_image="python:3.12-slim",
+        system_packages=[],
+        language_packages=["pytest", "httpx", "pytest-asyncio"],
+        default_test_command="python -m pytest -q",
+    ),
+    SandboxPresetResponse(
+        key="node-20-ts-vitest-tsx",
+        name="Node.js 20 TypeScript Vitest + TSX",
+        ecosystem="node",
+        base_image="node:20-alpine",
+        system_packages=[],
+        language_packages=["typescript", "tsx", "vitest", "@types/node"],
+        default_test_command="npx vitest run",
+    ),
+    SandboxPresetResponse(
+        key="node-20-js-jest",
+        name="Node.js 20 JavaScript Jest",
+        ecosystem="node",
+        base_image="node:20-alpine",
+        system_packages=[],
+        language_packages=["jest"],
+        default_test_command="npx jest --runInBand",
+    ),
+    SandboxPresetResponse(
+        key="go-122-standard-test",
+        name="Golang 1.22 Standard Go Test",
+        ecosystem="go",
+        base_image="golang:1.22-alpine",
+        system_packages=[],
+        language_packages=[],
+        default_test_command="go test ./...",
+    ),
+)
+
+
+def _profile_payload(record: SandboxProfile) -> dict[str, object]:
+    return {
+        "name": record.name,
+        "ecosystem": record.ecosystem,
+        "base_image": record.base_image,
+        "system_packages": list(record.system_packages or []),
+        "language_packages": list(record.language_packages or []),
+        "default_test_command": record.default_test_command,
+        "memory_limit_mb": record.memory_limit_mb,
+        "timeout_seconds": record.timeout_seconds,
+    }
+
+
+async def _build_in_background(
+    profile_id: UUID,
+    expected_hash: str,
+    session_factory: SessionFactory,
+    *,
+    force: bool = False,
+) -> None:
+    async with session_factory() as session:
+        record = await session.get(SandboxProfile, profile_id)
+        if record is None or record.config_hash != expected_hash:
+            return
+        ecosystem = record.ecosystem
+        dockerfile = render_dockerfile(
+            ecosystem,
+            record.base_image,
+            list(record.system_packages or []),
+            list(record.language_packages or []),
+        )
+
+    builder: SandboxImageBuilder | None = None
+    try:
+        builder = SandboxImageBuilder()
+        image_tag = await builder.build(ecosystem, expected_hash, dockerfile, force=force)
+    except Exception as exc:  # noqa: BLE001 - background build failures are persisted
+        logger.warning("Sandbox image build failed for %s: %s", profile_id, exc)
+        async with session_factory() as session:
+            record = await session.get(SandboxProfile, profile_id)
+            if record is None or record.config_hash != expected_hash:
+                return
+            record.build_status = "failed"
+            record.build_error = str(exc)[:4000]
+            record.last_built_at = utcnow()
+            await session.commit()
+        return
+    finally:
+        if builder is not None:
+            builder.close()
+
+    async with session_factory() as session:
+        record = await session.get(SandboxProfile, profile_id)
+        if record is None:
+            return
+        if record.config_hash != expected_hash:
+            record.build_status = "pending"
+            record.cached_image_tag = None
+        else:
+            record.build_status = "ready"
+            record.build_error = None
+            record.cached_image_tag = image_tag
+            record.last_built_at = utcnow()
+        await session.commit()
+
+
+@router.get("/presets", response_model=list[SandboxPresetResponse])
+async def list_sandbox_presets() -> list[SandboxPresetResponse]:
+    return list(SANDBOX_PRESETS)
+
+
+@router.get("", response_model=list[SandboxProfileResponse])
+async def list_sandbox_profiles(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[SandboxProfileResponse]:
+    result = await session.execute(
+        select(SandboxProfile).order_by(SandboxProfile.created_at.asc(), SandboxProfile.id.asc())
+    )
+    return [SandboxProfileResponse.model_validate(record) for record in result.scalars()]
+
+
+@router.post(
+    "",
+    response_model=SandboxProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_sandbox_profile(
+    payload: SandboxProfileCreate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxProfileResponse:
+    config_hash = compute_config_hash(
+        payload.ecosystem,
+        payload.base_image,
+        payload.system_packages,
+        payload.language_packages,
+    )
+    record = SandboxProfile(
+        name=payload.name,
+        ecosystem=payload.ecosystem,
+        base_image=payload.base_image,
+        system_packages=payload.system_packages,
+        language_packages=payload.language_packages,
+        default_test_command=payload.default_test_command,
+        memory_limit_mb=payload.memory_limit_mb,
+        timeout_seconds=payload.timeout_seconds,
+        config_hash=config_hash,
+        build_status="pending",
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return SandboxProfileResponse.model_validate(record)
+
+
+@router.get("/{profile_id}", response_model=SandboxProfileResponse)
+async def get_sandbox_profile(
+    profile_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxProfileResponse:
+    record = await session.get(SandboxProfile, profile_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sandbox profile not found",
+        )
+    return SandboxProfileResponse.model_validate(record)
+
+
+@router.put("/{profile_id}", response_model=SandboxProfileResponse)
+async def update_sandbox_profile(
+    profile_id: UUID,
+    payload: SandboxProfileUpdate,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SandboxProfileResponse:
+    record = await session.get(SandboxProfile, profile_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sandbox profile not found",
+        )
+
+    merged = _profile_payload(record)
+    for field in payload.model_fields_set:
+        merged[field] = getattr(payload, field)
+    try:
+        validated = SandboxProfileCreate.model_validate(merged)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+
+    for field, value in validated.model_dump().items():
+        setattr(record, field, value)
+
+    if _BUILD_FIELDS & payload.model_fields_set:
+        new_hash = compute_config_hash(
+            validated.ecosystem,
+            validated.base_image,
+            validated.system_packages,
+            validated.language_packages,
+        )
+        if new_hash != record.config_hash:
+            record.config_hash = new_hash
+            record.build_status = "pending"
+            record.build_error = None
+            record.cached_image_tag = None
+
+    await session.commit()
+    await session.refresh(record)
+    return SandboxProfileResponse.model_validate(record)
+
+
+@router.delete("/{profile_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_sandbox_profile(
+    profile_id: UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> None:
+    record = await session.get(SandboxProfile, profile_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sandbox profile not found",
+        )
+    await session.delete(record)
+    await session.commit()
+
+
+async def reconcile_interrupted_sandbox_builds(
+    session_factory: SessionFactory,
+) -> int:
+    """Mark builds orphaned by a backend restart as failed so they can be retried."""
+    async with session_factory() as session:
+        result = await session.execute(
+            update(SandboxProfile)
+            .where(SandboxProfile.build_status == "building")
+            .values(
+                build_status="failed",
+                build_error=(
+                    "Sandbox image build was interrupted by a backend restart; retry the build"
+                ),
+                last_built_at=utcnow(),
+            )
+        )
+        await session.commit()
+        return int(getattr(result, "rowcount", 0) or 0)
+
+
+@router.post(
+    "/{profile_id}/build",
+    response_model=SandboxProfileResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def build_sandbox_profile(
+    profile_id: UUID,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    force: bool = False,
+) -> SandboxProfileResponse:
+    record = await session.get(SandboxProfile, profile_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sandbox profile not found",
+        )
+
+    record.build_status = "building"
+    record.build_error = None
+    await session.commit()
+    await session.refresh(record)
+
+    background_tasks.add_task(
+        _build_in_background,
+        record.id,
+        record.config_hash,
+        request.app.state.session_factory,
+        force=force,
+    )
+    return SandboxProfileResponse.model_validate(record)
