@@ -267,7 +267,51 @@ async def test_reproducer_rejects_environment_and_wrong_exception_failures(
 
 
 @pytest.mark.asyncio
-async def test_reproducer_escalates_when_declared_dependency_preflight_fails(
+async def test_reproducer_reports_sandbox_setup_failure_as_environment(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path)
+    plan = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code="def test_repro():\n    assert False\n",
+        summary="repro",
+    )
+    sandbox = FakeSandbox(
+        [
+            sandbox_result(
+                1,
+                stdout=(
+                    "ERROR at setup of test_list_movies (app/__init__.py:30)\n"
+                    "E   ValueError: invalid literal for int() with base 10: 'None'"
+                ),
+            )
+        ]
+    )
+    agent = ReproducerAgent(
+        _services(
+            tmp_path,
+            FakeLLM([plan]),
+            sandbox,
+        )
+    )
+
+    update = await agent(
+        {
+            "incident_id": "incident-setup-error",
+            "repo_path": str(repo),
+            "exception_type": "AttributeError",
+            "root_cause_hypothesis": _hypothesis().model_dump(),
+        }
+    )
+
+    reason = str(update["failure_reason"])
+    assert update["repro_verified"] is False
+    assert "sandbox environment" in reason
+    assert "not the incident's" not in reason
+
+
+@pytest.mark.asyncio
+async def test_reproducer_runs_test_with_declared_python_dependencies(
     tmp_path: Path,
 ) -> None:
     repo = make_repo(tmp_path)
@@ -275,35 +319,33 @@ async def test_reproducer_escalates_when_declared_dependency_preflight_fails(
         '[project]\nname = "orders"\ndependencies = ["missing-dependency>=1"]\n',
         encoding="utf-8",
     )
-    llm = FakeLLM([])
-    sandbox = FakeSandbox(
+    llm = FakeLLM(
         [
-            sandbox_result(
-                1,
-                stderr="ModuleNotFoundError: No module named 'missing_dependency'",
+            ReproPlan(
+                test_path="tests/test_repro.py",
+                test_code="def test_repro():\n    assert False\n",
+                summary="repro",
             )
         ]
+    )
+    sandbox = FakeSandbox(
+        [sandbox_result(1, stdout="FAILED tests/test_repro.py::test_repro - TypeError")]
     )
     agent = ReproducerAgent(_services(tmp_path, llm, sandbox))
 
     update = await agent(
         {
-            "incident_id": "incident-preflight",
+            "incident_id": "incident-dependencies",
             "repo_path": str(repo),
+            "exception_type": "TypeError",
             "root_cause_hypothesis": _hypothesis().model_dump(),
         }
     )
 
-    assert update["repro_verified"] is False
-    assert update["status"] == "escalated"
-    assert "dependency preflight failed" in str(update["failure_reason"])
-    assert sandbox.calls[0]["labels"]["phase"] == "dependency-preflight"
-    assert sandbox.calls[0]["command"] == [
-        "python",
-        "-c",
-        "import missing_dependency",
-    ]
-    assert llm.calls == []
+    assert update["repro_verified"] is True
+    assert sandbox.calls[0]["labels"]["phase"] == "reproducer"
+    assert sandbox.calls[0]["command"][:3] == ["python", "-m", "pytest"]
+    assert len(llm.calls) == 1
 
 
 @pytest.mark.asyncio

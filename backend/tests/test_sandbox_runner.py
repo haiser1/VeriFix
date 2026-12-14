@@ -108,7 +108,7 @@ def workspace(tmp_path: Path) -> Path:
 
 def _runner(client: FakeDockerClient, **overrides: Any) -> SandboxRunner:
     settings = Settings(workspace_root="/tmp/verifix-tests", **overrides)
-    return SandboxRunner(settings, client=client)
+    return SandboxRunner(settings, "verifix-fixture-python:latest", client=client)
 
 
 def test_runner_enforces_isolation_limits(workspace: Path) -> None:
@@ -129,9 +129,13 @@ def test_runner_enforces_isolation_limits(workspace: Path) -> None:
     assert kwargs["cap_drop"] == ["ALL"]
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
     assert set(kwargs["environment"]) == {
-        "PYTHONUNBUFFERED",
-        "PYTHONDONTWRITEBYTECODE",
         "CI",
+        "ENV",
+        "FLASK_ENV",
+        "NODE_ENV",
+        "TESTING",
+        "SECRET_KEY",
+        "DATABASE_URL",
     }
     assert kwargs["working_dir"] == "/workspace"
     assert kwargs["labels"]["verifix.sandbox"] == "true"

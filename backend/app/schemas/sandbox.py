@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.sandbox.ecosystems import BASE_IMAGE_ALLOWLIST
+from app.sandbox.ecosystems import BASE_IMAGE_PATTERNS
 
 EcosystemName = Literal["python", "node", "go"]
 
@@ -46,10 +46,9 @@ class _SandboxModel(BaseModel):
 
 
 def _validate_base_image(ecosystem: EcosystemName, base_image: str) -> str:
-    allowed = BASE_IMAGE_ALLOWLIST[ecosystem]
-    if base_image not in allowed:
-        options = ", ".join(sorted(allowed))
-        raise ValueError(f"base_image for {ecosystem} must be one of: {options}")
+    pattern = BASE_IMAGE_PATTERNS[ecosystem]
+    if not re.fullmatch(pattern, base_image):
+        raise ValueError(f"base_image for {ecosystem} must match {pattern}")
     return base_image
 
 
@@ -64,8 +63,10 @@ def _validate_test_command(value: str) -> str:
 
 class SandboxProfileCreate(_SandboxModel):
     name: str = Field(min_length=1, max_length=128)
+    generation_mode: Literal["auto_repo", "manual"] = "auto_repo"
     ecosystem: EcosystemName
     base_image: str = Field(min_length=1, max_length=128)
+    package_manager: Literal["pip", "poetry", "uv", "npm", "pnpm", "yarn", "go"] = "pip"
     system_packages: list[SystemPackage] = Field(default_factory=list, max_length=15)
     language_packages: list[LanguagePackage] = Field(default_factory=list, max_length=25)
     default_test_command: str = Field(min_length=1, max_length=255)
@@ -85,8 +86,10 @@ class SandboxProfileCreate(_SandboxModel):
 
 class SandboxProfileUpdate(_SandboxModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
+    generation_mode: Literal["auto_repo", "manual"] | None = None
     ecosystem: EcosystemName | None = None
     base_image: str | None = Field(default=None, min_length=1, max_length=128)
+    package_manager: Literal["pip", "poetry", "uv", "npm", "pnpm", "yarn", "go"] | None = None
     system_packages: list[SystemPackage] | None = Field(default=None, max_length=15)
     language_packages: list[LanguagePackage] | None = Field(default=None, max_length=25)
     default_test_command: str | None = Field(default=None, min_length=1, max_length=255)
@@ -104,14 +107,17 @@ class SandboxProfileResponse(BaseModel):
 
     id: UUID
     name: str
+    generation_mode: str
     ecosystem: str
     base_image: str
+    package_manager: str
     system_packages: list[str]
     language_packages: list[str]
+    manifest_files: dict[str, str]
     default_test_command: str
     memory_limit_mb: int
     timeout_seconds: int
-    config_hash: str
+    manifest_hash: str
     cached_image_tag: str | None
     build_status: Literal["pending", "building", "ready", "failed"]
     build_error: str | None

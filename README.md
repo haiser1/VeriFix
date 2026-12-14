@@ -75,11 +75,18 @@ Phase 3 (cyclic LangGraph engine):
 - LLM access is provider-neutral (OpenAI-compatible Chat Completions:
   OpenAI, OpenRouter, Groq, Ollama, or a custom gateway) and consumes encrypted
   per-project `ResolvedProjectConfig` values.
-- Python repositories run a dependency-import preflight inside the sandbox before
-  reproduction. Auto-detected Python images install the ecosystem defaults
-  (`fastapi`, `httpx`, `pydantic`, `pytest`, `sentry-sdk`, `uvicorn`) plus the
-  detected repository requirements; Node.js images include `tsx` and `vitest`.
-  Linked sandbox profiles can extend the package list per project.
+- Sandbox images are built from the project's own manifests and lockfiles:
+  Python requirements/pyproject/Pipfile dependencies, Node lockfile installs,
+  and Go module downloads are layered onto the configured or auto-detected
+  toolchain image and cached by dependency fingerprint. Python images retain
+  the ecosystem defaults (`fastapi`, `httpx`, `pydantic`, `pytest`,
+  `sentry-sdk`, `uvicorn`) and Node.js images include `tsx` and `vitest`.
+  Linked sandbox profiles can still extend the package list per project.
+- Creating a `Project` auto-provisions a repo-aware sandbox profile: the
+  backend reads the GitHub tree and manifests, resolves the runtime version
+  (`python:3.13-slim`, `node:22-alpine`, `golang:1.26-alpine`), detects the
+  package manager and native OS packages, and builds a cached per-project image
+  that is refreshed before each remediation when the manifests changed.
 - Confidence is documented as a deterministic heuristic policy, not a calibrated
   probability. Components are emitted in trace events and the PR body states
   that human approval remains authoritative.
@@ -123,24 +130,49 @@ Phase 4 (live trace UI and human approval):
 ```bash
 git clone git@github.com:haiser1/VeriFix.git
 cd VeriFix
-docker build -t verifix-sandbox:latest backend/sandbox
 docker compose up --build -d
 docker compose ps
 curl http://localhost:8000/healthz
 ```
 
 The backend container mounts `/var/run/docker.sock` so it can create ephemeral
-sandbox containers. Remediation uses linked sandbox profiles or builds an
-auto-detected ecosystem image on demand. The legacy `verifix-sandbox:latest`
-image is only needed by the integration test fixtures; rebuild it after changing
-`backend/sandbox/`.
+sandbox containers. Sandbox images are built per project from the repository
+manifests; the integration fixtures build their own per-ecosystem images from
+`backend/tests/fixtures/images/`.
 
-Configurable sandbox profiles are managed at `/api/v1/sandboxes` and linked to
-projects with `sandbox_profile_id`. Profile images are built on demand from
-allowlisted Python, Node.js, or Go base images, tagged
-`verifix-sbx-<ecosystem>:<hash>`, cached on the host, and executed offline with
-`network_mode=none`, a non-root `verifix` user, memory/CPU limits, an empty
-environment, and guaranteed container removal.
+### Repo-aware auto-provisioned sandbox builder
+
+When a `Project` is created from a GitHub `repo_url`, the backend reads the
+repository's file tree and manifest contents over the GitHub REST API (no full
+clone) and creates an `auto_repo` sandbox profile:
+
+| Ecosystem | Manifests read | Runtime resolution | Image |
+| --- | --- | --- | --- |
+| Go | `go.mod`, `go.sum`, `.go-version` | `.go-version` → `toolchain goX.Y.Z` → `go X.Y` | `golang:<major.minor>-alpine` |
+| Python | `pyproject.toml`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `.python-version`, `runtime.txt` | `.python-version` → `runtime.txt` → `requires-python` | `python:<major.minor>-slim` |
+| Node.js | `package.json`, `.nvmrc`, `.node-version`, lockfiles | `.nvmrc` → `.node-version` → `engines.node` | `node:<major>-alpine` |
+
+The package manager (`pip`/`poetry`/`uv`, `npm`/`pnpm`/`yarn`, `go`) and the
+native OS packages the project needs (`libpq-dev`/`gcc` for `psycopg`,
+`build-essential`/`libssl-dev` for `cryptography`, `python3`/`make`/`g++` for
+Node's `bcrypt`/`sharp`, and so on) are detected from the same manifests.
+
+Base images are accepted only when they match a per-ecosystem regex
+(`^python:3\.\d{2}(\.\d+)?-slim$`, `^node:\d{2}-alpine$`,
+`^golang:(1\.\d{2}(\.\d+)?-)?alpine$`), so a new runtime release works without a
+backend change while an untrusted registry is still blocked. If a dynamic tag
+does not exist on Docker Hub, the builder retries once against the stable
+fallback (`python:3.12-slim`, `node:22-alpine`, `golang:alpine`).
+
+Images are tagged `verifix-sbx-<project-slug>:<hash>` and cached on the host.
+Before each remediation the builder re-reads the repository manifests and
+rebuilds only when they changed. Images labelled `managed_by=verifix` that no
+longer belong to any profile are removed automatically, dangling layers are
+pruned, and `docker image prune` never touches official base images.
+
+Sandbox containers always run with `network_mode=none`, a non-root `verifix`
+user, memory/CPU limits, a fixed safe environment (no GitHub, LLM, Sentry, or
+database secrets), and guaranteed container removal.
 Docker socket access is effectively root-equivalent on the host, so run this
 stack only on a trusted development machine.
 
@@ -438,8 +470,8 @@ the GitHub token through the hybrid integration resolver (set
 | --- | --- |
 | Backend unit suite | 138 passed; mypy strict (`app` + `tests`) and ruff clean |
 | Agent/tool coverage | State/event reducers, LLM client, checkpointer URL conversion, bounded code/observability tools, triage/reproduce/patch/verify/PR/escalation, retry/stagnation routing, service persistence, runtime detection matrix |
-| Multi-language sandbox | Python, Node 22, Go, Rust, and Java have failing-test-to-passing verification integration tests; Ruby/RSpec, PHP/PHPUnit, Elixir, .NET 8, C/C++/CMake, Maven, and Gradle tooling is installed and runtime detection is unit-tested; Swift/Dart remain detection-only |
-| Docker integration suite | 9 passed, 2 skipped (sandbox isolation, dependency preflight, Node/Go/Rust/Java reproduction-to-verification); local Phase 3 DoD passed with `VERIFIX_DOD_PR=0` |
+| Multi-language sandbox | Python, Node 22, Go, Rust, and Java each run in their own per-ecosystem fixture image with failing-test-to-passing verification integration tests; Ruby/PHP/Elixir/.NET/C/C++/Maven/Gradle remain runtime-detection only |
+| Docker integration suite | 9 passed, 2 skipped (sandbox isolation, Node/Go/Rust/Java reproduction-to-verification); local Phase 3 DoD passed with `VERIFIX_DOD_PR=0` |
 | Phase 3 DoD clone | GitHub clone resolved exactly `27e24020365af017a9f2471cb6a6c926b1c8eeae` (current remote `main`) |
 | Bug reproduction | Generated pytest regression returned 500 before the patch and 201 after it |
 | First patch failure | Verifier rejected the first valid-but-incomplete patch; attempt 2 fixed the root cause |

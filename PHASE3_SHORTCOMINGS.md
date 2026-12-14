@@ -21,8 +21,8 @@ schema migration, and the Phase 3 DoD harness.
   (`tests/test_seeded_bugs.py`, `tests/test_observability.py`).
 - The scripted DoD uses a deterministic `FakeLLM` and fake PR client. It verifies
   the graph loop, retry behavior, baseline-aware verification, sandbox
-  execution, diff guard, dependency preflight, and checkpoint flow, but not live
-  model quality or a real push/PR.
+  execution, diff guard, project dependency provisioning, and checkpoint flow,
+  but not live model quality or a real push/PR.
 - Live DoD PR #2 remains open on `haiser1/verifix-demo-target`; it has not been
   merged. A fresh live-model run still requires human supervision.
 - No commit, push, or PR was performed during this hardening pass.
@@ -40,7 +40,7 @@ schema migration, and the Phase 3 DoD harness.
 | P3-07 | Incident API | Resolved | `Incident.failure_reason`, `last_run_id`, durable runs/events, and `GET /incidents/{id}/trace` expose escalation and trace history. |
 | P3-08 | Job execution | Resolved | Runs are durable records; startup reconciliation marks interrupted active runs and escalated incidents instead of silently losing work. |
 | P3-09 | Requeue/state | Resolved | `RemediationRun` has a distinct thread per attempt, active-run reuse, terminal-run replacement, run history, and retry endpoints. |
-| P3-10 | Sandbox deps | Resolved | Sandbox packages live in `backend/sandbox/requirements.txt`; Python projects run an import preflight; tests assert demo-declared dependencies are covered and import in the image. |
+| P3-10 | Sandbox deps | Resolved | Project dependencies are resolved from repository manifests and lockfiles (Python requirements/pyproject/Pipfile, Node lockfiles, Go modules) and layered onto the toolchain image, cached by dependency fingerprint; the Python-only import preflight was removed. |
 | P3-11 | Language coverage | Resolved (executable smoke) | Node, Go, Rust, and Java have failing-test-to-passing verification integration tests; Swift/Dart remain detection-only and are documented as unsupported execution paths. |
 | P3-12 | PR idempotency | Resolved | Deterministic branch reuse plus open-PR lookup and PATCH update prevent duplicate PRs; branch creation is idempotent. |
 | P3-13 | Confidence | Resolved (documented) | Confidence components are emitted in traces; the PR body states the score is a heuristic policy signal, not a calibrated probability. |
@@ -132,18 +132,40 @@ escalation evidence remains queryable.
 
 ### P3-10 — Sandbox dependency provisioning contract
 
-- `backend/sandbox/requirements.txt` defines Python test dependencies instead of
-  inline Dockerfile package names.
-- Python repositories run a dependency-import preflight before reproduction, so
-  a missing package escalates as an environment failure.
-- A unit test requires every dependency declared by
-  `demo-target-service/pyproject.toml` to be covered by the sandbox contract.
-- An integration test imports all demo-declared dependencies inside the sandbox.
+- The sandbox builder reads repository manifests and lockfiles and layers
+  project dependencies onto the configured or auto-detected toolchain image.
+- Python requirements files are sanitized (editable/local and credential-bearing
+  lines are dropped), with pyproject/Pipfile fallback; Node uses its lockfile;
+  Go downloads modules during image build.
+- Dependency layers are cached by a fingerprint of the manifest and lockfile
+  contents, so a dependency change rebuilds and unchanged projects reuse the
+  image.
+- Sandbox execution remains offline and non-root; installation happens only
+  during the image build.
+- The Python-only import preflight was removed because declared packages are not
+  always importable and it blocked unrelated reproduction tests.
 
-**Residual risk:** a new project dependency still requires updating
-`requirements.txt` and rebuilding the image; this is now one explicit contract
-file, not ad-hoc Dockerfile edits. The image is large (~4.15 GB) and host disk
-headroom remains an operational constraint.
+### Repo-aware auto-provisioned sandbox builder
+
+- Creating a `Project` from a GitHub `repo_url` auto-provisions an `auto_repo`
+  `SandboxProfile` from the repository tree and manifests (GitHub REST only, no
+  full clone).
+- Runtime versions resolve from `.go-version`/`toolchain`/`go` directives,
+  `.python-version`/`runtime.txt`/`requires-python`, and `.nvmrc`/
+  `.node-version`/`engines.node`; the package manager and native OS packages
+  come from the same manifests.
+- Base images are accepted only when they match the per-ecosystem regex
+  allowlist; a dynamic tag that does not exist falls back once to the stable
+  base image.
+- Images are tagged `verifix-sbx-<project-slug>:<hash>`, labelled
+  `managed_by=verifix`, rebuilt when the manifests change, and removed by the
+  retention sweep when no profile references them.
+
+**Residual risk:** dependency installation runs with network access during the
+image build, so unsupported private registries or native builds still need a
+project-provided image. Bun lockfiles are not installed. The legacy sandbox
+image remains large (~4.15 GB) and host disk headroom remains an operational
+constraint.
 
 ### P3-11 — Executable ecosystem coverage
 
@@ -200,7 +222,7 @@ hub/spoke links and decrypted ciphertext, and asserts a second run is a no-op.
 - `uv run ruff check app tests` -> passed.
 - `uv run mypy app tests` -> passed (77 source files).
 - Sandbox dependency import check: FastAPI, Pydantic, httpx, pytest, `sentry-sdk`
-  3.0.2, and uvicorn import successfully in `verifix-sandbox:latest`.
+  3.0.2, and uvicorn import successfully in `verifix-fixture-python:latest`.
 - Sandbox ecosystem checks: Node 22, Go 1.24.4, Rust/Cargo 1.85.1, and Java 21
   compile and run the fixture test before and after the application fix.
 
@@ -210,9 +232,10 @@ hub/spoke links and decrypted ciphertext, and asserts a second run is a no-op.
    on bounded retries and human approval.
 2. Sentry webhook URL/secret mutation requires the Sentry UI under the current
    token permissions.
-3. The sandbox image is large and rebuilding it requires Docker disk headroom;
+3. The sandbox images are large and rebuilding them requires Docker disk headroom;
    language dependencies beyond the demo target must be vendored/prefetched.
 4. Swift and Dart are detection-only; Ruby, PHP, Elixir, .NET, C/C++, Maven, and
-   Gradle have runtime-detection coverage but no execution fixture.
+   Gradle have runtime-detection coverage but no execution fixture and no
+   per-ecosystem image.
 5. The legacy `project_integrations` table is intentionally retained after
    migration; dropping it is a separate, later cleanup step.

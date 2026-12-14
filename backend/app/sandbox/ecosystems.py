@@ -59,10 +59,16 @@ ECOSYSTEM_SPECS: dict[EcosystemName, EcosystemSpec] = {
     ),
 }
 
-BASE_IMAGE_ALLOWLIST: dict[EcosystemName, frozenset[str]] = {
-    "python": frozenset({"python:3.11-slim", "python:3.12-slim"}),
-    "node": frozenset({"node:20-alpine", "node:22-alpine"}),
-    "go": frozenset({"golang:1.22-alpine", "golang:1.23-alpine"}),
+BASE_IMAGE_PATTERNS: dict[EcosystemName, str] = {
+    "python": r"^python:3\.\d{2}(\.\d+)?-slim$",
+    "node": r"^node:\d{2}-alpine$",
+    "go": r"^golang:(1\.\d{2}(\.\d+)?-)?alpine$",
+}
+
+STABLE_BASE_IMAGES: dict[EcosystemName, str] = {
+    "python": "python:3.12-slim",
+    "node": "node:22-alpine",
+    "go": "golang:alpine",
 }
 
 

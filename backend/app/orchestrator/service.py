@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import selectinload
 
 from app.agents.common import AgentServices
 from app.agents.llm import LLMClient, build_llm
@@ -20,11 +21,12 @@ from app.config import LLMRuntime, Settings
 from app.core.config_resolver import ResolvedProjectConfig, resolve_project_config
 from app.core.logging_config import bind_log_context, safe_error, safe_repo_slug
 from app.db import SessionFactory
-from app.models import Incident, RemediationRun, utcnow
+from app.models import Incident, Project, RemediationRun, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
 from app.orchestrator.graph import build_graph
 from app.orchestrator.state import IncidentState, TraceEventType, make_event
+from app.sandbox.builder import SandboxImageBuilder
 from app.sandbox.executor import ConfiguredSandboxRunner
 from app.sandbox.runner import SandboxResult
 from app.tools.git_ops import GitError, GitOps
@@ -235,6 +237,7 @@ class RemediationService:
         try:
             async with self._session_factory() as session:
                 config = await resolve_project_config(session, incident.repo_url, self._settings)
+                await self._ensure_sandbox_image(session, incident.repo_url)
             logger.info(
                 "remediation.config_resolved",
                 extra={
@@ -336,6 +339,27 @@ class RemediationService:
             incident = await session.get(Incident, incident_id)
             run = await session.get(RemediationRun, run_id)
             return incident, run
+
+    async def _ensure_sandbox_image(self, session: Any, repo_url: str) -> None:
+        """Refresh and build the project's repo-aware sandbox image when stale."""
+        project = await session.scalar(
+            select(Project)
+            .where(Project.repo_url == repo_url)
+            .options(selectinload(Project.sandbox_profile))
+            .limit(1)
+        )
+        if project is None:
+            return
+        profile = project.sandbox_profile
+        if profile is None or profile.generation_mode != "auto_repo":
+            return
+        builder = SandboxImageBuilder()
+        try:
+            await builder.ensure_project_sandbox_ready(
+                session, project, settings=self._settings
+            )
+        finally:
+            builder.close()
 
     async def _persist_update(self, incident_id: str, run_id: str, update_payload: Any) -> None:
         if not isinstance(update_payload, dict):

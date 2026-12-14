@@ -18,7 +18,6 @@ from app.agents.prompts import (
 )
 from app.agents.triage import code_evidence_for_state
 from app.orchestrator.state import IncidentState, TraceEvent
-from app.sandbox.dependency_probe import dependency_preflight_command
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
 from app.sandbox.runner import SandboxResult
 
@@ -92,43 +91,6 @@ class ReproducerAgent:
             raise AgentError("Reproducer requires a root-cause hypothesis")
 
         profile = detect_project_runtime(repo, services.config.test_command_override)
-        preflight_command = (
-            dependency_preflight_command(repo) if profile.ecosystem == "python" else None
-        )
-        if preflight_command is not None:
-            preflight = await services.sandbox.run(
-                str(repo),
-                preflight_command,
-                15,
-                {"incident": incident_id, "phase": "dependency-preflight"},
-            )
-            if preflight.timed_out or preflight.exit_code != 0:
-                detail = (preflight.stderr or preflight.stdout).strip()[:4000]
-                failure = (
-                    "Sandbox dependency preflight failed; declared project "
-                    f"dependencies are unavailable: {detail or 'no output'}"
-                )
-                events.append(
-                    await services.emit(
-                        state,
-                        node="reproducer",
-                        event_type="error",
-                        message="Sandbox dependency preflight failed",
-                        data={
-                            "exit_code": preflight.exit_code,
-                            "timed_out": preflight.timed_out,
-                            "stderr": preflight.stderr[:2000],
-                        },
-                    )
-                )
-                return {
-                    "repro_verified": False,
-                    "repro_script_path": None,
-                    "repro_code": None,
-                    "failure_reason": failure,
-                    "status": "escalated",
-                    "trace_events": events,
-                }
         user_prompt = reproducer_prompt(
             error_summary=state.get("error_summary", ""),
             root_cause=root_cause,
@@ -370,6 +332,18 @@ _INFRASTRUCTURE_FAILURE_MARKERS = (
 )
 
 
+_ENVIRONMENT_FAILURE_MARKERS = (
+    "error at setup",
+    "error at teardown",
+    "failed to create fixture",
+    "fixture not found",
+    "invalid literal for int() with base 10",
+    "connection refused",
+    "could not connect to server",
+    "unable to open database file",
+)
+
+
 def _reproduction_mismatch(
     output: str,
     *,
@@ -383,6 +357,12 @@ def _reproduction_mismatch(
     if exit_code in (None, 0):
         return "Reproduction test did not fail before the patch"
     lowered = output.lower()
+    for marker in _ENVIRONMENT_FAILURE_MARKERS:
+        if marker in lowered:
+            return (
+                "Reproduction failed in the sandbox environment, not in application code "
+                f"({marker}); fix the test setup or environment before retrying"
+            )
     for marker in _INFRASTRUCTURE_FAILURE_MARKERS:
         if marker in lowered:
             return (

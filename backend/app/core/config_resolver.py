@@ -73,10 +73,14 @@ class ResolvedSandboxConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     profile_id: UUID | None = None
+    generation_mode: str = "auto_repo"
     ecosystem: str | None = None
     base_image: str | None = None
+    package_manager: str | None = None
     system_packages: list[str] = Field(default_factory=list)
     language_packages: list[str] = Field(default_factory=list)
+    manifest_files: dict[str, str] = Field(default_factory=dict)
+    manifest_hash: str | None = None
     default_test_command: str | None = None
     memory_limit_mb: int = 512
     timeout_seconds: int = 30
@@ -316,10 +320,14 @@ def _resolve_sandbox(record: SandboxProfile | None) -> ResolvedSandboxConfig:
         return ResolvedSandboxConfig()
     return ResolvedSandboxConfig(
         profile_id=record.id,
+        generation_mode=record.generation_mode or "auto_repo",
         ecosystem=record.ecosystem,
         base_image=record.base_image,
+        package_manager=record.package_manager,
         system_packages=list(record.system_packages or []),
         language_packages=list(record.language_packages or []),
+        manifest_files=dict(record.manifest_files or {}),
+        manifest_hash=record.manifest_hash or None,
         default_test_command=record.default_test_command,
         memory_limit_mb=record.memory_limit_mb,
         timeout_seconds=record.timeout_seconds,

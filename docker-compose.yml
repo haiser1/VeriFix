@@ -42,7 +42,11 @@ services:
       LOG_LEVEL: INFO
       LOG_JSON: "true"
       CREATE_TABLES_ON_STARTUP: "true"
-      SANDBOX_IMAGE: verifix-sandbox:latest
+      SANDBOX_TIMEOUT_SECONDS: 30
+      SANDBOX_MEM_LIMIT: 512m
+      SANDBOX_NANO_CPUS: 1000000000
+      SANDBOX_PIDS_LIMIT: 256
+      SANDBOX_MAX_OUTPUT_CHARS: 200000
       WORKSPACE_ROOT: /var/lib/verifix/workspaces
       ALLOWED_GIT_HOSTS: github.com
       DEFAULT_REPO_URL: ${DEFAULT_REPO_URL:-}

@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 
 from app.config import Settings
-from app.sandbox.dependency_probe import dependency_preflight_command
 from app.sandbox.runner import SandboxRunner
 
 pytestmark = pytest.mark.integration
@@ -32,25 +31,6 @@ def test_runs_demo_pytest_under_five_seconds(sandbox_runner: SandboxRunner) -> N
     assert result.duration_seconds < 5
 
 
-def test_demo_declared_dependencies_import_in_sandbox(
-    sandbox_runner: SandboxRunner,
-) -> None:
-    if not DEMO_DIR.is_dir():
-        pytest.skip("demo-target-service is not available")
-    command = dependency_preflight_command(DEMO_DIR)
-    assert command is not None
-
-    result = sandbox_runner.run(
-        DEMO_DIR,
-        command,
-        timeout_seconds=15,
-        labels={"test": "dependency-preflight"},
-    )
-
-    assert result.timed_out is False
-    assert result.exit_code == 0, result.stderr
-
-
 def test_network_isolation(sandbox_runner: SandboxRunner, tmp_path: Path) -> None:
     workspace = tmp_path / "network"
     workspace.mkdir()
@@ -71,11 +51,12 @@ def test_network_isolation(sandbox_runner: SandboxRunner, tmp_path: Path) -> Non
 
 def test_timeout_kills_and_removes_container(
     sandbox_settings: Settings,
+    sandbox_images: dict[str, str],
     docker_client: Any,
     tmp_path: Path,
 ) -> None:
     settings = sandbox_settings.model_copy(update={"sandbox_timeout_seconds": 2})
-    runner = SandboxRunner(settings, client=docker_client)
+    runner = SandboxRunner(settings, sandbox_images["python"], client=docker_client)
     workspace = tmp_path / "timeout"
     workspace.mkdir()
     marker = uuid.uuid4().hex

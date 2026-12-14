@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.logging_config import safe_error, safe_repo_slug
 from app.db import get_db_session
 from app.models import (
     LlmIntegration,
@@ -21,12 +23,15 @@ from app.models import (
     SandboxProfile,
     VcsIntegration,
 )
+from app.sandbox.provisioning import ensure_auto_sandbox_profile
 from app.schemas import (
     ProjectCreate,
     ProjectRead,
     ProjectResolvedStatusRead,
     ProjectUpdate,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -68,6 +73,7 @@ async def list_projects(
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
 async def create_project(
     payload: ProjectCreate,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ProjectRead:
     await _verify_fk_targets(
@@ -105,7 +111,34 @@ async def create_project(
             detail="A project with this repo_url or service_name already exists",
         ) from exc
     await session.refresh(record)
+    if payload.sandbox_profile_id is None:
+        await _auto_provision_sandbox(record, request, session)
+        await session.refresh(record)
     return ProjectRead.model_validate(record)
+
+
+async def _auto_provision_sandbox(
+    record: Project,
+    request: Request,
+    session: AsyncSession,
+) -> None:
+    """Attach a repo-aware sandbox profile detected from the GitHub repository."""
+    settings: Settings = request.app.state.settings
+    try:
+        config = await resolve_project_config(
+            session, repo_url=record.repo_url, settings=settings
+        )
+        await ensure_auto_sandbox_profile(session, record, config)
+    except Exception as exc:  # noqa: BLE001 - provisioning must not block project creation
+        logger.warning(
+            "project.sandbox_auto_provision_failed",
+            extra={
+                "event": "project.sandbox_auto_provision_failed",
+                "repo": safe_repo_slug(record.repo_url),
+                "error": safe_error(exc),
+            },
+        )
+        await session.rollback()
 
 
 @router.get("/{project_id}", response_model=ProjectRead)

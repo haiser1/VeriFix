@@ -23,6 +23,7 @@ from app.db import SessionFactory, get_db_session
 from app.models import SandboxProfile, utcnow
 from app.sandbox.builder import SandboxImageBuilder
 from app.sandbox.dockerfile_gen import compute_config_hash, render_dockerfile
+from app.sandbox.repo_analyzer import compute_manifest_hash as compute_profile_manifest_hash
 from app.schemas.sandbox import (
     SandboxPresetResponse,
     SandboxProfileCreate,
@@ -79,8 +80,10 @@ SANDBOX_PRESETS: tuple[SandboxPresetResponse, ...] = (
 def _profile_payload(record: SandboxProfile) -> dict[str, object]:
     return {
         "name": record.name,
+        "generation_mode": record.generation_mode,
         "ecosystem": record.ecosystem,
         "base_image": record.base_image,
+        "package_manager": record.package_manager,
         "system_packages": list(record.system_packages or []),
         "language_packages": list(record.language_packages or []),
         "default_test_command": record.default_test_command,
@@ -99,7 +102,7 @@ async def _build_in_background(
     with bind_log_context(component="sandbox_build"):
         async with session_factory() as session:
             record = await session.get(SandboxProfile, profile_id)
-            if record is None or record.config_hash != expected_hash:
+            if record is None or record.manifest_hash != expected_hash:
                 logger.info(
                     "sandbox.build_skipped",
                     extra={
@@ -123,7 +126,7 @@ async def _build_in_background(
                 "event": "sandbox.build_started",
                 "profile_id": str(profile_id),
                 "ecosystem": ecosystem,
-                "config_hash": expected_hash,
+                "manifest_hash": expected_hash,
                 "force": force,
             },
         )
@@ -143,7 +146,7 @@ async def _build_in_background(
             )
             async with session_factory() as session:
                 record = await session.get(SandboxProfile, profile_id)
-                if record is None or record.config_hash != expected_hash:
+                if record is None or record.manifest_hash != expected_hash:
                     return
                 record.build_status = "failed"
                 record.build_error = str(exc)[:4000]
@@ -158,7 +161,7 @@ async def _build_in_background(
             record = await session.get(SandboxProfile, profile_id)
             if record is None:
                 return
-            if record.config_hash != expected_hash:
+            if record.manifest_hash != expected_hash:
                 record.build_status = "pending"
                 record.cached_image_tag = None
                 status_value = "pending"
@@ -214,14 +217,16 @@ async def create_sandbox_profile(
     )
     record = SandboxProfile(
         name=payload.name,
+        generation_mode=payload.generation_mode,
         ecosystem=payload.ecosystem,
         base_image=payload.base_image,
+        package_manager=payload.package_manager,
         system_packages=payload.system_packages,
         language_packages=payload.language_packages,
         default_test_command=payload.default_test_command,
         memory_limit_mb=payload.memory_limit_mb,
         timeout_seconds=payload.timeout_seconds,
-        config_hash=config_hash,
+        manifest_hash=config_hash,
         build_status="pending",
     )
     session.add(record)
@@ -272,14 +277,15 @@ async def update_sandbox_profile(
         setattr(record, field, value)
 
     if _BUILD_FIELDS & payload.model_fields_set:
-        new_hash = compute_config_hash(
+        new_hash = compute_profile_manifest_hash(
             validated.ecosystem,
             validated.base_image,
+            validated.package_manager,
             validated.system_packages,
-            validated.language_packages,
+            dict(record.manifest_files or {}),
         )
-        if new_hash != record.config_hash:
-            record.config_hash = new_hash
+        if new_hash != record.manifest_hash:
+            record.manifest_hash = new_hash
             record.build_status = "pending"
             record.build_error = None
             record.cached_image_tag = None
@@ -351,7 +357,7 @@ async def build_sandbox_profile(
     background_tasks.add_task(
         _build_in_background,
         record.id,
-        record.config_hash,
+        record.manifest_hash,
         request.app.state.session_factory,
         force=force,
     )

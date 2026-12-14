@@ -1,4 +1,4 @@
-"""Configurable sandbox profiles linked to Hub Projects."""
+"""Repo-aware sandbox profiles linked to Hub Projects."""
 
 from __future__ import annotations
 
@@ -23,16 +23,19 @@ class SandboxProfile(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128))
+    generation_mode: Mapped[str] = mapped_column(String(24), default="auto_repo")
     ecosystem: Mapped[str] = mapped_column(String(32), index=True)
     base_image: Mapped[str] = mapped_column(String(128))
+    package_manager: Mapped[str] = mapped_column(String(32), default="pip")
     system_packages: Mapped[list[str]] = mapped_column(JSON, default=list)
     language_packages: Mapped[list[str]] = mapped_column(JSON, default=list)
+    manifest_files: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
     default_test_command: Mapped[str] = mapped_column(String(255))
 
     memory_limit_mb: Mapped[int] = mapped_column(Integer, default=512)
     timeout_seconds: Mapped[int] = mapped_column(Integer, default=30)
 
-    config_hash: Mapped[str] = mapped_column(String(64), index=True)
+    manifest_hash: Mapped[str] = mapped_column(String(64), index=True)
     cached_image_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
     build_status: Mapped[str] = mapped_column(String(32), default="pending")
     build_error: Mapped[str | None] = mapped_column(Text, nullable=True)
