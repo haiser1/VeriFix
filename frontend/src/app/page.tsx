@@ -370,7 +370,7 @@ export default function HomePage() {
       </main>
 
       <main className="mx-auto grid max-w-[1600px] gap-5 px-4 py-5 sm:px-6 lg:grid-cols-[320px_minmax(0,1fr)]">
-        <div className="min-h-0 lg:sticky lg:top-[84px] lg:h-[calc(100vh-105px)]">
+        <div className="flex min-h-0 lg:sticky lg:top-[84px] lg:h-[calc(100vh-105px)]">
           <IncidentList
             incidents={incidents}
             total={total}
@@ -380,7 +380,7 @@ export default function HomePage() {
           />
         </div>
 
-        <div className="min-w-0 space-y-5">
+        <div className="min-w-0 space-y-5 lg:sticky lg:top-[84px] lg:h-[calc(100vh-105px)] lg:overflow-y-auto lg:overscroll-contain lg:pr-1 [scrollbar-color:rgb(51_65_85)_transparent] [scrollbar-width:thin]">
           {error ? (
             <Banner
               tone="error"

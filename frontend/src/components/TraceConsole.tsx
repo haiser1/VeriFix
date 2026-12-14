@@ -106,7 +106,7 @@ export function TraceConsole({
   };
 
   return (
-    <section className="flex min-h-[420px] flex-col rounded-2xl border border-slate-800/80 bg-slate-950/60">
+    <section className="flex h-[520px] min-h-[420px] flex-col rounded-2xl border border-slate-800/80 bg-slate-950/60">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-3">
         <div>
           <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-200">
