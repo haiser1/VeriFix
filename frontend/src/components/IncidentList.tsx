@@ -72,7 +72,7 @@ export function IncidentList({
   }, [incidents, query, filter]);
 
   return (
-    <aside className="flex min-h-0 flex-col gap-4 rounded-2xl border border-slate-800/80 bg-slate-950/60 p-4">
+    <aside className="flex h-full min-h-0 flex-col gap-4 overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-950/60 p-4">
       <div className="flex items-end justify-between gap-3">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-slate-500">
@@ -119,7 +119,7 @@ export function IncidentList({
         ))}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1">
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-1 [scrollbar-color:rgb(51_65_85)_transparent] [scrollbar-width:thin]">
         {loading && incidents.length === 0 ? (
           <div className="space-y-2">
             {[0, 1, 2].map((item) => (

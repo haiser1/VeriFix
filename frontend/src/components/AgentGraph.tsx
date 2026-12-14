@@ -9,11 +9,18 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import { useMemo } from "react";
-import { Activity, Check, Circle, Hand, X } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Activity, Check, Circle, Hand, Info, X } from "lucide-react";
 
 import type { RemediationRun, TraceEvent } from "@/lib/types";
-import { safeNumber, safeString, shortId, statusLabel } from "@/lib/format";
+import {
+  formatDuration,
+  safeNumber,
+  safeString,
+  shortId,
+  statusLabel,
+} from "@/lib/format";
 
 type PhaseState = "pending" | "active" | "done" | "waiting" | "error";
 
@@ -21,6 +28,8 @@ interface AgentNodeData extends Record<string, unknown> {
   label: string;
   subtitle: string;
   state: PhaseState;
+  description: string;
+  events: TraceEvent[];
 }
 
 type AgentFlowNode = Node<AgentNodeData, "agent">;
@@ -35,16 +44,52 @@ const PHASES = [
   { id: "review", label: "Human review", subtitle: "Approval gate" },
 ] as const;
 
+/** Trace nodes that back each pipeline phase, used to build the tooltip. */
+const PHASE_NODES: Record<string, string[]> = {
+  ingest: ["orchestrator"],
+  triage: ["triage"],
+  reproduce: ["reproducer"],
+  patch: ["patcher"],
+  verify: ["verifier"],
+  open_pr: ["open_pr"],
+  review: ["hitl"],
+};
+
+const PHASE_INFO: Record<string, string> = {
+  ingest:
+    "Webhook payload is scrubbed of secrets, parsed and fingerprinted. A duplicate fingerprint is collapsed into the known incident, otherwise the run is queued.",
+  triage:
+    "The agent collects code evidence for the stack frames and asks the model for a root-cause hypothesis with a confidence score.",
+  reproduce:
+    "A failing test is generated from the hypothesis and executed in the sandbox against the untouched repo to prove the bug exists.",
+  patch:
+    "The model proposes a diff, DiffGuard reviews it, and only an accepted diff is applied to the repo working tree.",
+  verify:
+    "The patched repo is re-tested in the sandbox. Failing tests send the run back to patch, passing tests let the pipeline continue.",
+  open_pr:
+    "The branch is pushed and a pull request is opened with the patch plus the failing-to-passing test evidence.",
+  review:
+    "A human must approve the pull request before the incident can close. A rejection or a timeout escalates the run.",
+};
+
 const NODE_TYPES = { agent: AgentNode };
 
 const STATE_STYLES: Record<PhaseState, string> = {
-  pending: "border-slate-800 bg-slate-900/80 text-slate-500",
+  pending: "border-sky-400/40 bg-sky-400/[0.08] text-sky-100",
   active:
     "border-cyan-400/60 bg-cyan-400/[0.12] text-cyan-100 shadow-[0_0_28px_rgba(34,211,238,0.18)]",
   done: "border-emerald-400/40 bg-emerald-400/[0.08] text-emerald-100",
   waiting:
     "border-amber-400/60 bg-amber-400/[0.12] text-amber-100 shadow-[0_0_28px_rgba(251,191,36,0.14)]",
   error: "border-rose-400/50 bg-rose-400/[0.1] text-rose-100",
+};
+
+const STATE_LABEL: Record<PhaseState, string> = {
+  pending: "Not started yet",
+  active: "Running",
+  done: "Completed",
+  waiting: "Waiting for a human",
+  error: "Failed",
 };
 
 const STATE_ICON = {
@@ -211,6 +256,10 @@ export function AgentGraph({
         label: phase.label,
         subtitle: phaseSubtitle(phase.id, events, status),
         state: deriveState(phase.id, status, events),
+        description: PHASE_INFO[phase.id],
+        events: events.filter((event) =>
+          PHASE_NODES[phase.id].includes(event.node),
+        ),
       },
       draggable: false,
       selectable: false,
@@ -237,7 +286,9 @@ export function AgentGraph({
                     ? "#fb7185"
                     : nextState === "done"
                       ? "#34d399"
-                      : "#1e293b",
+                      : nextState === "pending"
+                        ? "#38bdf8"
+                        : "#1e293b",
             strokeWidth: 1.5,
           },
         };
@@ -258,10 +309,11 @@ export function AgentGraph({
           <Legend state="done" label="Complete" />
           <Legend state="active" label="Running" />
           <Legend state="waiting" label="Review" />
+          <Legend state="pending" label="Not started" />
           <Legend state="error" label="Escalated" />
         </div>
       </div>
-      <div className="h-[240px] overflow-hidden rounded-xl border border-slate-800/60 bg-[radial-gradient(circle_at_50%_20%,rgba(14,116,144,0.08),transparent_55%)]">
+      <div className="h-[340px] rounded-xl border border-slate-800/60 bg-[radial-gradient(circle_at_50%_20%,rgba(14,116,144,0.08),transparent_55%)]">
         <ReactFlow
           key={`${run?.run_id ?? "none"}:${status ?? "none"}`}
           nodes={nodes}
@@ -296,36 +348,142 @@ export function AgentGraph({
 
 function AgentNode({ data }: NodeProps<AgentFlowNode>) {
   const Icon = STATE_ICON[data.state];
+  const [tooltip, setTooltip] = useState<{
+    x: number;
+    y: number;
+    side: "left" | "right";
+  } | null>(null);
+  const iconRef = useRef<HTMLButtonElement | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const events = data.events;
+
+  const openTooltip = () => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+    const rect = iconRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const side = rect.right > window.innerWidth - 340 ? "left" : "right";
+    // Open below the node header so the panel never covers a neighbour's info
+    // button, and keep at least 120px of panel inside the viewport.
+    const top = Math.max(
+      12,
+      Math.min(rect.bottom + 8, window.innerHeight - 132),
+    );
+    setTooltip({ x: rect.left + rect.width / 2, y: top, side });
+  };
+
+  const closeTooltip = () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => setTooltip(null), 250);
+  };
+
   return (
-    <div
-      className={`w-[168px] rounded-xl border px-3 py-2.5 backdrop-blur transition ${STATE_STYLES[data.state]}`}
-    >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!h-2 !w-2 !border-0 !bg-slate-700"
-      />
-      <div className="flex items-center gap-2">
-        <span className="rounded-md bg-slate-950/40 p-1">
-          <Icon className={`h-3 w-3 ${data.state === "active" ? "animate-pulse" : ""}`} />
-        </span>
-        <div className="min-w-0">
-          <p className="truncate text-xs font-semibold">{data.label}</p>
-          <p className="truncate text-[10px] opacity-70">{data.subtitle}</p>
+    <>
+      {tooltip
+        ? createPortal(
+            <div
+              className="fixed z-50 w-[300px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-slate-700 bg-slate-950/95 p-3 text-left shadow-[0_12px_40px_rgba(2,6,23,0.85)] backdrop-blur"
+              style={{
+                ...(tooltip.side === "right"
+                  ? { left: tooltip.x + 12 }
+                  : { right: window.innerWidth - tooltip.x + 12 }),
+                top: tooltip.y,
+                maxHeight: Math.max(120, window.innerHeight - tooltip.y - 12),
+              }}
+              onMouseEnter={openTooltip}
+              onMouseLeave={closeTooltip}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-100">{data.label}</p>
+                <span className="rounded-full border border-slate-700 px-2 py-0.5 text-[9px] uppercase tracking-wider text-slate-400">
+                  {STATE_LABEL[data.state]}
+                </span>
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                {data.description}
+              </p>
+              {events.length === 0 ? (
+                <p className="mt-2 text-[10px] italic text-sky-300/80">
+                  No trace events yet — this phase has not run in the current pipeline.
+                </p>
+              ) : (
+                <ul className="mt-2 space-y-1 border-t border-slate-800 pt-2">
+                  {events.map((event) => (
+                    <li
+                      key={event.event_id}
+                      className="flex items-start gap-1.5 text-[10px] leading-snug text-slate-400"
+                    >
+                      <span
+                        className={`mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                          event.event_type === "error"
+                            ? "bg-rose-400"
+                            : event.event_type === "node_end"
+                              ? "bg-emerald-400"
+                              : "bg-sky-400"
+                        }`}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="text-slate-300">{event.message}</span>
+                        <span className="ml-1 text-slate-600">
+                          {event.event_type}
+                          {event.duration_ms !== null
+                            ? ` · ${formatDuration(event.duration_ms)}`
+                            : ""}
+                        </span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
+      <div
+        className={`w-[168px] rounded-xl border px-3 py-2.5 backdrop-blur transition ${STATE_STYLES[data.state]}`}
+      >
+        <Handle
+          type="target"
+          position={Position.Left}
+          className="!h-2 !w-2 !border-0 !bg-slate-700"
+        />
+        <div className="flex items-center gap-2">
+          <span className="rounded-md bg-slate-950/40 p-1">
+            <Icon className={`h-3 w-3 ${data.state === "active" ? "animate-pulse" : ""}`} />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-xs font-semibold">{data.label}</p>
+            <p className="truncate text-[10px] opacity-70">{data.subtitle}</p>
+          </div>
+          <button
+            ref={iconRef}
+            type="button"
+            aria-label={`About ${data.label}`}
+            aria-expanded={tooltip !== null}
+            className="pointer-events-auto ml-auto rounded p-0.5 opacity-60 transition hover:opacity-100 focus:opacity-100 focus:outline-none"
+            onMouseEnter={openTooltip}
+            onMouseLeave={closeTooltip}
+            onFocus={openTooltip}
+            onBlur={closeTooltip}
+          >
+            <Info className="h-3 w-3" />
+          </button>
         </div>
+        <Handle
+          type="source"
+          position={Position.Right}
+          className="!h-2 !w-2 !border-0 !bg-slate-700"
+        />
       </div>
-      <Handle
-        type="source"
-        position={Position.Right}
-        className="!h-2 !w-2 !border-0 !bg-slate-700"
-      />
-    </div>
+    </>
   );
 }
 
 function Legend({ state, label }: { state: PhaseState; label: string }) {
   const colors: Record<PhaseState, string> = {
-    pending: "bg-slate-600",
+    pending: "bg-sky-400",
     active: "bg-cyan-400",
     done: "bg-emerald-400",
     waiting: "bg-amber-400",
