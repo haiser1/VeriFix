@@ -72,11 +72,11 @@ transitive packages (including `langchain-core`, `langsmith`, and
 | node:20-alpine / node:22-alpine | Allowlisted Node.js base images for configurable sandbox profiles | MIT and Alpine OSS licenses |
 | golang:1.22-alpine / golang:1.23-alpine | Allowlisted Go base images for configurable sandbox profiles | BSD-3-Clause and Alpine OSS licenses |
 | verifix-sbx-&lt;ecosystem&gt;:&lt;hash&gt; | Deterministic per-profile sandbox images built on demand from the allowlisted base images, configured system/language packages, and the generated non-root Dockerfile | Python Software Foundation License, MIT, BSD-3-Clause, and the respective upstream runtime/tool licenses |
-| verifix-sandbox:latest | Legacy ephemeral multi-language test sandbox, built from `backend/sandbox/Dockerfile` with Python packages from `backend/sandbox/requirements.txt` (pytest/FastAPI/Pydantic/httpx/sentry-sdk/uvicorn) plus Node 22, Go, Rust/Cargo, Java/Maven, Gradle 8.10.2, Ruby/RSpec, PHP/PHPUnit, Elixir, .NET 8, and C/C++/CMake | Python Software Foundation License, Debian OSS licenses, and the respective upstream runtime/tool licenses |
+| verifix-fixture-&lt;ecosystem&gt;:latest | Integration test fixture images built from `backend/tests/fixtures/images/&lt;ecosystem&gt;/Dockerfile` (python:3.12-slim, node:22-alpine, golang:alpine, Alpine 3.21 with cargo/rust, Alpine 3.21 with openjdk21-jdk) | Python Software Foundation License, MIT, BSD-3-Clause, Apache-2.0, and Alpine OSS licenses |
 
 The backend image additionally installs the Debian `git` and `ca-certificates`
 packages for repository operations, and installs the `cryptography` wheel through
-`pip`/`uv`. The sandbox image installs the language runtimes and test tools
+`pip`/`uv`. Each sandbox image installs the language runtime and test tools
 listed above, is run with `network_mode=none`, and never receives GitHub,
 observability, or LLM secrets. Project dependencies must already be present in
 the copied workspace (for example `node_modules` or vendored modules), because

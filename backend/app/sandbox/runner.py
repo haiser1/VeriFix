@@ -36,6 +36,17 @@ from app.ingestion.scrubber import scrub_text
 logger = logging.getLogger(__name__)
 
 _SANDBOX_WORKDIR = "/workspace"
+_SANDBOX_UID = 1000
+_SANDBOX_GID = 1000
+SAFE_RUNTIME_ENV = {
+    "CI": "true",
+    "ENV": "testing",
+    "FLASK_ENV": "testing",
+    "NODE_ENV": "test",
+    "TESTING": "1",
+    "SECRET_KEY": "verifix-sandbox-dummy-secret",
+    "DATABASE_URL": "sqlite:///:memory:",
+}
 _EXCLUDED_WORKSPACE_PARTS = frozenset(
     {
         ".git",
@@ -69,6 +80,15 @@ class SandboxResult:
     container_id: str
 
 
+def _sandbox_ownership(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Give the extracted tree to the sandbox user, not the host user."""
+    info.uid = _SANDBOX_UID
+    info.gid = _SANDBOX_GID
+    info.uname = "verifix"
+    info.gname = "verifix"
+    return info
+
+
 def _workspace_archive(workspace: Path, *, include_node_modules: bool = False) -> io.BytesIO:
     excluded = (
         _EXCLUDED_WORKSPACE_PARTS - {"node_modules"}
@@ -82,14 +102,25 @@ def _workspace_archive(workspace: Path, *, include_node_modules: bool = False) -
             if any(part in excluded for part in relative.parts):
                 continue
             if path.is_file():
-                archive.add(path, arcname=relative.as_posix(), recursive=False)
+                archive.add(
+                    path,
+                    arcname=relative.as_posix(),
+                    recursive=False,
+                    filter=_sandbox_ownership,
+                )
     buffer.seek(0)
     return buffer
 
 
 class SandboxRunner:
-    def __init__(self, settings: Settings, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        image: str,
+        client: Any | None = None,
+    ) -> None:
         self._settings = settings
+        self._image = image
         self._owns_client = client is None
         self._client: Any = client or docker.from_env()
 
@@ -119,13 +150,13 @@ class SandboxRunner:
         if timeout_seconds is not None:
             timeout = max(1, min(timeout_seconds, self._settings.sandbox_timeout_seconds))
 
-        image = self._settings.sandbox_image
+        image = self._image
         try:
             self._client.images.get(image)
         except ImageNotFound as exc:
             raise SandboxImageMissing(
-                f"Sandbox image '{image}' is missing. "
-                "Build it with: docker build -t verifix-sandbox:latest backend/sandbox"
+                f"Sandbox image '{image}' is missing. Build it with: "
+                f"docker build -t {image} backend/tests/fixtures/images/<ecosystem>"
             ) from exc
 
         archive = _workspace_archive(workspace_path, include_node_modules=include_node_modules)
@@ -146,11 +177,7 @@ class SandboxRunner:
                 cap_drop=["ALL"],
                 security_opt=["no-new-privileges:true"],
                 tmpfs={"/tmp": "rw,size=64m,exec"},
-                environment={
-                    "PYTHONUNBUFFERED": "1",
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "CI": "1",
-                },
+                environment=dict(SAFE_RUNTIME_ENV),
                 labels=sandbox_labels,
             )
             if not container.put_archive(_SANDBOX_WORKDIR, archive):
@@ -279,7 +306,7 @@ def _run_in_sandbox_sync(
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
             tmpfs={"/tmp": "rw,size=64m,exec"},
-            environment={},
+            environment=dict(SAFE_RUNTIME_ENV),
             labels=sandbox_labels,
         )
         archive = _workspace_archive(workspace_path, include_node_modules=include_node_modules)

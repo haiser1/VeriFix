@@ -32,7 +32,6 @@ class Settings(BaseSettings):
     webhook_api_key: str | None = None
     max_payload_bytes: int = 1_000_000
 
-    sandbox_image: str = "verifix-sandbox:latest"
     sandbox_timeout_seconds: int = 30
     sandbox_mem_limit: str = "512m"
     sandbox_nano_cpus: int = 1_000_000_000

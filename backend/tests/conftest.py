@@ -28,8 +28,8 @@ from app.models import (  # noqa: F401 - register ORM mappings
 )
 from app.sandbox.runner import SandboxRunner
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SANDBOX_IMAGE = "verifix-sandbox:latest"
+IMAGES_DIR = Path(__file__).parent / "fixtures" / "images"
+ECOSYSTEM_IMAGES = ("python", "node", "go", "rust", "java")
 
 SAMPLE_STACK = (
     "Traceback (most recent call last):\n"
@@ -263,22 +263,26 @@ def docker_client() -> Iterator[Any]:
 
 
 @pytest.fixture(scope="session")
-def sandbox_image(docker_client: Any) -> str:
-    try:
-        docker_client.images.get(SANDBOX_IMAGE)
-    except ImageNotFound:
-        docker_client.images.build(
-            path=str(REPO_ROOT / "backend" / "sandbox"),
-            tag=SANDBOX_IMAGE,
-            rm=True,
-        )
-    return SANDBOX_IMAGE
+def sandbox_images(docker_client: Any) -> dict[str, str]:
+    """Build one small image per ecosystem, reusing what the host already has."""
+    images: dict[str, str] = {}
+    for ecosystem in ECOSYSTEM_IMAGES:
+        tag = f"verifix-fixture-{ecosystem}:latest"
+        try:
+            docker_client.images.get(tag)
+        except ImageNotFound:
+            docker_client.images.build(
+                path=str(IMAGES_DIR / ecosystem),
+                tag=tag,
+                rm=True,
+            )
+        images[ecosystem] = tag
+    return images
 
 
 @pytest.fixture(scope="session")
-def sandbox_settings(sandbox_image: str) -> Settings:
+def sandbox_settings() -> Settings:
     return Settings(
-        sandbox_image=sandbox_image,
         sandbox_timeout_seconds=30,
         workspace_root="/tmp/verifix-tests",
     )
@@ -287,7 +291,30 @@ def sandbox_settings(sandbox_image: str) -> Settings:
 @pytest.fixture(scope="session")
 def sandbox_runner(
     sandbox_settings: Settings,
+    sandbox_images: dict[str, str],
     docker_client: Any,
 ) -> Iterator[SandboxRunner]:
-    runner = SandboxRunner(sandbox_settings, client=docker_client)
+    runner = SandboxRunner(
+        sandbox_settings,
+        sandbox_images["python"],
+        client=docker_client,
+    )
     yield runner
+
+
+@pytest.fixture(scope="session")
+def ecosystem_runners(
+    sandbox_settings: Settings,
+    sandbox_images: dict[str, str],
+    docker_client: Any,
+) -> Iterator[dict[str, SandboxRunner]]:
+    """One runner per ecosystem image, each running as that image's own user."""
+    runners = {
+        ecosystem: SandboxRunner(
+            sandbox_settings,
+            sandbox_images[ecosystem],
+            client=docker_client,
+        )
+        for ecosystem in ECOSYSTEM_IMAGES
+    }
+    yield runners

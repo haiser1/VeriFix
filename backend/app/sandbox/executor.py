@@ -40,9 +40,7 @@ class ConfiguredSandboxRunner:
         labels: Mapping[str, str] | None = None,
         include_node_modules: bool = False,
     ) -> SandboxResult:
-        image_tag = self._config.cached_image_tag
-        if not image_tag:
-            image_tag = await self._builder.detect_and_build_for_repo(workspace, self._config)
+        image_tag = await self._resolve_image(workspace)
 
         requested = timeout_seconds if timeout_seconds is not None else self._config.timeout_seconds
         timeout = max(
@@ -68,7 +66,7 @@ class ConfiguredSandboxRunner:
                 max_timeout_seconds=self._settings.sandbox_timeout_seconds,
             )
         except ImageNotFound:
-            image_tag = await self._builder.detect_and_build_for_repo(workspace, self._config)
+            image_tag = await self._resolve_image(workspace, force_rebuild=True)
             return await run_in_sandbox(
                 image_tag,
                 Path(workspace),
@@ -81,3 +79,15 @@ class ConfiguredSandboxRunner:
                 max_output_chars=self._settings.sandbox_max_output_chars,
                 max_timeout_seconds=self._settings.sandbox_timeout_seconds,
             )
+
+    async def _resolve_image(self, workspace: str, force_rebuild: bool = False) -> str:
+        """Use the repo-aware profile image when present, else build from the repo."""
+        cached_tag = self._config.cached_image_tag
+        if (
+            not force_rebuild
+            and cached_tag
+            and self._config.generation_mode == "auto_repo"
+            and self._config.manifest_hash
+        ):
+            return cached_tag
+        return await self._builder.detect_and_build_for_repo(workspace, self._config)

@@ -41,6 +41,13 @@ _PROJECT_COLUMN_UPGRADES = {
     "auto_remediate": "BOOLEAN NOT NULL DEFAULT TRUE",
 }
 
+_SANDBOX_PROFILE_COLUMN_UPGRADES = {
+    "generation_mode": "VARCHAR(24) NOT NULL DEFAULT 'auto_repo'",
+    "package_manager": "VARCHAR(32) NOT NULL DEFAULT 'pip'",
+    "manifest_files": "JSON NOT NULL DEFAULT '{}'",
+    "language_packages": "JSON NOT NULL DEFAULT '[]'",
+}
+
 _NOTIFICATION_COLUMN_UPGRADES = {
     "last_tested_at": "TIMESTAMP WITH TIME ZONE",
     "last_test_status": "VARCHAR(16)",
@@ -72,8 +79,32 @@ def ensure_schema_compatibility(connection: Connection) -> None:
     """
     _add_missing_columns(connection, "incidents", _INCIDENT_COLUMN_UPGRADES)
     _add_missing_columns(connection, "projects", _PROJECT_COLUMN_UPGRADES)
+    _add_missing_columns(connection, "sandbox_profiles", _SANDBOX_PROFILE_COLUMN_UPGRADES)
     _add_missing_columns(connection, "notification_integrations", _NOTIFICATION_COLUMN_UPGRADES)
     _ensure_project_sandbox_reference(connection)
+    _ensure_sandbox_profile_manifest_hash(connection)
+
+
+def _ensure_sandbox_profile_manifest_hash(connection: Connection) -> None:
+    """Rename/backfill ``manifest_hash`` for profiles created before repo-aware builds."""
+    inspector = inspect(connection)
+    if not inspector.has_table("sandbox_profiles"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("sandbox_profiles")}
+    if "manifest_hash" in columns:
+        return
+    if "config_hash" in columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE sandbox_profiles RENAME COLUMN config_hash TO manifest_hash"
+        )
+    else:
+        connection.exec_driver_sql(
+            "ALTER TABLE sandbox_profiles ADD COLUMN manifest_hash VARCHAR(64) NOT NULL DEFAULT ''"
+        )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_sandbox_profiles_manifest_hash "
+        "ON sandbox_profiles (manifest_hash)"
+    )
 
 
 def _ensure_project_sandbox_reference(connection: Connection) -> None:

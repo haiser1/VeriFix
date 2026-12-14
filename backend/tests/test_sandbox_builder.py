@@ -29,6 +29,7 @@ from app.sandbox.dockerfile_gen import (
     render_dockerfile,
 )
 from app.sandbox.executor import ConfiguredSandboxRunner
+from app.sandbox.project_dependencies import build_project_dependency_plan
 from app.sandbox.runner import SandboxResult, run_in_sandbox
 from app.schemas.sandbox import SandboxProfileCreate
 
@@ -38,6 +39,7 @@ class FakeImages:
         self.existing: set[str] = set()
         self.build_calls: list[dict[str, Any]] = []
         self.build_dockerfiles: list[str] = []
+        self.build_contexts: list[dict[str, bytes]] = []
         self.build_delay = build_delay
 
     def get(self, image: str) -> object:
@@ -49,7 +51,21 @@ class FakeImages:
         self.build_calls.append(kwargs)
         fileobj = kwargs["fileobj"]
         assert isinstance(fileobj, io.BytesIO)
-        self.build_dockerfiles.append(fileobj.read().decode("utf-8"))
+        if kwargs.get("custom_context"):
+            with tarfile.open(fileobj=fileobj, mode="r:") as archive:
+                dockerfile = archive.extractfile("Dockerfile")
+                assert dockerfile is not None
+                self.build_dockerfiles.append(dockerfile.read().decode("utf-8"))
+                context: dict[str, bytes] = {}
+                for member in archive.getmembers():
+                    if not member.isfile() or member.name == "Dockerfile":
+                        continue
+                    extracted = archive.extractfile(member)
+                    if extracted is not None:
+                        context[member.name] = extracted.read()
+                self.build_contexts.append(context)
+        else:
+            self.build_dockerfiles.append(fileobj.read().decode("utf-8"))
         tag = str(kwargs["tag"])
         self.existing.add(tag)
         if self.build_delay:
@@ -83,7 +99,11 @@ def _profile_payload(**overrides: Any) -> dict[str, Any]:
 
 def test_schema_rejects_unsupported_base_image_and_shell_injection() -> None:
     with pytest.raises(ValidationError):
-        SandboxProfileCreate(**_profile_payload(base_image="python:3.13-slim"))
+        SandboxProfileCreate(**_profile_payload(base_image="python:latest"))
+    with pytest.raises(ValidationError):
+        SandboxProfileCreate(**_profile_payload(base_image="evil.io/python:3.12-slim"))
+    with pytest.raises(ValidationError):
+        SandboxProfileCreate(**_profile_payload(base_image="python:3.12-slim; rm -rf /"))
     with pytest.raises(ValidationError):
         SandboxProfileCreate(**_profile_payload(system_packages=["git; rm -rf /workspace"]))
     with pytest.raises(ValidationError):
@@ -92,6 +112,17 @@ def test_schema_rejects_unsupported_base_image_and_shell_injection() -> None:
         SandboxProfileCreate(**_profile_payload(system_packages=["ok"] * 16))
     with pytest.raises(ValidationError):
         SandboxProfileCreate(**_profile_payload(memory_limit_mb=64))
+
+
+def test_schema_accepts_new_runtime_versions_from_the_regex_allowlist() -> None:
+    assert SandboxProfileCreate(**_profile_payload(base_image="python:3.13-slim")).base_image
+    assert SandboxProfileCreate(**_profile_payload(base_image="python:3.13.2-slim")).base_image
+    assert SandboxProfileCreate(
+        **_profile_payload(ecosystem="node", base_image="node:24-alpine")
+    ).base_image
+    assert SandboxProfileCreate(
+        **_profile_payload(ecosystem="go", base_image="golang:1.26-alpine")
+    ).base_image
 
 
 @pytest.mark.asyncio
@@ -237,7 +268,7 @@ async def test_project_resolver_returns_database_sandbox_and_auto_detect(
             default_test_command="python -m pytest -q",
             memory_limit_mb=1024,
             timeout_seconds=45,
-            config_hash="a" * 64,
+            manifest_hash="a" * 64,
             cached_image_tag="verifix-sbx-python:abcdef123456",
             build_status="ready",
         )
@@ -364,7 +395,15 @@ async def test_run_in_sandbox_enforces_offline_secret_free_execution(
     assert kwargs["nano_cpus"] == 1_000_000_000
     assert kwargs["cap_drop"] == ["ALL"]
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
-    assert kwargs["environment"] == {}
+    assert kwargs["environment"] == {
+        "CI": "true",
+        "ENV": "testing",
+        "FLASK_ENV": "testing",
+        "NODE_ENV": "test",
+        "TESTING": "1",
+        "SECRET_KEY": "verifix-sandbox-dummy-secret",
+        "DATABASE_URL": "sqlite:///:memory:",
+    }
     assert kwargs["pids_limit"] == 256
     assert kwargs["tmpfs"] == {"/tmp": "rw,size=64m,exec"}
     assert kwargs["labels"] == {"verifix.sandbox": "true"}
@@ -440,7 +479,7 @@ async def test_sandbox_api_presets_crud_and_background_build(
     profile = created.json()
     profile_id = profile["id"]
     assert profile["build_status"] == "pending"
-    assert profile["config_hash"] == compute_config_hash(
+    assert profile["manifest_hash"] == compute_config_hash(
         "python",
         "python:3.12-slim",
         ["libpq-dev"],
@@ -453,11 +492,11 @@ async def test_sandbox_api_presets_crud_and_background_build(
     )
     assert renamed.status_code == 200
     assert renamed.json()["name"] == "Renamed profile"
-    assert renamed.json()["config_hash"] == profile["config_hash"]
+    assert renamed.json()["manifest_hash"] == profile["manifest_hash"]
 
     invalid_update = await client.put(
         f"/api/v1/sandboxes/{profile_id}",
-        json={"base_image": "python:3.13-slim"},
+        json={"base_image": "python:latest"},
     )
     assert invalid_update.status_code == 422
 
@@ -469,7 +508,7 @@ async def test_sandbox_api_presets_crud_and_background_build(
     ready = await client.get(f"/api/v1/sandboxes/{profile_id}")
     assert ready.status_code == 200
     assert ready.json()["build_status"] == "ready"
-    assert ready.json()["cached_image_tag"] == image_tag_for("python", profile["config_hash"])
+    assert ready.json()["cached_image_tag"] == image_tag_for("python", profile["manifest_hash"])
     assert ready.json()["last_built_at"] is not None
 
     rebuilt = await client.put(
@@ -477,7 +516,7 @@ async def test_sandbox_api_presets_crud_and_background_build(
         json={"base_image": "python:3.11-slim"},
     )
     assert rebuilt.status_code == 200
-    assert rebuilt.json()["config_hash"] != profile["config_hash"]
+    assert rebuilt.json()["manifest_hash"] != profile["manifest_hash"]
     assert rebuilt.json()["build_status"] == "pending"
     assert rebuilt.json()["cached_image_tag"] is None
 
@@ -558,6 +597,165 @@ async def test_builder_force_rebuilds_existing_image() -> None:
     assert len(client.images.build_calls) == 2
 
 
+def test_python_requirements_plan_sanitizes_local_and_credential_lines(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text(
+        "Flask==3.0\nalembic>=1.13\n-e .\n"
+        "--extra-index-url https://user:pass@example.invalid/simple\n",
+        encoding="utf-8",
+    )
+
+    plan = build_project_dependency_plan(repo, "python")
+
+    assert plan is not None
+    assert plan.install_user == "root"
+    assert plan.workdir == "/opt/project"
+    assert plan.install_commands == (
+        "/opt/venv/bin/pip install --no-cache-dir "
+        "-r /opt/project/verifix-requirements.txt",
+    )
+    requirements = plan.files["verifix-requirements.txt"].decode("utf-8")
+    assert "Flask==3.0" in requirements
+    assert "alembic>=1.13" in requirements
+    assert "-e ." not in requirements
+    assert "user:pass" not in requirements
+
+
+def test_python_editable_requirements_fall_back_to_pyproject(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("-e .\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "orders"\ndependencies = ["Flask>=3.0"]\n',
+        encoding="utf-8",
+    )
+
+    plan = build_project_dependency_plan(repo, "python")
+
+    assert plan is not None
+    requirements = plan.files["verifix-requirements.txt"].decode("utf-8")
+    assert "Flask>=3.0" in requirements
+    assert plan.install_commands[0].endswith("verifix-requirements.txt")
+
+
+def test_python_pyproject_plan_includes_dev_dependencies(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        """[project]
+name = "orders"
+dependencies = ["Flask>=3.0", "alembic>=1.13"]
+
+[dependency-groups]
+dev = ["pytest>=8.2"]
+""",
+        encoding="utf-8",
+    )
+
+    plan = build_project_dependency_plan(repo, "python")
+
+    assert plan is not None
+    requirements = plan.files["verifix-requirements.txt"].decode("utf-8")
+    assert "Flask>=3.0" in requirements
+    assert "alembic>=1.13" in requirements
+    assert "pytest>=8.2" in requirements
+
+
+def test_node_plan_uses_lockfile_and_installs_project_dependencies(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        '{"name": "web", "packageManager": "pnpm@9.0.0"}\n',
+        encoding="utf-8",
+    )
+    (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+    plan = build_project_dependency_plan(repo, "node")
+
+    assert plan is not None
+    assert set(plan.files) == {"package.json", "pnpm-lock.yaml"}
+    assert plan.install_commands == (
+        "npm install -g pnpm@9.0.0 && pnpm install --frozen-lockfile",
+        "chown -R verifix:verifix /workspace",
+    )
+
+
+def test_go_plan_downloads_modules_offline(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+    (repo / "go.sum").write_text("", encoding="utf-8")
+
+    plan = build_project_dependency_plan(repo, "go")
+
+    assert plan is not None
+    assert set(plan.files) == {"go.mod", "go.sum"}
+    assert plan.install_commands == ("go mod download all",)
+    assert plan.install_user == "verifix"
+
+
+@pytest.mark.asyncio
+async def test_builder_installs_project_dependencies_for_auto_detected_repo(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("Flask==3.0\nalembic>=1.13\n", encoding="utf-8")
+    client = FakeDockerClient()
+    builder = SandboxImageBuilder(client=client)
+
+    tag = await builder.detect_and_build_for_repo(
+        repo,
+        ResolvedSandboxConfig(auto_detect=True),
+    )
+
+    assert tag.startswith("verifix-sbx-python:")
+    dockerfile = client.images.build_dockerfiles[0]
+    assert "pip install --no-cache-dir -r /opt/project/verifix-requirements.txt" in dockerfile
+    assert client.images.build_contexts[0]["verifix-requirements.txt"] == (
+        b"Flask==3.0\nalembic>=1.13\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_builder_layers_project_dependencies_on_cached_profile(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+    (repo / "package-lock.json").write_text(
+        '{"name": "web", "lockfileVersion": 3}\n',
+        encoding="utf-8",
+    )
+    cached_tag = "verifix-sbx-node:cachedprofile"
+    client = FakeDockerClient()
+    client.images.existing.add(cached_tag)
+    builder = SandboxImageBuilder(client=client)
+
+    tag = await builder.detect_and_build_for_repo(
+        repo,
+        ResolvedSandboxConfig(
+            ecosystem="node",
+            base_image="node:20-alpine",
+            cached_image_tag=cached_tag,
+            auto_detect=False,
+            source="database",
+        ),
+    )
+
+    assert tag.startswith("verifix-sbx-node:")
+    dockerfile = client.images.build_dockerfiles[0]
+    assert dockerfile.startswith(f"FROM {cached_tag}")
+    assert "RUN npm ci --no-audit --no-fund" in dockerfile
+    assert client.images.build_contexts[0]["package-lock.json"].startswith(b'{"name": "web"')
+
+
 class _RecordingBuilder:
     def __init__(self, image_tag: str) -> None:
         self.image_tag = image_tag
@@ -634,7 +832,7 @@ async def test_configured_sandbox_runner_builds_and_executes_profile(
 
 
 @pytest.mark.asyncio
-async def test_configured_sandbox_runner_rebuilds_missing_cached_image(
+async def test_configured_sandbox_runner_rebuilds_image_missing_at_execution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -645,7 +843,7 @@ async def test_configured_sandbox_runner_rebuilds_missing_cached_image(
     async def fake_run(image_tag: str, *args: Any, **kwargs: Any) -> SandboxResult:
         image_tags.append(image_tag)
         if len(image_tags) == 1:
-            raise ImageNotFound("cached image was pruned")
+            raise ImageNotFound("project image was pruned")
         return SandboxResult(0, "ok", "", False, 0.1, "fake")
 
     monkeypatch.setattr("app.sandbox.executor.run_in_sandbox", fake_run)
@@ -664,9 +862,9 @@ async def test_configured_sandbox_runner_rebuilds_missing_cached_image(
     runner.close()
 
     assert result.exit_code == 0
-    assert builder.calls == 1
+    assert builder.calls == 2
     assert image_tags == [
-        "verifix-sbx-python:oldtag000000",
+        "verifix-sbx-python:abcdef123456",
         "verifix-sbx-python:abcdef123456",
     ]
 
@@ -683,7 +881,7 @@ async def test_reconcile_marks_stuck_sandbox_builds_failed(
             system_packages=[],
             language_packages=["pytest"],
             default_test_command="python -m pytest -q",
-            config_hash="a" * 64,
+            manifest_hash="a" * 64,
             build_status="building",
         )
         session.add(profile)

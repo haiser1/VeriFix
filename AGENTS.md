@@ -60,23 +60,49 @@ stop for human approval at each phase gate.
    via `repo_url` and `service_name`, per-domain `.env` fallback, `GET` hint-only
    responses without `decrypt_secret`, and mask-preserving `PUT`/`PATCH` updates.
 9. **Configurable sandbox profiles.** Resolve sandbox settings only through
-   `ResolvedProjectConfig.sandbox` (`config.sandbox`): `profile_id`, `ecosystem`,
-   `base_image`, package lists, `default_test_command`, resource limits,
-   `cached_image_tag`, `auto_detect`, and `source`. A linked
+   `ResolvedProjectConfig.sandbox` (`config.sandbox`): `profile_id`,
+   `generation_mode`, `ecosystem`, `base_image`, `package_manager`, package
+   lists, `manifest_files`, `manifest_hash`, `default_test_command`, resource
+   limits, `cached_image_tag`, `auto_detect`, and `source`. A linked
    `SandboxProfile` takes precedence (`source = "database"`); an unlinked
    project sets `auto_detect = True` (`source = "auto_detect"`).
    - Reproducer and Verifier agent code MUST execute tests with
-     `app.sandbox.runner.run_in_sandbox()` rather than a host shell. Pass the
-     database-backed `cached_image_tag` when present; otherwise call
-     `SandboxImageBuilder.detect_and_build_for_repo(repo_dir, config.sandbox)`
-     to resolve the default ecosystem image.
-   - Build configured images only through `SandboxImageBuilder.build()` so
-     cache checks and per-`config_hash` locks are preserved. Never invoke
-     `docker build` directly from agents, API routes, or tools.
+     `app.sandbox.runner.run_in_sandbox()` rather than a host shell. Resolve
+     images through
+     `SandboxImageBuilder.detect_and_build_for_repo(repo_dir, config.sandbox)`.
+     A database-backed `cached_image_tag` is the toolchain base; repository
+     manifests and lockfiles are layered on top and cached by dependency
+     fingerprint.
+   - Build configured and project images only through
+     `SandboxImageBuilder.build()` so cache checks and per-hash locks are
+     preserved. Never invoke `docker build` directly from agents, API routes,
+     or tools.
    - Sandbox execution MUST remain offline (`network_mode="none"`), non-root
      (`user="verifix"`), secret-free (`environment={}`), resource-limited, and
-     ephemeral with guaranteed `container.remove(force=True)`. Never pass
-     GitHub, LLM, Sentry, database, or encryption values into a sandbox.
+     ephemeral with guaranteed `container.remove(force=True)`. Dependency
+     installation happens only during image build, never during execution.
+     Never pass GitHub, LLM, Sentry, database, or encryption values into a
+     sandbox.
+10. **Repo-aware sandbox provisioning.** Creating a `Project` from a GitHub
+    `repo_url` MUST auto-provision an `auto_repo` `SandboxProfile` through
+    `app.sandbox.repo_analyzer.GitHubRepoAnalyzer` (GitHub REST tree and
+    contents, no full clone). Runtime versions, the package manager, and native
+    OS packages are resolved from the repository's manifests and version files.
+    Base images MUST match the per-ecosystem regex allowlist in
+    `app.sandbox.ecosystems.BASE_IMAGE_PATTERNS`; a dynamic tag that does not
+    exist falls back once to `STABLE_BASE_IMAGES`.
+    - `SandboxImageBuilder.build_from_profile()` owns profile image builds,
+      the tag-not-found fallback, the deterministic per-project image tag
+      (`verifix-sbx-<project-slug>:<hash>`), and the mandatory
+      `managed_by=verifix` image labels.
+    - `SandboxImageBuilder.ensure_project_sandbox_ready()` MUST run before a
+      remediation starts so a changed manifest rebuilds the image first.
+    - `SandboxImageBuilder.remove_image_if_unused()` and
+      `cleanup_stale_images()` MUST only remove images labelled
+      `managed_by=verifix` that no profile references, and MUST tolerate
+      `ImageNotFound` and `APIError` (for example a running container).
+    - Sandbox containers receive only `app.sandbox.runner.SAFE_RUNTIME_ENV`;
+      the GitHub token stays on the host-side HTTP client.
 
 ## Phase gate
 

@@ -60,7 +60,7 @@ CASES = (
     CASES,
 )
 def test_ecosystem_reproduction_fails_then_passes(
-    sandbox_runner: SandboxRunner,
+    ecosystem_runners: dict[str, SandboxRunner],
     tmp_path: Path,
     fixture: str,
     override: str | None,
@@ -76,6 +76,7 @@ def test_ecosystem_reproduction_fails_then_passes(
     profile = detect_project_runtime(repo, override)
     assert profile.test_runner == runner
 
+    sandbox_runner = ecosystem_runners[fixture]
     failed = sandbox_runner.run(
         repo,
         profile.verify_command,
