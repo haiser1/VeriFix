@@ -236,8 +236,10 @@ class RemediationService:
         config: ResolvedProjectConfig | None = None
         try:
             async with self._session_factory() as session:
-                config = await resolve_project_config(session, incident.repo_url, self._settings)
+                # Build the repo-aware image first so the resolved config below
+                # carries the freshly built tag instead of a stale one.
                 await self._ensure_sandbox_image(session, incident.repo_url)
+                config = await resolve_project_config(session, incident.repo_url, self._settings)
             logger.info(
                 "remediation.config_resolved",
                 extra={
@@ -351,7 +353,7 @@ class RemediationService:
         if project is None:
             return
         profile = project.sandbox_profile
-        if profile is None or profile.generation_mode != "auto_repo":
+        if profile is None or not profile.is_repo_detected:
             return
         builder = SandboxImageBuilder()
         try:
