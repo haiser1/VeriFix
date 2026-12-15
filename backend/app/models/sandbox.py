@@ -49,3 +49,8 @@ class SandboxProfile(Base):
     )
 
     projects: Mapped[list[Project]] = relationship("Project", back_populates="sandbox_profile")
+
+    @property
+    def is_repo_detected(self) -> bool:
+        """True when this profile was generated from a repository's manifests."""
+        return self.generation_mode == "auto_repo" and bool(self.manifest_files)

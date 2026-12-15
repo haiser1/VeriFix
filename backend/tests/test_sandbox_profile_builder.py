@@ -381,6 +381,86 @@ async def test_project_creation_auto_provisions_repo_aware_profile(
 
 
 @pytest.mark.asyncio
+async def test_project_update_refreshes_repo_aware_profile(
+    client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing a project re-detects the repo and rebuilds the sandbox profile."""
+    from app.sandbox.repo_analyzer import RepoAnalysis
+
+    analyses = {
+        "acme/orders": RepoAnalysis(
+            ecosystem="python",
+            base_image="python:3.13-slim",
+            package_manager="pip",
+            system_packages=("libpq-dev",),
+            language_packages=("pytest",),
+            manifest_files=dict(MANIFESTS),
+            manifest_hash=compute_manifest_hash(
+                "python",
+                "python:3.13-slim",
+                "pip",
+                ["libpq-dev"],
+                dict(MANIFESTS),
+            ),
+            default_test_command="pytest",
+            project_slug="acme/orders",
+        ),
+        "acme/billing": RepoAnalysis(
+            ecosystem="node",
+            base_image="node:22-alpine",
+            package_manager="npm",
+            system_packages=(),
+            language_packages=("vitest",),
+            manifest_files={"package.json": '{"name": "billing"}'},
+            manifest_hash=compute_manifest_hash(
+                "node",
+                "node:22-alpine",
+                "npm",
+                [],
+                {"package.json": '{"name": "billing"}'},
+            ),
+            default_test_command="npm test",
+            project_slug="acme/billing",
+        ),
+    }
+
+    async def _fake_analyze(
+        self: Any, repo_url: str, ref: str = "HEAD"
+    ) -> RepoAnalysis:
+        return analyses[repo_url.removeprefix("https://github.com/")]
+
+    monkeypatch.setattr(
+        "app.sandbox.repo_analyzer.GitHubRepoAnalyzer.analyze",
+        _fake_analyze,
+    )
+
+    created = await client.post(
+        "/api/v1/projects",
+        json={"name": "Orders", "repo_url": "https://github.com/acme/orders.git"},
+    )
+    assert created.status_code == 201
+    profile_id = created.json()["sandbox_profile_id"]
+    assert profile_id is not None
+
+    updated = await client.put(
+        f"/api/v1/projects/{created.json()['id']}",
+        json={"repo_url": "https://github.com/acme/billing.git"},
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["sandbox_profile_id"] == profile_id
+
+    profiles = await client.get("/api/v1/sandboxes")
+    profile = next(item for item in profiles.json() if item["id"] == profile_id)
+    assert profile["name"] == "acme-billing"
+    assert profile["ecosystem"] == "node"
+    assert profile["base_image"] == "node:22-alpine"
+    assert profile["manifest_files"] == {"package.json": '{"name": "billing"}'}
+    assert profile["build_status"] == "pending"
+
+
+@pytest.mark.asyncio
 async def test_project_creation_still_succeeds_when_auto_provisioning_fails(
     client: Any,
     monkeypatch: pytest.MonkeyPatch,

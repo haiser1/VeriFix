@@ -51,10 +51,14 @@ async def ensure_auto_sandbox_profile(
     config: ResolvedProjectConfig,
     ref: str = "HEAD",
 ) -> SandboxProfile:
-    """Ensure the project has a current auto-repo sandbox profile."""
+    """Ensure the project has a current auto-repo sandbox profile for its repo."""
     analysis = await analyze_project_repo(project, config, ref)
-    profile = project.sandbox_profile
-    if profile is None or profile.generation_mode != "auto_repo":
+    profile = (
+        await db.get(SandboxProfile, project.sandbox_profile_id)
+        if project.sandbox_profile_id is not None
+        else None
+    )
+    if profile is None or not profile.is_repo_detected:
         profile = profile_from_analysis(analysis)
         db.add(profile)
         await db.flush()
@@ -63,8 +67,9 @@ async def ensure_auto_sandbox_profile(
         await db.refresh(project)
         return profile
 
-    if analysis.manifest_hash != profile.manifest_hash:
-        profile.name = analysis.project_slug.replace("/", "-")
+    slug = analysis.project_slug.replace("/", "-")
+    if analysis.manifest_hash != profile.manifest_hash or slug != profile.name:
+        profile.name = slug
         profile.ecosystem = analysis.ecosystem
         profile.base_image = analysis.base_image
         profile.package_manager = analysis.package_manager
@@ -74,5 +79,9 @@ async def ensure_auto_sandbox_profile(
         profile.default_test_command = analysis.default_test_command
         profile.manifest_hash = analysis.manifest_hash
         profile.build_status = "pending"
+        profile.build_error = None
+        # The cached image was built from the previous repo's manifests; drop it
+        # so no stale image is used until the new one is built.
+        profile.cached_image_tag = None
         await db.commit()
     return profile

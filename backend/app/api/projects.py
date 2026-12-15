@@ -129,7 +129,7 @@ async def _auto_provision_sandbox(
             session, repo_url=record.repo_url, settings=settings
         )
         await ensure_auto_sandbox_profile(session, record, config)
-    except Exception as exc:  # noqa: BLE001 - provisioning must not block project creation
+    except Exception as exc:  # noqa: BLE001 - provisioning must not block the request
         logger.warning(
             "project.sandbox_auto_provision_failed",
             extra={
@@ -160,6 +160,7 @@ async def get_project(
 async def update_project(
     project_id: UUID,
     payload: ProjectUpdate,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ProjectRead:
     record = await session.get(Project, project_id)
@@ -188,8 +189,28 @@ async def update_project(
         else None,
     )
 
+    current_profile = (
+        await session.get(SandboxProfile, record.sandbox_profile_id)
+        if record.sandbox_profile_id is not None
+        else None
+    )
+    requested_profile_id = (
+        payload.sandbox_profile_id
+        if "sandbox_profile_id" in payload.model_fields_set
+        else record.sandbox_profile_id
+    )
+
     for field in payload.model_fields_set:
         setattr(record, field, getattr(payload, field))
+
+    if requested_profile_id is not None:
+        record.sandbox_profile_id = requested_profile_id
+    elif current_profile is not None and current_profile.is_repo_detected:
+        # "Auto-detect from repository" keeps the auto-detected profile so it
+        # can be refreshed against the repo.
+        record.sandbox_profile_id = current_profile.id
+    else:
+        record.sandbox_profile_id = None
 
     try:
         await session.commit()
@@ -200,6 +221,17 @@ async def update_project(
             detail="A project with this repo_url or service_name already exists",
         ) from exc
     await session.refresh(record)
+
+    linked_profile = (
+        await session.get(SandboxProfile, record.sandbox_profile_id)
+        if record.sandbox_profile_id is not None
+        else None
+    )
+    if linked_profile is None or linked_profile.is_repo_detected:
+        # Same mechanism as create: detect the repository, read its manifests,
+        # and keep the sandbox profile in step with the repo.
+        await _auto_provision_sandbox(record, request, session)
+        await session.refresh(record)
     return ProjectRead.model_validate(record)
 
 

@@ -334,11 +334,11 @@ class SandboxImageBuilder:
     ) -> str | None:
         """Refresh and build the project's auto-repo profile when manifests changed."""
         profile = getattr(project, "sandbox_profile", None)
-        if profile is None or profile.generation_mode != "auto_repo":
+        if profile is None or not profile.is_repo_detected:
             return profile.cached_image_tag if profile is not None else None
         analysis = await self._analyze_project(db, project, ref, settings)
         slug = analysis.project_slug.replace("/", "-")
-        if analysis.manifest_hash != profile.manifest_hash:
+        if analysis.manifest_hash != profile.manifest_hash or slug != profile.name:
             profile.name = slug
             profile.ecosystem = analysis.ecosystem
             profile.base_image = analysis.base_image
@@ -349,6 +349,8 @@ class SandboxImageBuilder:
             profile.default_test_command = analysis.default_test_command
             profile.manifest_hash = analysis.manifest_hash
             profile.build_status = "pending"
+            profile.build_error = None
+            profile.cached_image_tag = None
             await db.commit()
         if profile.build_status != "ready" or not profile.cached_image_tag:
             return await self.build_from_profile(db, profile, analysis.project_slug)
