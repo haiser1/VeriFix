@@ -3,6 +3,7 @@
 import { FolderGit2, Loader2 } from "lucide-react";
 import Link from "next/link";
 
+import { ProjectSwitcher } from "@/components/ProjectSwitcher";
 import { GITHUB_LOGIN_URL, useAuthState } from "./auth";
 
 interface AuthCtaProps {
@@ -27,15 +28,18 @@ export function AuthCta({ className }: AuthCtaProps) {
     );
   }
 
-  if (auth === "signed-in" || auth === "needs-workspace") {
-    const href = auth === "signed-in" ? "/projects" : "/onboarding";
+  if (auth === "signed-in") {
+    return <ProjectSwitcher triggerClassName={className ?? ""} />;
+  }
+
+  if (auth === "needs-workspace") {
     return (
       <Link
-        href={href}
+        href="/onboarding"
         className={`inline-flex items-center gap-2 rounded-xl border border-cyan-400/40 bg-cyan-400/10 px-5 py-3 text-sm font-medium text-cyan-100 transition hover:bg-cyan-400/20 ${className ?? ""}`}
       >
         <FolderGit2 className="h-4 w-4" />
-        {auth === "signed-in" ? "Open Projects" : "Continue setup"}
+        Continue setup
       </Link>
     );
   }

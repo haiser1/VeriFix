@@ -9,6 +9,7 @@ import {
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
+import { ProjectSwitcher } from "@/components/ProjectSwitcher";
 import { IntegrationManager } from "@/components/manage/IntegrationManager";
 import { ProjectManager } from "@/components/manage/ProjectManager";
 import { SandboxManager } from "@/components/manage/SandboxManager";
@@ -51,7 +52,11 @@ export default function ManagePage() {
     <div className="min-h-screen bg-[#060a11]">
       <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-[#060a11]/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
+          <Link
+            href="/projects"
+            aria-label="VeriFix projects overview"
+            className="flex items-center gap-3 transition hover:opacity-90"
+          >
             <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
               <ShieldCheck className="h-5 w-5" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
@@ -69,15 +74,9 @@ export default function ManagePage() {
                 Projects, integration spokes, and sandbox images.
               </p>
             </div>
-          </div>
+          </Link>
           <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href="/projects"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
-            >
-              <FolderGit2 className="h-3 w-3" />
-              Projects
-            </Link>
+            <ProjectSwitcher />
           </div>
         </div>
       </header>

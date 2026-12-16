@@ -174,6 +174,22 @@ export function ProjectManager() {
   }, [load]);
 
   useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("new") !== "1") return;
+    setEditing(null);
+    setForm(EMPTY_FORM);
+    setFormOpen(true);
+    setError(null);
+    url.searchParams.delete("new");
+    const query = url.searchParams.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${query ? `?${query}` : ""}`,
+    );
+  }, []);
+
+  useEffect(() => {
     if (!formOpen) {
       setGithubRepos([]);
       setSentryProjects([]);

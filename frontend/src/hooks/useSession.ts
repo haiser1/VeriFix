@@ -46,7 +46,7 @@ export function useSession(): SessionState {
 
   const signOut = useCallback(async () => {
     await verifixApi.logout();
-    window.location.assign("/login");
+    window.location.assign("/");
   }, []);
 
   return { user, loading, switchWorkspace, signOut };
