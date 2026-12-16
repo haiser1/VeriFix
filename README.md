@@ -455,8 +455,10 @@ npm install
 npm run dev
 ```
 
-The dashboard runs at `http://localhost:3000` and calls the backend at
-`http://localhost:8000` by default. Override the API origin when needed:
+The public landing page runs at `http://localhost:3000` and the incident
+command center at `http://localhost:3000/dashboard`. The frontend calls the
+backend at `http://localhost:8000` by default. Override the API origin when
+needed:
 
 ```bash
 NEXT_PUBLIC_VERIFIX_API_URL=https://verifix.example.com npm run dev

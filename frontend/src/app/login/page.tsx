@@ -8,7 +8,7 @@ import { API_BASE, verifixApi } from "@/lib/api";
 
 function LoginPanel() {
   const params = useSearchParams();
-  const next = params.get("next") ?? "/";
+  const next = params.get("next") ?? "/dashboard";
   const [checking, setChecking] = useState(true);
   const [signedIn, setSignedIn] = useState(false);
 
