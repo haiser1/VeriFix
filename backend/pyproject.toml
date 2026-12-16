@@ -15,6 +15,7 @@ dependencies = [
     "tenacity>=8.5",
     "docker>=7.0",
     "cryptography>=42.0",
+    "pyjwt>=2.8",
     "langgraph>=0.2",
     "langgraph-checkpoint-postgres>=2.0",
     "psycopg[binary]>=3.2",

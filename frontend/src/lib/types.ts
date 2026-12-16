@@ -307,3 +307,37 @@ export interface SandboxPreset {
   memory_limit_mb: number;
   timeout_seconds: number;
 }
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  plan_tier: string;
+  role: string;
+}
+
+export interface SessionUser {
+  id: string;
+  github_user_id: number;
+  github_username: string;
+  email: string | null;
+  avatar_url: string | null;
+  created_at: string;
+  active_workspace_id: string;
+  workspaces: WorkspaceSummary[];
+}
+
+export interface GitHubRepository {
+  id: number;
+  full_name: string;
+  default_branch: string;
+  private: boolean;
+  html_url: string;
+}
+
+export interface SentryProject {
+  id: string;
+  slug: string;
+  name: string;
+  platform: string;
+}

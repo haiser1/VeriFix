@@ -14,6 +14,8 @@ from fastapi import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_tenant
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import Incident, RemediationEvent, RemediationRun
 from app.schemas import (
@@ -28,16 +30,26 @@ from app.schemas import (
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
+
 
 @router.get("", response_model=IncidentListResponse)
 async def list_incidents(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> IncidentListResponse:
-    total = await session.scalar(select(func.count()).select_from(Incident))
+    scope = scope_to_workspace(Incident.workspace_id, tenant)
+    total = await session.scalar(
+        select(func.count()).select_from(Incident).where(scope)
+    )
     result = await session.execute(
-        select(Incident).order_by(Incident.last_seen_at.desc()).limit(limit).offset(offset)
+        select(Incident)
+        .where(scope)
+        .order_by(Incident.last_seen_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
     incidents = [IncidentRead.model_validate(item) for item in result.scalars()]
     return IncidentListResponse(items=incidents, total=int(total or 0))
@@ -47,8 +59,9 @@ async def list_incidents(
 async def get_incident(
     incident_id: str,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> IncidentRead:
-    incident = await _incident_or_404(session, incident_id)
+    incident = await _incident_or_404(session, incident_id, tenant)
     return IncidentRead.model_validate(incident)
 
 
@@ -56,9 +69,10 @@ async def get_incident(
 async def list_remediation_runs(
     incident_id: str,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> RemediationRunListResponse:
-    await _incident_or_404(session, incident_id)
+    await _incident_or_404(session, incident_id, tenant)
     total = await session.scalar(
         select(func.count())
         .select_from(RemediationRun)
@@ -80,10 +94,11 @@ async def list_remediation_runs(
 async def get_incident_trace(
     incident_id: str,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     run_id: Annotated[str | None, Query(max_length=32)] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 500,
 ) -> IncidentTraceResponse:
-    await _incident_or_404(session, incident_id)
+    await _incident_or_404(session, incident_id, tenant)
     selected_run_id = run_id
     if selected_run_id is None:
         selected_run_id = await session.scalar(
@@ -124,8 +139,9 @@ async def start_remediation(
     request: Request,
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> RemediationStartResponse:
-    await _incident_or_404(session, incident_id)
+    await _incident_or_404(session, incident_id, tenant)
     return await _queue_remediation(incident_id, request, background_tasks)
 
 
@@ -139,8 +155,9 @@ async def retry_remediation(
     request: Request,
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> RemediationStartResponse:
-    await _incident_or_404(session, incident_id)
+    await _incident_or_404(session, incident_id, tenant)
     return await _queue_remediation(incident_id, request, background_tasks)
 
 
@@ -170,8 +187,17 @@ async def _queue_remediation(
     )
 
 
-async def _incident_or_404(session: AsyncSession, incident_id: str) -> Incident:
-    incident = await session.get(Incident, incident_id)
+async def _incident_or_404(
+    session: AsyncSession,
+    incident_id: str,
+    tenant: TenantContext,
+) -> Incident:
+    incident = await session.scalar(
+        select(Incident).where(
+            Incident.incident_id == incident_id,
+            scope_to_workspace(Incident.workspace_id, tenant),
+        )
+    )
     if incident is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

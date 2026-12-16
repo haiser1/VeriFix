@@ -17,13 +17,15 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.core.auth import get_current_tenant
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import SessionFactory
 from app.models import Incident, RemediationEvent, RemediationRun
 from app.orchestrator.events import incident_channel
@@ -33,6 +35,8 @@ from app.schemas import RemediationEventRead, RemediationRunRead
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/incidents", tags=["stream"])
+
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
 
 _POLL_SECONDS = 0.75
 _HEARTBEAT_SECONDS = 15.0
@@ -49,6 +53,8 @@ async def stream_incident_trace(
     run_id: str | None = Query(default=None, max_length=32),
     last_event_id: str | None = Query(default=None, max_length=64),
     last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
+    *,
+    tenant: TenantDep,
 ) -> StreamingResponse:
     """Stream persisted then live trace events as SSE.
 
@@ -62,7 +68,7 @@ async def stream_incident_trace(
             detail="Incident storage is not initialized",
         )
 
-    selected_run = await _resolve_run(factory, incident_id, run_id)
+    selected_run = await _resolve_run(factory, incident_id, run_id, tenant)
     cursor = last_event_id_header or last_event_id
     redis = getattr(request.app.state, "redis", None)
     return StreamingResponse(
@@ -83,18 +89,31 @@ async def stream_incident_trace(
 
 
 async def _resolve_run(
-    factory: SessionFactory, incident_id: str, run_id: str | None
+    factory: SessionFactory,
+    incident_id: str,
+    run_id: str | None,
+    tenant: TenantContext,
 ) -> RemediationRun:
     async with factory() as session:
-        incident = await session.get(Incident, incident_id)
+        incident = await session.scalar(
+            select(Incident).where(
+                Incident.incident_id == incident_id,
+                scope_to_workspace(Incident.workspace_id, tenant),
+            )
+        )
         if incident is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Incident not found",
             )
         if run_id is not None:
-            run = await session.get(RemediationRun, run_id)
-            if run is None or run.incident_id != incident_id:
+            run = await session.scalar(
+                select(RemediationRun).where(
+                    RemediationRun.run_id == run_id,
+                    RemediationRun.incident_id == incident_id,
+                )
+            )
+            if run is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Remediation run not found",

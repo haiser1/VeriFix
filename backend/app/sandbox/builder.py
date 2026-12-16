@@ -368,7 +368,10 @@ class SandboxImageBuilder:
         from app.sandbox.repo_analyzer import GitHubRepoAnalyzer
 
         config = await resolve_project_config(
-            db, repo_url=project.repo_url, settings=settings
+            db,
+            repo_url=project.repo_url,
+            settings=settings,
+            workspace_id=getattr(project, "workspace_id", None),
         )
         analyzer = GitHubRepoAnalyzer(config)
         try:

@@ -87,12 +87,12 @@
 ## Phase 5: Hardening, Public Deployment & Submission (Days 22–25 | Dec 28–31)
 **Goal:** Production polish, fault-tolerance verification, live deployment, and Devpost submission.
 
-- [ ] **5.1 Edge-Case & Fault-Tolerance Testing:** Verify graceful escalation for:
+- [x] **5.1 Edge-Case & Fault-Tolerance Testing:** Verify graceful escalation for:
   - Unreproducible bugs (`needs_human_repro`).
   - Stagnant patches (2x identical `stderr` hash triggers early exit).
   - Simulated LLM rate-limit / timeout (exponential backoff recovery).
 - [ ] **5.2 Public Cloud Deployment:** Deploy stack to a VPS/VM with Docker socket access; verify public HTTPS URL works cleanly for external judges.
-- [ ] **5.3 Documentation & Disclosures:** Finalize `README.md` (architecture diagram, local & live judge testing instructions) and `DISCLOSURES.md` (all open-source packages, APIs, and LLMs).
+- [x] **5.3 Documentation & Disclosures:** Finalize `README.md` (architecture diagram, local & live judge testing instructions) and `DISCLOSURES.md` (all open-source packages, APIs, and LLMs).
 - [ ] **5.4 Demo Video & Devpost Submission:** Record a tight 3–4 minute technical walkthrough showing architecture, guardrails, live bug simulation, self-healing retry, and PR creation. Submit at least 6 hours before the Dec 31 deadline.
 
 ---

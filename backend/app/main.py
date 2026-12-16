@@ -14,10 +14,13 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 
 from app.api import (
+    auth,
     demo,
     hitl,
     incidents,
     integrations,
+    integrations_github,
+    integrations_sentry,
     projects,
     sandboxes,
     stream,
@@ -130,6 +133,9 @@ def create_app(
     app.include_router(sandboxes.router, prefix="/api/v1")
     app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
+    app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(integrations_github.router, prefix="/api/v1")
+    app.include_router(integrations_sentry.router, prefix="/api/v1")
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(

@@ -305,7 +305,7 @@ async def test_project_resolver_returns_database_sandbox_and_auto_detect(
     async with session_factory() as session:
         loaded = await session.get(Project, linked_id)
         assert loaded is not None
-        direct = resolve_project_record(loaded, settings)
+        direct = await resolve_project_record(loaded, settings)
         assert direct.sandbox.source == "database"
         assert direct.sandbox.profile_id == profile.id
 

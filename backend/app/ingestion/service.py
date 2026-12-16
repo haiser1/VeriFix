@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.config_resolver import ResolvedProjectConfig
+from app.core.tenancy import ensure_system_tenant
 from app.ingestion.deduplicator import Deduplicator, compute_fingerprint
 from app.ingestion.parsers import PayloadParseError, parse_payload
 from app.ingestion.scrubber import scrub_json
@@ -31,8 +32,22 @@ class IngestOutcome:
     occurrence_count: int
 
 
-async def _find_by_fingerprint(session: AsyncSession, fingerprint: str) -> Incident | None:
-    result = await session.execute(select(Incident).where(Incident.fingerprint == fingerprint))
+async def _find_by_fingerprint(
+    session: AsyncSession,
+    fingerprint: str,
+    workspace_id: UUID | None,
+) -> Incident | None:
+    """Find the incident with this fingerprint inside the caller's workspace.
+
+    The fingerprint is unique per workspace, not globally: two tenants can
+    report the same bug and must not share one incident.
+    """
+    result = await session.execute(
+        select(Incident).where(
+            Incident.fingerprint == fingerprint,
+            Incident.workspace_id == workspace_id,
+        )
+    )
     return result.scalar_one_or_none()
 
 
@@ -84,6 +99,7 @@ def _build_incident(
     scrubbed_payload: dict[str, Any],
     settings: Settings,
     project_config: ResolvedProjectConfig | None = None,
+    workspace_id: UUID | None = None,
 ) -> Incident:
     repo_url = (
         project_config.repo_url
@@ -93,8 +109,11 @@ def _build_incident(
     service_name = draft.service_name
     if service_name in ("", "unknown") and project_config is not None:
         service_name = project_config.service_name or service_name
+    if workspace_id is None and project_config is not None:
+        workspace_id = project_config.workspace_id
     return Incident(
         incident_id=uuid4().hex,
+        workspace_id=workspace_id,
         fingerprint=fingerprint,
         source=draft.source,
         service_name=(service_name or "unknown")[:128],
@@ -131,7 +150,15 @@ async def process_ingest(
         draft.frames,
         fallback=draft.culprit,
     )
-    dedup = Deduplicator(redis, settings.dedup_ttl_seconds)
+    workspace_id = project_config.workspace_id if project_config is not None else None
+    if workspace_id is None:
+        _, workspace = await ensure_system_tenant(session)
+        workspace_id = workspace.id
+    dedup = Deduplicator(
+        redis,
+        settings.dedup_ttl_seconds,
+        workspace_id=str(workspace_id) if workspace_id is not None else None,
+    )
 
     try:
         acquired = await dedup.acquire(fingerprint)
@@ -159,25 +186,27 @@ async def process_ingest(
         # Another request may still hold the "pending" lock while inserting.
         for _ in range(5):
             await asyncio.sleep(0.05)
-            existing = await _find_by_fingerprint(session, fingerprint)
+            existing = await _find_by_fingerprint(session, fingerprint, workspace_id)
             if existing is not None:
                 outcome = await _duplicate_outcome(session, dedup, existing, fingerprint)
                 if outcome is not None:
                     return outcome
 
-    existing = await _find_by_fingerprint(session, fingerprint)
+    existing = await _find_by_fingerprint(session, fingerprint, workspace_id)
     if existing is not None:
         outcome = await _duplicate_outcome(session, dedup, existing, fingerprint)
         if outcome is not None:
             return outcome
 
-    incident = _build_incident(draft, fingerprint, scrubbed, settings, project_config)
+    incident = _build_incident(
+        draft, fingerprint, scrubbed, settings, project_config, workspace_id
+    )
     session.add(incident)
     try:
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        existing = await _find_by_fingerprint(session, fingerprint)
+        existing = await _find_by_fingerprint(session, fingerprint, workspace_id)
         if existing is None:
             raise
         outcome = await _duplicate_outcome(session, dedup, existing, fingerprint)

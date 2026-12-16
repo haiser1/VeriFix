@@ -6,7 +6,7 @@ AI Hackathon. This file records every third-party library, SDK, API, Docker
 image, and foundation model used by the project, as required by the hackathon
 compliance rules.
 
-_Last updated: Configurable sandbox profiles and offline runner (December 2026)._
+_Last updated: Multi-tenant auth, 1-click connectors, and Phase 5 hardening (December 2026)._
 
 ## Python packages (backend + demo target service)
 
@@ -23,6 +23,7 @@ _Last updated: Configurable sandbox profiles and offline runner (December 2026).
 | tenacity | >=8.5 | Exponential-backoff retries | Apache-2.0 | https://github.com/jd/tenacity |
 | docker | >=7.0 | Docker Engine SDK for ephemeral sandboxes | Apache-2.0 | https://github.com/docker/docker-py |
 | cryptography | >=42.0 | Fernet encryption for project integration secrets | Apache-2.0 OR BSD-3-Clause | https://github.com/pyca/cryptography |
+| pyjwt | >=2.8 | HS256 session JWT for the multi-tenant sign-in cookie | MIT | https://github.com/jpadilla/pyjwt |
 | sentry-sdk | >=3.0 | Optional Sentry error and log reporting in the demo target service | MIT | https://github.com/getsentry/sentry-python |
 | langgraph | >=0.2 | Cyclic multi-agent state machine and checkpointing | MIT | https://github.com/langchain-ai/langgraph |
 | langgraph-checkpoint-postgres | >=2.0 | Durable LangGraph checkpoints in PostgreSQL | MIT | https://github.com/langchain-ai/langgraph |
@@ -99,6 +100,20 @@ ok/error status; the webhook URL remains encrypted.
   environment or a per-project token stored Fernet-encrypted in PostgreSQL. Raw
   tokens are never logged or returned by the API; responses only contain masked
   values.
+- **GitHub App** (`https://api.github.com/app/installations/<id>` and
+  `.../access_tokens`) is used for the 1-click connector. The App's RSA private
+  key signs a short-lived RS256 App JWT; the backend exchanges it for a
+  per-installation access token that is cached in Redis. The GitHub OAuth2
+  endpoint (`https://github.com/login/oauth/access_token`) signs a user in and
+  mints the HttpOnly session cookie that scopes every request to one
+  workspace. Both are opt-in and only used when the corresponding settings are
+  configured.
+- **Sentry Public Integration** (`https://sentry.io/api/0/sentry-app-installations/`)
+  is used for the 1-click observability connector. The install callback
+  exchanges its code for an access/refresh token pair, both stored
+  Fernet-encrypted; the pair is refreshed automatically before the access
+  token expires. Inbound hooks are verified with the HMAC-SHA256
+  `Sentry-Hook-Signature` against the client secret.
 - **Observability enrichment APIs** are read-only, bounded HTTP calls to a
   user-configured Sentry-compatible or OTLP-compatible endpoint. Responses are
   scrubbed again before they can reach an LLM. The endpoint and bearer token are

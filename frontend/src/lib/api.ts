@@ -1,6 +1,7 @@
 import type {
   DemoScenario,
   DemoSimulationResponse,
+  GitHubRepository,
   HitlDecisionResponse,
   Incident,
   IncidentListResponse,
@@ -17,6 +18,8 @@ import type {
   SandboxPreset,
   SandboxProfile,
   SandboxProfilePayload,
+  SentryProject,
+  SessionUser,
 } from "./types";
 
 export const API_BASE = (
@@ -33,6 +36,18 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The session lives in the HttpOnly `verifix_session` cookie. The signed token
+ * carries the user and the active workspace, so no credential header and no
+ * `X-Workspace-ID` header are sent from the browser.
+ */
+function redirectToLogin(): void {
+  if (typeof window === "undefined") return;
+  if (window.location.pathname.startsWith("/login")) return;
+  const next = `${window.location.pathname}${window.location.search}`;
+  window.location.assign(`/login?next=${encodeURIComponent(next)}`);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -40,6 +55,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       "Content-Type": "application/json",
       ...init?.headers,
     },
+    credentials: "include",
     cache: "no-store",
   });
 
@@ -63,6 +79,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the HTTP fallback when the body is not JSON.
     }
+    if (response.status === 401) {
+      redirectToLogin();
+    }
     throw new ApiError(detail, response.status);
   }
 
@@ -73,6 +92,41 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const verifixApi = {
+  me(): Promise<SessionUser> {
+    return request("/api/v1/auth/me");
+  },
+
+  logout(): Promise<{ status: string }> {
+    return request("/api/v1/auth/logout", { method: "POST" });
+  },
+
+  activateWorkspace(workspaceId: string): Promise<{ status: string }> {
+    return request(
+      `/api/v1/auth/workspaces/${encodeURIComponent(workspaceId)}/activate`,
+      { method: "POST" },
+    );
+  },
+
+  githubInstallUrl(): Promise<{ install_url: string }> {
+    return request("/api/v1/integrations/github/install-url");
+  },
+
+  sentryInstallUrl(): Promise<{ install_url: string }> {
+    return request("/api/v1/integrations/sentry/install-url");
+  },
+
+  githubRepositories(integrationId: string): Promise<GitHubRepository[]> {
+    return request(
+      `/api/v1/integrations/github/${encodeURIComponent(integrationId)}/repositories`,
+    );
+  },
+
+  sentryProjects(integrationId: string): Promise<SentryProject[]> {
+    return request(
+      `/api/v1/integrations/sentry/${encodeURIComponent(integrationId)}/projects`,
+    );
+  },
+
   listIncidents(limit = 100): Promise<IncidentListResponse> {
     return request(`/api/v1/incidents?limit=${limit}`);
   },

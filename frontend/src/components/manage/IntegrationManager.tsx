@@ -285,6 +285,22 @@ export function IntegrationManager() {
 
   const activeCategory = CATEGORIES.find((entry) => entry.id === category)!;
 
+  const connect = async (kind: "github" | "sentry") => {
+    setBusy(`connect:${kind}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const { install_url } =
+        kind === "github"
+          ? await verifixApi.githubInstallUrl()
+          : await verifixApi.sentryInstallUrl();
+      window.location.assign(install_url);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
+      setBusy(null);
+    }
+  };
+
   return (
     <section className="rounded-2xl border border-slate-800/80 bg-slate-950/60">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-3">
@@ -294,10 +310,38 @@ export function IntegrationManager() {
             Credentials are encrypted at rest and returned only as hints.
           </p>
         </div>
-        <button type="button" onClick={openCreate} className={primaryButtonClass}>
-          <Plus className="h-3.5 w-3.5" />
-          New integration
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void connect("github")}
+            disabled={busy !== null}
+            className={secondaryButtonClass}
+          >
+            {busy === "connect:github" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <GitBranch className="h-3.5 w-3.5" />
+            )}
+            Connect GitHub
+          </button>
+          <button
+            type="button"
+            onClick={() => void connect("sentry")}
+            disabled={busy !== null}
+            className={secondaryButtonClass}
+          >
+            {busy === "connect:sentry" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            Connect Sentry
+          </button>
+          <button type="button" onClick={openCreate} className={primaryButtonClass}>
+            <Plus className="h-3.5 w-3.5" />
+            New integration
+          </button>
+        </div>
       </div>
 
       <div className="grid gap-1 border-b border-slate-800/80 bg-slate-900/30 p-2 sm:grid-cols-4">

@@ -17,18 +17,22 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.config import Settings
 from app.core.config_resolver import (
     ConfigResolutionError,
     ResolvedProjectConfig,
     resolve_project_config,
+    resolve_project_record,
 )
 from app.core.logging_config import request_log_fields, safe_error, safe_repo_slug
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
+from app.models import ObservabilityIntegration, Project
 from app.schemas import IngestResponse
 
 logger = logging.getLogger(__name__)
@@ -77,6 +81,115 @@ def _payload_keys(payload: dict[str, Any]) -> list[str]:
     return sorted(str(key)[:100] for key in payload)[:20]
 
 
+def _extract_installation_uuid(payload: dict[str, Any]) -> str | None:
+    """Read the Sentry Public Integration installation uuid from the payload."""
+    installation = payload.get("installation")
+    if isinstance(installation, dict):
+        uuid_value = installation.get("uuid")
+        if isinstance(uuid_value, str) and uuid_value.strip():
+            return uuid_value.strip()
+    return None
+
+
+def _extract_sentry_project_slug(payload: dict[str, Any]) -> str | None:
+    """Read the Sentry project slug from the payload."""
+    data = payload.get("data")
+    if isinstance(data, dict):
+        issue = data.get("issue")
+        if isinstance(issue, dict):
+            project = issue.get("project")
+            if isinstance(project, dict):
+                slug = project.get("slug")
+                if isinstance(slug, str) and slug.strip():
+                    return slug.strip()
+    return None
+
+
+def verify_sentry_app_signature(
+    raw_body: bytes,
+    provided_signature: str,
+    client_secret: str,
+) -> bool:
+    """Verify the Sentry-Hook-Signature HMAC-SHA256 of a Public Integration hook."""
+    if not client_secret or not provided_signature:
+        return False
+    signature = provided_signature.removeprefix("sha256=").strip()
+    expected = hmac.new(client_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature.lower(), expected.lower())
+
+
+async def _resolve_tenant_project(
+    session: AsyncSession,
+    payload: dict[str, Any],
+    raw_body: bytes,
+    provided_signature: str,
+    settings: Settings,
+) -> tuple[Project | None, str | None]:
+    """Route a Public Integration payload to the tenant that installed Sentry.
+
+    Returns the matched project and the resolved service name. ``(None, None)``
+    means the payload is not a Public Integration payload and the legacy manual
+    path must handle it.
+    """
+    installation_uuid = _extract_installation_uuid(payload)
+    if not installation_uuid:
+        return None, None
+
+    if not verify_sentry_app_signature(
+        raw_body,
+        provided_signature,
+        settings.sentry_client_secret,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Sentry webhook signature",
+        )
+
+    integration = await session.scalar(
+        select(ObservabilityIntegration).where(
+            ObservabilityIntegration.installation_uuid == installation_uuid
+        )
+    )
+    if integration is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Unknown Sentry installation",
+        )
+
+    project_slug = _extract_sentry_project_slug(payload)
+    project: Project | None = None
+    if project_slug:
+        project = await session.scalar(
+            select(Project)
+            .where(
+                Project.workspace_id == integration.workspace_id,
+                Project.sentry_project_slug == project_slug,
+                Project.is_active.is_(True),
+            )
+            .options(
+                selectinload(Project.vcs_integration),
+                selectinload(Project.observability_integration),
+                selectinload(Project.llm_integration),
+                selectinload(Project.notification_integration),
+                selectinload(Project.sandbox_profile),
+            )
+        )
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No project is linked to this Sentry installation",
+        )
+    if (
+        project.observability_integration_id is not None
+        and project.observability_integration_id != integration.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No project is linked to this Sentry installation",
+        )
+    return project, project.service_name
+
+
 def verify_webhook_secret(
     provided_api_key: str,
     config: ResolvedProjectConfig,
@@ -102,6 +215,12 @@ def verify_webhook_secret(
 
 @router.post(
     "/ingest",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=IngestResponse,
+    responses={200: {"model": IngestResponse}},
+)
+@router.post(
+    "/sentry",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=IngestResponse,
     responses={200: {"model": IngestResponse}},
@@ -134,27 +253,6 @@ async def ingest_webhook(
     }
     logger.info("webhook.received", extra={"event": "webhook.received", **webhook_fields})
 
-    try:
-        project_config = await resolve_project_config(
-            session,
-            repo_url=resolved_repo,
-            settings=settings,
-            service_name=resolved_service,
-        )
-    except ConfigResolutionError as exc:
-        logger.warning(
-            "webhook.config_resolution_failed",
-            extra={
-                "event": "webhook.config_resolution_failed",
-                **webhook_fields,
-                "error": safe_error(exc),
-            },
-        )
-        raise HTTPException(
-            status_code=422,
-            detail=str(exc),
-        ) from exc
-
     raw_body = await request.body()
     provided_key = request.headers.get("x-api-key", "")
     provided_sig = (
@@ -163,6 +261,60 @@ async def ingest_webhook(
         or request.headers.get("x-hub-signature-256")
         or ""
     )
+
+    project, tenant_service = await _resolve_tenant_project(
+        session,
+        payload,
+        raw_body,
+        provided_sig,
+        settings,
+    )
+    if project is not None:
+        resolved_repo = project.repo_url
+        resolved_service = tenant_service or resolved_service
+        try:
+            project_config = await resolve_project_record(
+                project,
+                settings,
+                db=session,
+                redis=request.app.state.redis,
+            )
+        except ConfigResolutionError as exc:
+            logger.warning(
+                "webhook.config_resolution_failed",
+                extra={
+                    "event": "webhook.config_resolution_failed",
+                    **webhook_fields,
+                    "error": safe_error(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+    else:
+        try:
+            project_config = await resolve_project_config(
+                session,
+                repo_url=resolved_repo,
+                settings=settings,
+                service_name=resolved_service,
+                redis=request.app.state.redis,
+            )
+        except ConfigResolutionError as exc:
+            logger.warning(
+                "webhook.config_resolution_failed",
+                extra={
+                    "event": "webhook.config_resolution_failed",
+                    **webhook_fields,
+                    "error": safe_error(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+
     if not verify_webhook_secret(
         provided_key,
         project_config,

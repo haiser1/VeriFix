@@ -14,6 +14,8 @@ from sqlalchemy.orm import selectinload
 from app.config import Settings, get_settings
 from app.core.repo import RepoUrlError, normalize_repo_slug
 from app.core.security import SecretDecryptionError, decrypt_secret
+from app.integrations.github_app import GitHubAppError, GitHubAppService
+from app.integrations.sentry_app import SentryAppError, get_valid_sentry_token
 from app.models import (
     LlmIntegration,
     NotificationIntegration,
@@ -36,6 +38,8 @@ class ResolvedVcsConfig(BaseModel):
     provider: str = "github"
     api_url: str = "https://api.github.com"
     token: str | None = None
+    auth_mode: str = "manual_pat"
+    installation_id: int | None = None
 
 
 class ResolvedObservabilityConfig(BaseModel):
@@ -48,6 +52,8 @@ class ResolvedObservabilityConfig(BaseModel):
     project_slug: str | None = None
     api_token: str | None = None
     webhook_secret: str | None = None
+    auth_mode: str = "manual_token"
+    installation_uuid: str | None = None
 
 
 class ResolvedLlmConfig(BaseModel):
@@ -95,6 +101,7 @@ class ResolvedProjectConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     project_id: UUID | None = None
+    workspace_id: UUID | None = None
     repo_url: str = ""
     default_branch: str = "main"
     service_name: str | None = None
@@ -214,6 +221,8 @@ def _resolve_vcs(
             provider=record.provider or "github",
             api_url=record.api_url or settings.github_api_url or "https://api.github.com",
             token=_decrypt("vcs.token", record.encrypted_token),
+            auth_mode=record.auth_mode or "manual_pat",
+            installation_id=record.installation_id,
         )
     env_token = _secret(settings.github_token)
     sources["vcs"] = "env" if env_token else "none"
@@ -242,6 +251,8 @@ def _resolve_observability(
             webhook_secret=_decrypt(
                 "observability.webhook_secret", record.encrypted_webhook_secret
             ),
+            auth_mode=record.auth_mode or "manual_token",
+            installation_uuid=record.installation_uuid,
         )
     env_token = _secret(settings.observability_token)
     env_api_url = settings.observability_api_url or None
@@ -257,6 +268,79 @@ def _resolve_observability(
         project_slug=project_slug or settings.observability_project_slug or None,
         api_token=env_token,
         webhook_secret=env_webhook,
+    )
+
+
+async def _resolve_vcs_with_tokens(
+    record: VcsIntegration | None,
+    settings: Settings,
+    sources: dict[str, ConfigSource],
+    redis: Any | None = None,
+) -> ResolvedVcsConfig:
+    """Resolve the VCS domain, minting a GitHub App token when the mode needs one."""
+    if record is None:
+        return _resolve_vcs(None, settings, sources)
+
+    sources["vcs"] = "database"
+    token: str | None = None
+    if record.auth_mode == "github_app" and record.installation_id is not None:
+        service = GitHubAppService(settings=settings, redis_client=redis)
+        try:
+            token = await service.get_installation_token(record.installation_id)
+        except GitHubAppError as exc:
+            raise ConfigResolutionError(f"vcs.token: {exc}") from exc
+        finally:
+            await service.aclose()
+    else:
+        token = _decrypt("vcs.token", record.encrypted_token)
+
+    return ResolvedVcsConfig(
+        provider=record.provider or "github",
+        api_url=record.api_url or settings.github_api_url or "https://api.github.com",
+        token=token,
+        auth_mode=record.auth_mode or "manual_pat",
+        installation_id=record.installation_id,
+    )
+
+
+async def _resolve_observability_with_tokens(
+    record: ObservabilityIntegration | None,
+    project_slug: str | None,
+    settings: Settings,
+    sources: dict[str, ConfigSource],
+    db: AsyncSession | None = None,
+) -> ResolvedObservabilityConfig:
+    """Resolve the observability domain, refreshing the Sentry token when needed."""
+    if record is None:
+        return _resolve_observability(None, project_slug, settings, sources)
+
+    sources["observability"] = "database"
+    api_token: str | None = None
+    if record.auth_mode == "sentry_app":
+        if db is None:
+            raise ConfigResolutionError(
+                "observability.api_token: a database session is required "
+                "to refresh the Sentry token"
+            )
+        try:
+            api_token = await get_valid_sentry_token(db, record)
+        except SentryAppError as exc:
+            raise ConfigResolutionError(f"observability.api_token: {exc}") from exc
+    else:
+        api_token = _decrypt("observability.api_token", record.encrypted_api_token)
+
+    return ResolvedObservabilityConfig(
+        provider=record.provider or "sentry",
+        api_url=record.api_url or None,
+        logs_url=record.logs_url or None,
+        org_slug=record.org_slug or None,
+        project_slug=project_slug or settings.observability_project_slug or None,
+        api_token=api_token,
+        webhook_secret=_decrypt(
+            "observability.webhook_secret", record.encrypted_webhook_secret
+        ),
+        auth_mode=record.auth_mode or "manual_token",
+        installation_uuid=record.installation_uuid,
     )
 
 
@@ -337,15 +421,19 @@ def _resolve_sandbox(record: SandboxProfile | None) -> ResolvedSandboxConfig:
     )
 
 
-def resolve_project_record(
+async def resolve_project_record(
     project: Project,
     settings: Settings | None = None,
+    *,
+    db: AsyncSession | None = None,
+    redis: Any | None = None,
 ) -> ResolvedProjectConfig:
     """Resolve one loaded Project hub record, filling unset spokes from .env."""
     effective = settings or get_settings()
     sources: dict[str, ConfigSource] = {"project": "database"}
     return ResolvedProjectConfig(
         project_id=project.id,
+        workspace_id=project.workspace_id,
         repo_url=project.repo_url or effective.default_repo_url,
         default_branch=project.default_branch or effective.github_pr_base_branch or "main",
         service_name=project.service_name,
@@ -355,12 +443,15 @@ def resolve_project_record(
         else effective.pr_confidence_threshold,
         test_command_override=project.test_command_override,
         auto_remediate=project.auto_remediate,
-        vcs=_resolve_vcs(project.vcs_integration, effective, sources),
-        observability=_resolve_observability(
+        vcs=await _resolve_vcs_with_tokens(
+            project.vcs_integration, effective, sources, redis
+        ),
+        observability=await _resolve_observability_with_tokens(
             project.observability_integration,
             project.observability_project_slug,
             effective,
             sources,
+            db,
         ),
         llm=_resolve_llm(project.llm_integration, effective, sources),
         notification=_resolve_notification(project.notification_integration, effective, sources),
@@ -403,6 +494,8 @@ async def resolve_project_config(
     settings: Settings | None = None,
     *,
     service_name: str | None = None,
+    workspace_id: UUID | None = None,
+    redis: Any | None = None,
 ) -> ResolvedProjectConfig:
     """Load an active Project hub and resolve all 4 integration domains."""
     effective = settings or get_settings()
@@ -417,6 +510,8 @@ async def resolve_project_config(
             selectinload(Project.sandbox_profile),
         )
     )
+    if workspace_id is not None:
+        base_stmt = base_stmt.where(Project.workspace_id == workspace_id)
 
     project: Project | None = None
     normalized_repo: str | None = None
@@ -446,4 +541,4 @@ async def resolve_project_config(
             service_name=service_name,
         )
 
-    return resolve_project_record(project, effective)
+    return await resolve_project_record(project, effective, db=db, redis=redis)

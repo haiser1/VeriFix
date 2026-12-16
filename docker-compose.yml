@@ -65,6 +65,20 @@ services:
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-4096}
       AGENT_MAX_TOOL_CHARS: ${AGENT_MAX_TOOL_CHARS:-12000}
       ENABLE_DEMO_ENDPOINTS: ${ENABLE_DEMO_ENDPOINTS:-true}
+      # Multi-tenant sign-in and the 1-click connectors.
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-10080}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      BACKEND_PUBLIC_URL: ${BACKEND_PUBLIC_URL:-}
+      SESSION_COOKIE_SAMESITE: ${SESSION_COOKIE_SAMESITE:-lax}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      SENTRY_APP_SLUG: ${SENTRY_APP_SLUG:-}
+      SENTRY_CLIENT_ID: ${SENTRY_CLIENT_ID:-}
+      SENTRY_CLIENT_SECRET: ${SENTRY_CLIENT_SECRET:-}
     ports:
       - "8000:8000"
     volumes:
@@ -87,6 +101,20 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_VERIFIX_API_URL: ${NEXT_PUBLIC_VERIFIX_API_URL:-http://localhost:8000}
+    environment:
+      NEXT_PUBLIC_VERIFIX_API_URL: ${NEXT_PUBLIC_VERIFIX_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
     restart: unless-stopped
 
   demo-target-service:

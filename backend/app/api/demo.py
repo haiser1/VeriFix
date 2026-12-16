@@ -10,7 +10,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_tenant
 from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
@@ -18,6 +20,8 @@ from app.models import Project
 from app.schemas import DemoSimulationRequest, DemoSimulationResponse
 
 router = APIRouter(prefix="/demo", tags=["demo"])
+
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
 
 Scenario = Literal["promo", "fx", "inventory"]
 
@@ -32,6 +36,7 @@ async def simulate_demo_incident(
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     body: DemoSimulationRequest,
+    tenant: TenantDep,
 ) -> DemoSimulationResponse:
     settings = request.app.state.settings
     if not settings.enable_demo_endpoints:
@@ -52,7 +57,10 @@ async def simulate_demo_incident(
     if not repo_url and not service_name:
         project = await session.scalar(
             select(Project)
-            .where(Project.is_active.is_(True))
+            .where(
+                Project.is_active.is_(True),
+                scope_to_workspace(Project.workspace_id, tenant),
+            )
             .order_by(Project.created_at.desc())
             .limit(1)
         )
@@ -66,6 +74,7 @@ async def simulate_demo_incident(
             repo_url,
             settings,
             service_name=service_name,
+            workspace_id=tenant.workspace_id,
         )
     except ConfigResolutionError as exc:
         raise HTTPException(

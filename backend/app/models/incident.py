@@ -1,23 +1,22 @@
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
+from app.models.tenant import TenantScopedMixin
+from app.models.tenant import utcnow as utcnow
 
 
-def utcnow() -> datetime:
-    return datetime.now(UTC)
-
-
-class Incident(Base):
+class Incident(TenantScopedMixin, Base):
     """Clean, deduplicated incident record persisted before any LLM access."""
 
     __tablename__ = "incidents"
+    __table_args__ = (UniqueConstraint("workspace_id", "fingerprint"),)
 
     incident_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     source: Mapped[str] = mapped_column(String(16))
     service_name: Mapped[str] = mapped_column(String(128), default="unknown")
     environment: Mapped[str] = mapped_column(String(32), default="unknown")

@@ -5,6 +5,58 @@ VeriFix. Read `project_context_for_ai_coding_agents.md` and
 `25_day_implementation_plan.md` before changing code. Work phase by phase and
 stop for human approval at each phase gate.
 
+## Mandatory multi-tenant rules (Phase 1 through Phase 4)
+
+1. **Tenant ownership.** `Project`, `Incident`, `VcsIntegration`,
+   `ObservabilityIntegration`, `LlmIntegration`, `NotificationIntegration`, and
+   the remediation tables use `TenantScopedMixin` (`workspace_id NOT NULL`,
+   CASCADE FK to `workspaces.id`). `SandboxProfile.workspace_id` stays nullable:
+   `NULL` means a global preset. Do not add tenant columns to users,
+   workspaces, memberships, checkpoints, or `alembic_version`.
+2. **Request scoping.** Endpoints MUST resolve the caller through
+   `get_current_tenant` / `get_current_workspace` (or `get_current_user` for
+   account routes). Missing/invalid sessions return 401; requests naming a
+   workspace the user is not a member of return 403. Every query and mutation
+   for a tenant-owned table MUST filter by the active workspace. Single-tenant
+   mode falls back to the system default workspace and must never leak another
+   workspace's rows. Global sandbox presets are readable by every workspace but
+   only mutable by their owning workspace.
+3. **Authentication and connectors.** Session JWTs are HS256 signed with
+   `JWT_SECRET_KEY` and carried in the HttpOnly `verifix_session` cookie. The
+   token carries the identity and the active tenant as signed claims (`sub` =
+   user id, `workspace_id`); the active workspace comes from that claim, and
+   `X-Workspace-ID` is only an override that is still validated against
+   `workspace_members`. Switching workspace reissues the cookie through
+   `POST /api/v1/auth/workspaces/{id}/activate`. GitHub OAuth state and install
+   state live in Redis with short TTLs; the OAuth state is also bound to the
+   browser with a double-submit cookie, and the GitHub App install state is
+   bound to the user who minted it. GitHub App installation tokens are minted
+   from an RS256 App JWT, cached in Redis, and never persisted in plaintext.
+   Sentry Public Integration access/refresh tokens MUST be stored only as
+   Fernet ciphertext, refreshed before expiry under a per-integration lock, and
+   never returned by GET endpoints. An installation already linked to another
+   workspace MUST NOT be moved. Preserve manual `manual_pat` / `manual_token`
+   modes as fallbacks.
+4. **Public webhook routing.** Sentry Public Integration webhooks (`installation.uuid`)
+   MUST verify the HMAC-SHA256 signature against `settings.sentry_client_secret`
+   in constant time, resolve the installation to its workspace, then require an
+   active `Project` in that workspace matching the payload's Sentry project
+   slug. Unknown installs, mismatched signatures, and unlinked projects fail
+   closed (404/401). Do not fall back to the first active project for a tenant
+   payload; legacy unauthenticated payloads keep the existing manual path.
+5. **Schema migrations.** `ensure_schema_compatibility` must remain idempotent:
+   create tenant tables, add `workspace_id` columns, backfill legacy rows into
+   the default system workspace, add integration indexes, and (on PostgreSQL)
+   enforce NOT NULL + FKs. SQLite compatibility uses `VARCHAR(32)` for added
+   UUID columns so UUID text is not coerced. Pre-existing orphan rows are handed
+   over to the first signed-in workspace by `_claim_orphan_rows`.
+6. **Required multi-tenant coverage.** Changes to auth, connectors, webhooks,
+   tenant scoping, or migrations require tests in
+   `backend/tests/test_multi_tenant_oauth.py` (or adjacent tenant tests) for
+   schema/backfill, login callback/cookie, tampered-token 401, non-member 403,
+   workspace activation, GitHub App JWT/cache/install callback, Sentry
+   exchange/refresh/webhook routing, and global sandbox read-only visibility.
+
 ## Mandatory hybrid integration rules (Phase 3 and Phase 4)
 
 1. **Single resolution path.** Every agent, background job, or tool that needs
@@ -45,12 +97,15 @@ stop for human approval at each phase gate.
    return `*_hint` only; `PUT`/`PATCH` updates where `is_masked_or_empty(val)`
    is `True` must retain the existing ciphertext and hint rather than overwrite
    them. Decryption failures fail closed.
-6. **Webhook verification.** Resolve the project first (from `X-Verifix-Repo`,
-   `X-Verifix-Service`, `repo_url` / `service_name` query parameters, payload
-   service identifiers, or the first active project) and verify `X-API-Key` or
-   HMAC-SHA256 signatures (`Sentry-Hook-Signature`, `X-Verifix-Signature`,
-   `X-Hub-Signature-256`) against `config.observability.webhook_secret` in
-   constant time. Do not verify against `settings.webhook_api_key` directly.
+6. **Webhook verification.** For Sentry Public Integration payloads, authenticate
+   and route by `installation.uuid` and project slug per the multi-tenant rules
+   above. For legacy payloads, resolve the project first (from
+   `X-Verifix-Repo`, `X-Verifix-Service`, `repo_url` / `service_name` query
+   parameters, payload service identifiers, or the first active project) and
+   verify `X-API-Key` or HMAC-SHA256 signatures (`Sentry-Hook-Signature`,
+   `X-Verifix-Signature`, `X-Hub-Signature-256`) against
+   `config.observability.webhook_secret` in constant time. Do not verify
+   against `settings.webhook_api_key` directly.
 7. **Schema changes.** Adding or changing an integration field requires updates
    to the relevant spoke/hub model in `app/models/integrations.py`,
    `ResolvedProjectConfig`, the resolver, API schemas, `.env.example`,

@@ -59,15 +59,24 @@ def compute_fingerprint(
 
 
 class Deduplicator:
-    """Small typed wrapper around Redis SETNX semantics."""
+    """Small typed wrapper around Redis SETNX semantics.
 
-    def __init__(self, redis_client: Any, ttl_seconds: int) -> None:
+    The key is namespaced by workspace so one tenant's event never resolves to
+    another tenant's incident.
+    """
+
+    def __init__(
+        self,
+        redis_client: Any,
+        ttl_seconds: int,
+        workspace_id: str | None = None,
+    ) -> None:
         self._redis = redis_client
         self._ttl = ttl_seconds
+        self._workspace_id = workspace_id or "default"
 
-    @staticmethod
-    def key(fingerprint: str) -> str:
-        return f"{_KEY_PREFIX}{fingerprint}"
+    def key(self, fingerprint: str) -> str:
+        return f"{_KEY_PREFIX}{self._workspace_id}:{fingerprint}"
 
     async def acquire(self, fingerprint: str) -> bool:
         """Return True when this event won the dedup window lock."""

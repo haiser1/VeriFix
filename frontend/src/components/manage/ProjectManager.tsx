@@ -13,6 +13,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { verifixApi } from "@/lib/api";
 import type {
+  GitHubRepository,
   LlmIntegration,
   NotificationIntegration,
   ObservabilityIntegration,
@@ -20,6 +21,7 @@ import type {
   ProjectPayload,
   ProjectResolvedStatus,
   SandboxProfile,
+  SentryProject,
   VcsIntegration,
 } from "@/lib/types";
 import {
@@ -136,6 +138,8 @@ export function ProjectManager() {
   const [form, setForm] = useState<ProjectFormState>(EMPTY_FORM);
   const [resolvedId, setResolvedId] = useState<string | null>(null);
   const [resolved, setResolved] = useState<ProjectResolvedStatus | null>(null);
+  const [githubRepos, setGithubRepos] = useState<GitHubRepository[]>([]);
+  const [sentryProjects, setSentryProjects] = useState<SentryProject[]>([]);
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -166,6 +170,45 @@ export function ProjectManager() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!formOpen) {
+      setGithubRepos([]);
+      setSentryProjects([]);
+      return;
+    }
+    let cancelled = false;
+    const vcsId = form.vcs_integration_id;
+    const obsId = form.observability_integration_id;
+    if (!vcsId && !obsId) {
+      setGithubRepos([]);
+      setSentryProjects([]);
+      return;
+    }
+    if (vcsId) {
+      verifixApi
+        .githubRepositories(vcsId)
+        .then((repos) => {
+          if (!cancelled) setGithubRepos(repos);
+        })
+        .catch(() => {
+          if (!cancelled) setGithubRepos([]);
+        });
+    }
+    if (obsId) {
+      verifixApi
+        .sentryProjects(obsId)
+        .then((items) => {
+          if (!cancelled) setSentryProjects(items);
+        })
+        .catch(() => {
+          if (!cancelled) setSentryProjects([]);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [formOpen, form.vcs_integration_id, form.observability_integration_id]);
 
   const openCreate = () => {
     setEditing(null);
@@ -322,6 +365,33 @@ export function ProjectManager() {
                   className={inputClass}
                 />
               </Field>
+              {githubRepos.length > 0 ? (
+                <Field label="Repositories" hint="From the linked GitHub App install.">
+                  <select
+                    value={form.repo_url}
+                    onChange={(event) => {
+                      const repo = githubRepos.find(
+                        (item) => item.html_url === event.target.value,
+                      );
+                      update("repo_url", event.target.value);
+                      if (repo) {
+                        update("default_branch", repo.default_branch);
+                        if (!form.name) {
+                          update("name", repo.full_name.split("/").pop() ?? "");
+                        }
+                      }
+                    }}
+                    className={inputClass}
+                  >
+                    <option value="">Select a repository…</option>
+                    {githubRepos.map((repo) => (
+                      <option key={repo.id} value={repo.html_url}>
+                        {repo.full_name} ({repo.default_branch})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ) : null}
               <Field label="Default branch">
                 <input
                   value={form.default_branch}
@@ -348,6 +418,24 @@ export function ProjectManager() {
                   className={inputClass}
                 />
               </Field>
+              {sentryProjects.length > 0 ? (
+                <Field label="Sentry projects" hint="From the linked Sentry install.">
+                  <select
+                    value={form.observability_project_slug}
+                    onChange={(event) =>
+                      update("observability_project_slug", event.target.value)
+                    }
+                    className={inputClass}
+                  >
+                    <option value="">Select a Sentry project…</option>
+                    {sentryProjects.map((project) => (
+                      <option key={project.id} value={project.slug}>
+                        {project.name} ({project.slug})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ) : null}
               <Field label="Branch prefix">
                 <input
                   value={form.branch_prefix}
