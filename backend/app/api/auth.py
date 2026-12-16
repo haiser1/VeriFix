@@ -270,7 +270,7 @@ async def github_callback(
     await _claim_orphan_rows(session, workspace)
 
     response = RedirectResponse(
-        url=f"{settings.frontend_url.rstrip('/')}/",
+        url=f"{settings.frontend_url.rstrip('/')}/dashboard",
         status_code=status.HTTP_302_FOUND,
     )
     set_session_cookie(

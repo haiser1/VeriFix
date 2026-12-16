@@ -245,7 +245,7 @@ async def test_github_login_sets_state_and_callback_creates_tenant(
         "/api/v1/auth/github/callback", params={"code": "abc", "state": state}
     )
     assert callback.status_code == 302
-    assert callback.headers["location"].endswith("/")
+    assert callback.headers["location"].endswith("/dashboard")
     assert "verifix_session" in client.cookies
     set_cookie = callback.headers.get("set-cookie", "")
     assert "HttpOnly" in set_cookie

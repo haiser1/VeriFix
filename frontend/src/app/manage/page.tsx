@@ -72,7 +72,7 @@ export default function ManagePage() {
             </div>
           </div>
           <Link
-            href="/"
+            href="/dashboard"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
           >
             <ArrowLeft className="h-3 w-3" />
