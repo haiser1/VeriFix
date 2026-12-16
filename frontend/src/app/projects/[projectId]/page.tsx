@@ -4,7 +4,6 @@ import {
   Activity,
   AlertCircle,
   CheckCircle2,
-  FolderGit2,
   Loader2,
   Settings,
   ShieldCheck,
@@ -23,8 +22,8 @@ import { HitlPanel } from "@/components/HitlPanel";
 import { IncidentHeader } from "@/components/IncidentHeader";
 import { IncidentList } from "@/components/IncidentList";
 import { SummaryPanel } from "@/components/SummaryPanel";
+import { ProjectSwitcher } from "@/components/ProjectSwitcher";
 import { TraceConsole } from "@/components/TraceConsole";
-import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useIncidentStream } from "@/hooks/useIncidentStream";
 import { ApiError, verifixApi } from "@/lib/api";
 import type {
@@ -392,7 +391,11 @@ export default function ProjectCommandCenterPage() {
     <div className="min-h-screen bg-[#060a11]">
       <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-[#060a11]/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
+          <Link
+            href="/projects"
+            aria-label="VeriFix projects overview"
+            className="flex items-center gap-3 transition hover:opacity-90"
+          >
             <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
               <ShieldCheck className="h-5 w-5" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
@@ -412,19 +415,13 @@ export default function ProjectCommandCenterPage() {
                   : "Self-healing incident triage with verified patches and human approval."}
               </p>
             </div>
-          </div>
+          </Link>
           <div className="flex flex-wrap items-center gap-2">
             <span className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-slate-500 sm:inline-flex">
               <Activity className="h-3 w-3 text-emerald-400" />
               {incidents.length} in queue
             </span>
-            <Link
-              href="/projects"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
-            >
-              <FolderGit2 className="h-3 w-3" />
-              Projects
-            </Link>
+            <ProjectSwitcher currentProjectId={projectId} />
             <Link
               href="/manage"
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
@@ -432,7 +429,6 @@ export default function ProjectCommandCenterPage() {
               <Settings className="h-3 w-3" />
               Manage
             </Link>
-            <WorkspaceSwitcher />
             <DemoControls busyScenario={demoBusy} onSimulate={handleDemo} />
           </div>
         </div>

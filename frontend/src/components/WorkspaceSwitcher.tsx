@@ -51,7 +51,7 @@ export function WorkspaceSwitcher() {
     setBusy(true);
     try {
       await verifixApi.logout();
-      window.location.assign("/login");
+      window.location.assign("/");
     } finally {
       setBusy(false);
     }

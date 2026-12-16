@@ -3,7 +3,7 @@
 import { FolderGit2, Settings, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 
-import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
+import { ProjectSwitcher } from "@/components/ProjectSwitcher";
 import { ProjectManager } from "@/components/manage/ProjectManager";
 
 export default function ProjectsPage() {
@@ -11,7 +11,11 @@ export default function ProjectsPage() {
     <div className="min-h-screen bg-[#060a11]">
       <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-[#060a11]/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1500px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
+          <Link
+            href="/projects"
+            aria-label="VeriFix projects overview"
+            className="flex items-center gap-3 transition hover:opacity-90"
+          >
             <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
               <ShieldCheck className="h-5 w-5" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
@@ -29,7 +33,7 @@ export default function ProjectsPage() {
                 Overview of services connected to VeriFix.
               </p>
             </div>
-          </div>
+          </Link>
           <div className="flex flex-wrap items-center gap-2">
             <Link
               href="/manage"
@@ -38,7 +42,7 @@ export default function ProjectsPage() {
               <Settings className="h-3 w-3" />
               Manage
             </Link>
-            <WorkspaceSwitcher />
+            <ProjectSwitcher />
           </div>
         </div>
       </header>
