@@ -8,8 +8,9 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type OnNodesChange,
 } from "@xyflow/react";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Check, Circle, Hand, Info, X } from "lucide-react";
 
@@ -247,11 +248,24 @@ export function AgentGraph({
   status: string | null;
   events: TraceEvent[];
 }) {
+  const measured = useRef<Record<string, { width: number; height: number }>>({});
+  const handleNodesChange: OnNodesChange<AgentFlowNode> = useCallback(
+    (changes) => {
+      for (const change of changes.getByType("dimensions")) {
+        if (change.dimensions) {
+          measured.current[change.id] = change.dimensions;
+        }
+      }
+    },
+    [],
+  );
+
   const nodes = useMemo<AgentFlowNode[]>(() => {
     return PHASES.map((phase, index) => ({
       id: phase.id,
       type: "agent",
       position: { x: index * 190, y: 0 },
+      measured: measured.current[phase.id],
       data: {
         label: phase.label,
         subtitle: phaseSubtitle(phase.id, events, status),
@@ -315,10 +329,10 @@ export function AgentGraph({
       </div>
       <div className="h-[340px] rounded-xl border border-slate-800/60 bg-[radial-gradient(circle_at_50%_20%,rgba(14,116,144,0.08),transparent_55%)]">
         <ReactFlow
-          key={`${run?.run_id ?? "none"}:${status ?? "none"}`}
           nodes={nodes}
           edges={edges}
           nodeTypes={NODE_TYPES}
+          onNodesChange={handleNodesChange}
           fitView
           fitViewOptions={{ padding: 0.18 }}
           nodesDraggable={false}
