@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -102,6 +104,56 @@ async def test_demo_falls_back_to_latest_active_project(
 
     assert response.status_code == 202
     await _assert_incident(session_factory, response.json()["incident_id"])
+
+
+@pytest.mark.asyncio
+async def test_demo_uses_explicit_project(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    test_app.state.settings.enable_demo_endpoints = True
+    async with session_factory() as session:
+        project = Project(
+            name="billing-api",
+            repo_url="example/billing",
+            service_name="billing-api",
+        )
+        session.add(project)
+        await session.commit()
+        project_id = project.id
+
+    response = await client.post(
+        "/api/v1/demo/simulate",
+        json={
+            "scenario": "promo",
+            "project_id": str(project_id),
+            "auto_start": False,
+        },
+    )
+
+    assert response.status_code == 202
+    incident_id = response.json()["incident_id"]
+    async with session_factory() as session:
+        incident = await session.get(Incident, incident_id)
+    assert incident is not None
+    assert incident.repo_url == "example/billing"
+    assert incident.service_name == "billing-api"
+
+    listed = await client.get("/api/v1/incidents", params={"project_id": str(project_id)})
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 1
+    assert listed.json()["items"][0]["incident_id"] == incident_id
+
+    missing = await client.post(
+        "/api/v1/demo/simulate",
+        json={
+            "scenario": "promo",
+            "project_id": str(uuid4()),
+            "auto_start": False,
+        },
+    )
+    assert missing.status_code == 404
 
 
 @pytest.mark.asyncio

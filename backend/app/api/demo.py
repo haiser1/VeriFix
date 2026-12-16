@@ -9,14 +9,21 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.auth import get_current_tenant
-from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.config_resolver import (
+    ConfigResolutionError,
+    ResolvedProjectConfig,
+    resolve_project_config,
+    resolve_project_record,
+)
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
 from app.models import Project
+from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import DemoSimulationRequest, DemoSimulationResponse
 
 router = APIRouter(prefix="/demo", tags=["demo"])
@@ -52,30 +59,67 @@ async def simulate_demo_incident(
             detail="Remediation engine is not initialized",
         )
 
-    repo_url: str = body.repo_url or settings.default_repo_url
+    project: Project | None = None
+    repo_url: str | None = body.repo_url or settings.default_repo_url
     service_name: str | None = body.service_name
-    if not repo_url and not service_name:
+    if body.project_id is not None:
+        project = await session.scalar(
+            select(Project)
+            .where(
+                Project.id == body.project_id,
+                scope_to_workspace(Project.workspace_id, tenant),
+            )
+            .options(
+                selectinload(Project.vcs_integration),
+                selectinload(Project.observability_integration),
+                selectinload(Project.llm_integration),
+                selectinload(Project.notification_integration),
+                selectinload(Project.sandbox_profile),
+            )
+        )
+        if project is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Project not found",
+            )
+        service_name = project.service_name or project.name
+    elif not repo_url and not service_name:
         project = await session.scalar(
             select(Project)
             .where(
                 Project.is_active.is_(True),
                 scope_to_workspace(Project.workspace_id, tenant),
             )
+            .options(
+                selectinload(Project.vcs_integration),
+                selectinload(Project.observability_integration),
+                selectinload(Project.llm_integration),
+                selectinload(Project.notification_integration),
+                selectinload(Project.sandbox_profile),
+            )
             .order_by(Project.created_at.desc())
             .limit(1)
         )
         if project is not None:
             repo_url = project.repo_url
-            service_name = project.service_name
+            service_name = project.service_name or project.name
 
     try:
-        config = await resolve_project_config(
-            session,
-            repo_url,
-            settings,
-            service_name=service_name,
-            workspace_id=tenant.workspace_id,
-        )
+        if project is not None:
+            config: ResolvedProjectConfig = await resolve_project_record(
+                project,
+                settings,
+                db=session,
+                redis=request.app.state.redis,
+            )
+        else:
+            config = await resolve_project_config(
+                session,
+                repo_url,
+                settings,
+                service_name=service_name,
+                workspace_id=tenant.workspace_id,
+            )
     except ConfigResolutionError as exc:
         raise HTTPException(
             status_code=422,
@@ -107,10 +151,11 @@ async def simulate_demo_incident(
         ) from exc
 
     run_id: str | None = None
+    created = False
     if body.auto_start:
         assert service is not None
-        run_id = await service.enqueue(outcome.incident_id)
-        if run_id is not None:
+        run_id, created = await enqueue_remediation_run(service, outcome.incident_id)
+        if run_id is not None and created:
             background_tasks.add_task(service.run, outcome.incident_id, run_id)
 
     queued = run_id is not None
@@ -123,10 +168,14 @@ async def simulate_demo_incident(
         status="queued" if queued else "ingested",
         message=(
             "Demo incident accepted; remediation queued."
+            if outcome.status == "accepted" and created
+            else "Demo incident accepted; remediation is already active."
             if outcome.status == "accepted" and queued
             else "Demo incident accepted."
             if outcome.status == "accepted"
             else "Existing demo incident updated; a new remediation run was queued."
+            if created
+            else "Existing demo incident updated; remediation is already active."
             if queued
             else "Existing demo incident updated."
         ),

@@ -146,6 +146,7 @@ def ensure_schema_compatibility(connection: Connection) -> None:
     _add_missing_columns(connection, "notification_integrations", _NOTIFICATION_COLUMN_UPGRADES)
     _add_missing_columns(connection, "vcs_integrations", _VCS_COLUMN_UPGRADES)
     _add_missing_columns(connection, "observability_integrations", _OBSERVABILITY_COLUMN_UPGRADES)
+    _ensure_projects_repo_url_nullable(connection)
     _ensure_tenant_tables(connection)
     _ensure_workspace_columns(connection)
     _backfill_workspace_ids(connection)
@@ -153,6 +154,29 @@ def ensure_schema_compatibility(connection: Connection) -> None:
     _ensure_project_sandbox_reference(connection)
     _ensure_sandbox_profile_manifest_hash(connection)
     _ensure_incident_fingerprint_scope(connection)
+
+
+def _ensure_projects_repo_url_nullable(connection: Connection) -> None:
+    """Allow projects created during onboarding before a repository is linked."""
+    inspector = inspect(connection)
+    if not inspector.has_table("projects"):
+        return
+    column = next(
+        (item for item in inspector.get_columns("projects") if item["name"] == "repo_url"),
+        None,
+    )
+    if column is None or column.get("nullable", True):
+        return
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            "ALTER TABLE projects ALTER COLUMN repo_url DROP NOT NULL"
+        )
+        return
+    # shortcut: SQLite keeps NOT NULL on legacy projects.repo_url; fresh DBs allow NULL.
+    logger.warning(
+        "projects.repo_url remains NOT NULL on %s; recreate the database if needed",
+        connection.dialect.name,
+    )
 
 
 def _ensure_incident_fingerprint_scope(connection: Connection) -> None:

@@ -334,6 +334,8 @@ class SandboxImageBuilder:
     ) -> str | None:
         """Refresh and build the project's auto-repo profile when manifests changed."""
         profile = getattr(project, "sandbox_profile", None)
+        if not getattr(project, "repo_url", None):
+            return profile.cached_image_tag if profile is not None else None
         if profile is None or not profile.is_repo_detected:
             return profile.cached_image_tag if profile is not None else None
         analysis = await self._analyze_project(db, project, ref, settings)

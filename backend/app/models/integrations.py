@@ -139,7 +139,9 @@ class Project(TenantScopedMixin, Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128))
-    repo_url: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    repo_url: Mapped[str | None] = mapped_column(
+        String(255), unique=True, index=True, nullable=True
+    )
     default_branch: Mapped[str] = mapped_column(String(128), default="main")
     service_name: Mapped[str | None] = mapped_column(
         String(128), unique=True, index=True, nullable=True

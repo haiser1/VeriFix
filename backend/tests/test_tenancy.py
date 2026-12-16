@@ -127,6 +127,105 @@ async def test_incidents_are_scoped_to_the_workspace(
 
 
 @pytest.mark.asyncio
+async def test_incidents_can_be_filtered_by_project(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    settings = test_app.state.settings
+    workspace_a, user_a = await _make_workspace(session_factory, "project-filter-a")
+    workspace_b, user_b = await _make_workspace(session_factory, "project-filter-b")
+    headers_a = _auth_headers(user_a, workspace_a, settings)
+
+    async with session_factory() as session:
+        repo_project = Project(
+            workspace_id=workspace_a.id,
+            name="Alpha orders",
+            repo_url="alpha/orders",
+            service_name="alpha-orders",
+        )
+        service_project = Project(
+            workspace_id=workspace_a.id,
+            name="Alpha billing",
+            repo_url=None,
+            service_name="alpha-billing",
+        )
+        foreign_project = Project(
+            workspace_id=workspace_b.id,
+            name="Beta orders",
+            repo_url="beta/orders",
+        )
+        session.add_all([repo_project, service_project, foreign_project])
+        await session.flush()
+        repo_project_id = repo_project.id
+        service_project_id = service_project.id
+        foreign_project_id = foreign_project.id
+        session.add_all(
+            [
+                Incident(
+                    incident_id="repo-incident",
+                    workspace_id=workspace_a.id,
+                    fingerprint="repo-fingerprint",
+                    source="sentry",
+                    service_name="alpha-orders",
+                    repo_url="alpha/orders",
+                    exception_type="TypeError",
+                    error_summary="repo",
+                    scrubbed_payload={},
+                ),
+                Incident(
+                    incident_id="service-incident",
+                    workspace_id=workspace_a.id,
+                    fingerprint="service-fingerprint",
+                    source="sentry",
+                    service_name="alpha-billing",
+                    repo_url="env/default",
+                    exception_type="TypeError",
+                    error_summary="service",
+                    scrubbed_payload={},
+                ),
+                Incident(
+                    incident_id="foreign-incident",
+                    workspace_id=workspace_b.id,
+                    fingerprint="foreign-fingerprint",
+                    source="sentry",
+                    service_name="beta-orders",
+                    repo_url="beta/orders",
+                    exception_type="TypeError",
+                    error_summary="foreign",
+                    scrubbed_payload={},
+                ),
+            ]
+        )
+        await session.commit()
+
+    by_repo = await client.get(
+        "/api/v1/incidents",
+        headers=headers_a,
+        params={"project_id": str(repo_project_id)},
+    )
+    assert by_repo.status_code == 200
+    assert by_repo.json()["total"] == 1
+    assert by_repo.json()["items"][0]["incident_id"] == "repo-incident"
+
+    by_service = await client.get(
+        "/api/v1/incidents",
+        headers=headers_a,
+        params={"project_id": str(service_project_id)},
+    )
+    assert by_service.status_code == 200
+    assert by_service.json()["total"] == 1
+    assert by_service.json()["items"][0]["incident_id"] == "service-incident"
+
+    hidden = await client.get(
+        "/api/v1/incidents",
+        headers=headers_a,
+        params={"project_id": str(foreign_project_id)},
+    )
+    assert hidden.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_same_fingerprint_in_two_workspaces_makes_two_incidents(
     client: httpx.AsyncClient,
     test_app: FastAPI,

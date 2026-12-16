@@ -17,6 +17,11 @@ import { useCallback, useEffect, useState } from "react";
 
 import { verifixApi } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
+import {
+  DEFAULT_LLM_PROVIDER,
+  LLM_PROVIDERS,
+  findLlmProvider,
+} from "@/lib/llmProviders";
 import type {
   IntegrationCategory,
   IntegrationPayload,
@@ -98,8 +103,8 @@ const DEFAULTS: Record<IntegrationCategory, Record<string, string>> = {
   },
   llm: {
     name: "",
-    provider: "openai",
-    base_url: "https://api.openai.com/v1",
+    provider: DEFAULT_LLM_PROVIDER.id,
+    base_url: DEFAULT_LLM_PROVIDER.baseUrl,
     fast_model: "",
     reasoning_model: "",
     api_key: "",
@@ -225,6 +230,21 @@ export function IntegrationManager() {
     setForm(DEFAULTS[category]);
   };
 
+  const selectLlmProvider = (providerId: string) => {
+    const provider = findLlmProvider(providerId);
+    setForm((current) => ({
+      ...current,
+      provider: providerId,
+      base_url: provider?.baseUrl ?? "",
+      fast_model: provider?.models.includes(current.fast_model)
+        ? current.fast_model
+        : "",
+      reasoning_model: provider?.models.includes(current.reasoning_model)
+        ? current.reasoning_model
+        : "",
+    }));
+  };
+
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     setBusy("save");
@@ -284,6 +304,8 @@ export function IntegrationManager() {
   };
 
   const activeCategory = CATEGORIES.find((entry) => entry.id === category)!;
+  const selectedLlmProvider = findLlmProvider(form.provider);
+  const llmModels = category === "llm" ? selectedLlmProvider?.models ?? [] : [];
 
   const connect = async (kind: "github" | "sentry") => {
     setBusy(`connect:${kind}`);
@@ -402,35 +424,87 @@ export function IntegrationManager() {
               {FIELDS[category].map((field) => {
                 const hintValue = editing ? secretHint(editing) : null;
                 const hint =
-                  field.secret && editing
-                    ? hintValue
-                      ? `Stored: ${hintValue}. Leave blank to keep it.`
-                      : "Leave blank to keep the stored secret."
-                    : undefined;
+                  category === "llm" && field.key === "base_url"
+                    ? "Auto-filled from the provider; override it for a proxy."
+                    : category === "llm" &&
+                        (field.key === "fast_model" || field.key === "reasoning_model")
+                      ? "Pick a provider suggestion or type a custom model ID."
+                      : category === "llm" && field.key === "api_key" &&
+                          selectedLlmProvider?.apiKeyRequired === false
+                        ? "Not required for local Ollama."
+                        : field.secret && editing
+                          ? hintValue
+                            ? `Stored: ${hintValue}. Leave blank to keep it.`
+                            : "Leave blank to keep the stored secret."
+                          : undefined;
+                const isLlmProvider = category === "llm" && field.key === "provider";
+                const isLlmModel =
+                  category === "llm" &&
+                  (field.key === "fast_model" || field.key === "reasoning_model");
                 return (
                   <Field key={field.key} label={field.label} hint={hint}>
-                    <input
-                      type={field.secret ? "password" : "text"}
-                      value={form[field.key] ?? ""}
-                      onChange={(event) =>
-                        setForm((current) => ({
-                          ...current,
-                          [field.key]: event.target.value,
-                        }))
-                      }
-                      placeholder={
-                        field.secret && editing
-                          ? "Leave blank to keep current value"
-                          : field.placeholder
-                      }
-                      required={Boolean(field.required && (!editing || !field.secret))}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className={inputClass}
-                    />
+                    {isLlmProvider ? (
+                      <select
+                        value={form.provider ?? ""}
+                        onChange={(event) => selectLlmProvider(event.target.value)}
+                        required={Boolean(field.required)}
+                        className={inputClass}
+                      >
+                        {!selectedLlmProvider && form.provider ? (
+                          <option value={form.provider}>{form.provider} (unsupported)</option>
+                        ) : null}
+                        {LLM_PROVIDERS.map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {provider.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : isLlmModel ? (
+                      <input
+                        list="manage-llm-models"
+                        value={form[field.key] ?? ""}
+                        onChange={(event) =>
+                          setForm((current) => ({
+                            ...current,
+                            [field.key]: event.target.value,
+                          }))
+                        }
+                        placeholder={llmModels[0] ?? "custom-model"}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className={inputClass}
+                      />
+                    ) : (
+                      <input
+                        type={field.secret ? "password" : "text"}
+                        value={form[field.key] ?? ""}
+                        onChange={(event) =>
+                          setForm((current) => ({
+                            ...current,
+                            [field.key]: event.target.value,
+                          }))
+                        }
+                        placeholder={
+                          field.secret && editing
+                            ? "Leave blank to keep current value"
+                            : field.placeholder
+                        }
+                        required={Boolean(field.required && (!editing || !field.secret))}
+                        autoComplete="off"
+                        spellCheck={false}
+                        className={inputClass}
+                      />
+                    )}
                   </Field>
                 );
               })}
+              {category === "llm" ? (
+                <datalist id="manage-llm-models">
+                  {llmModels.map((model) => (
+                    <option key={model} value={model} />
+                  ))}
+                </datalist>
+              ) : null}
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2">

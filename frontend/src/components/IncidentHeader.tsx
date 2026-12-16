@@ -12,6 +12,7 @@ import {
 
 import type { Incident, RemediationRun, StreamState } from "@/lib/types";
 import {
+  ACTIVE_STATUSES,
   formatDuration,
   relativeTime,
   shortId,
@@ -39,6 +40,7 @@ export function IncidentHeader({
   onRefresh,
   busy,
   streamState,
+  detailReady,
 }: {
   incident: Incident;
   runs: RemediationRun[];
@@ -49,12 +51,26 @@ export function IncidentHeader({
   onRefresh: () => void;
   busy: boolean;
   streamState: StreamState;
+  detailReady: boolean;
 }) {
   const status = selectedRun?.status ?? incident.status;
+  const hasBlockingRun = runs.some(
+    (run) =>
+      ACTIVE_STATUSES.has(run.status) || run.status === "awaiting_approval",
+  );
+  const incidentBlocked =
+    ACTIVE_STATUSES.has(incident.status) ||
+    incident.status === "awaiting_approval";
   const canRetry =
+    detailReady &&
+    !hasBlockingRun &&
     selectedRun !== null &&
     ["escalated", "failed", "interrupted"].includes(selectedRun.status);
-  const canStart = selectedRun === null;
+  const canStart =
+    detailReady &&
+    selectedRun === null &&
+    !hasBlockingRun &&
+    !incidentBlocked;
   const elapsed = selectedRun?.started_at
     ? new Date(
         selectedRun.finished_at ?? new Date().toISOString(),

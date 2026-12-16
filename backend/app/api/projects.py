@@ -10,10 +10,15 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.config import Settings
 from app.core.auth import get_current_tenant
-from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.config_resolver import (
+    ConfigResolutionError,
+    resolve_project_config,
+    resolve_project_record,
+)
 from app.core.logging_config import safe_error, safe_repo_slug
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
@@ -143,6 +148,8 @@ async def _auto_provision_sandbox(
     session: AsyncSession,
 ) -> None:
     """Attach a repo-aware sandbox profile detected from the GitHub repository."""
+    if not record.repo_url:
+        return
     settings: Settings = request.app.state.settings
     try:
         config = await resolve_project_config(
@@ -301,9 +308,17 @@ async def get_project_resolved_status(
     tenant: TenantDep,
 ) -> ProjectResolvedStatusRead:
     record = await session.scalar(
-        select(Project).where(
+        select(Project)
+        .where(
             Project.id == project_id,
             scope_to_workspace(Project.workspace_id, tenant),
+        )
+        .options(
+            selectinload(Project.vcs_integration),
+            selectinload(Project.observability_integration),
+            selectinload(Project.llm_integration),
+            selectinload(Project.notification_integration),
+            selectinload(Project.sandbox_profile),
         )
     )
     if record is None:
@@ -313,11 +328,10 @@ async def get_project_resolved_status(
         )
     settings: Settings = request.app.state.settings
     try:
-        resolved = await resolve_project_config(
-            session,
-            repo_url=record.repo_url,
-            settings=settings,
-            workspace_id=tenant.workspace_id,
+        resolved = await resolve_project_record(
+            record,
+            settings,
+            db=session,
             redis=getattr(request.app.state, "redis", None),
         )
     except ConfigResolutionError as exc:

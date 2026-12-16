@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
@@ -17,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import get_current_tenant
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
-from app.models import Incident, RemediationEvent, RemediationRun
+from app.models import Incident, Project, RemediationEvent, RemediationRun
+from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import (
     IncidentListResponse,
     IncidentRead,
@@ -39,8 +41,11 @@ async def list_incidents(
     tenant: TenantDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    project_id: Annotated[UUID | None, Query()] = None,
 ) -> IncidentListResponse:
     scope = scope_to_workspace(Incident.workspace_id, tenant)
+    if project_id is not None:
+        scope &= await _project_incident_filter(session, tenant, project_id)
     total = await session.scalar(
         select(func.count()).select_from(Incident).where(scope)
     )
@@ -172,19 +177,47 @@ async def _queue_remediation(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Remediation engine is not initialized",
         )
-    run_id = await service.enqueue(incident_id)
+    run_id, created = await enqueue_remediation_run(service, incident_id)
     if run_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Incident not found",
         )
-    background_tasks.add_task(service.run, incident_id, run_id)
+    if created:
+        background_tasks.add_task(service.run, incident_id, run_id)
     return RemediationStartResponse(
         incident_id=incident_id,
         run_id=run_id,
         status="queued",
-        message="Remediation queued; follow the incident trace stream.",
+        message=(
+            "Remediation queued; follow the incident trace stream."
+            if created
+            else "Remediation is already active for this incident; following the existing run."
+        ),
     )
+
+
+async def _project_incident_filter(
+    session: AsyncSession,
+    tenant: TenantContext,
+    project_id: UUID,
+) -> Any:
+    project = await session.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            scope_to_workspace(Project.workspace_id, tenant),
+        )
+    )
+    if project is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found",
+        )
+    if project.repo_url:
+        return Incident.repo_url == project.repo_url
+    if project.service_name:
+        return Incident.service_name == project.service_name
+    return Incident.service_name == project.name
 
 
 async def _incident_or_404(

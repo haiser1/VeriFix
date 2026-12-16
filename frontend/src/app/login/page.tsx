@@ -5,22 +5,23 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 
 import { API_BASE, verifixApi } from "@/lib/api";
+import type { SessionUser } from "@/lib/types";
 
 function LoginPanel() {
   const params = useSearchParams();
-  const next = params.get("next") ?? "/dashboard";
+  const requestedNext = params.get("next");
   const [checking, setChecking] = useState(true);
-  const [signedIn, setSignedIn] = useState(false);
+  const [session, setSession] = useState<SessionUser | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     verifixApi
       .me()
-      .then(() => {
-        if (!cancelled) setSignedIn(true);
+      .then((current) => {
+        if (!cancelled) setSession(current);
       })
       .catch(() => {
-        if (!cancelled) setSignedIn(false);
+        if (!cancelled) setSession(null);
       })
       .finally(() => {
         if (!cancelled) setChecking(false);
@@ -29,6 +30,19 @@ function LoginPanel() {
       cancelled = true;
     };
   }, []);
+
+  const signedIn = session !== null;
+  const destination =
+    requestedNext ??
+    (session && session.workspaces.length > 0 && session.has_projects
+      ? "/projects"
+      : "/onboarding");
+  const destinationLabel =
+    destination === "/onboarding"
+      ? "Continue workspace setup"
+      : destination === "/projects"
+        ? "Continue to projects"
+        : "Continue to the command center";
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#060a11] px-4">
@@ -41,7 +55,7 @@ function LoginPanel() {
         </h1>
         <p className="mt-2 text-sm leading-6 text-slate-500">
           VeriFix scopes every incident, integration, and sandbox to your
-          workspace. Sign in with GitHub to open your workspace.
+          workspace. Sign in with GitHub to create or open your workspace.
         </p>
 
         {checking ? (
@@ -51,10 +65,10 @@ function LoginPanel() {
           </p>
         ) : signedIn ? (
           <a
-            href={next}
+            href={destination}
             className="mt-6 inline-flex w-full items-center justify-center rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2.5 text-sm font-medium text-cyan-200 transition hover:bg-cyan-500/20"
           >
-            Continue to the command center
+            {destinationLabel}
           </a>
         ) : (
           <a
@@ -75,7 +89,7 @@ function LoginPanel() {
 
         <p className="mt-4 text-[11px] leading-5 text-slate-600">
           A self-hosted install without GitHub OAuth keeps working in
-          single-tenant mode: open the command center directly.
+          single-tenant mode: open the project list directly.
         </p>
       </div>
     </main>

@@ -45,6 +45,14 @@ def _service(request: Request) -> GitHubAppService:
     )
 
 
+def _safe_return_to(value: str | None) -> str | None:
+    if not value or not value.startswith("/") or value.startswith("//"):
+        return None
+    if "\\" in value or any(character in value for character in "\r\n"):
+        return None
+    return value
+
+
 @router.get("/install-url")
 async def github_install_url(
     request: Request,
@@ -52,14 +60,22 @@ async def github_install_url(
     workspace_pair: Annotated[
         tuple[Workspace, WorkspaceMember], Depends(get_current_workspace)
     ],
+    return_to: Annotated[str | None, Query(max_length=512)] = None,
 ) -> dict[str, Any]:
     """Return the GitHub App install URL bound to the active workspace."""
     settings = _settings(request)
     workspace, _ = workspace_pair
     state = secrets.token_urlsafe(32)
+    safe_return_to = _safe_return_to(return_to)
     await request.app.state.redis.set(
         f"{INSTALL_STATE_PREFIX}{state}",
-        json.dumps({"user_id": str(user.id), "workspace_id": str(workspace.id)}),
+        json.dumps(
+            {
+                "user_id": str(user.id),
+                "workspace_id": str(workspace.id),
+                **({"return_to": safe_return_to} if safe_return_to else {}),
+            }
+        ),
         ex=INSTALL_STATE_TTL_SECONDS,
     )
     query = urlencode({"state": state})
@@ -171,8 +187,10 @@ async def github_install_callback(
         record.account_type = account_type
     await session.commit()
 
+    return_to = _safe_return_to(payload.get("return_to"))
+    destination = return_to or "/manage?tab=integrations&github=connected"
     return RedirectResponse(
-        url=f"{settings.frontend_url.rstrip('/')}/manage?tab=integrations&github=connected",
+        url=f"{settings.frontend_url.rstrip('/')}{destination}",
         status_code=status.HTTP_302_FOUND,
     )
 

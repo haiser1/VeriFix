@@ -46,6 +46,7 @@ ACTIVE_RUN_STATUSES = frozenset(
         "verifying",
     }
 )
+BLOCKING_RUN_STATUSES = ACTIVE_RUN_STATUSES | {"awaiting_approval"}
 TERMINAL_RUN_STATUSES = frozenset(
     {"awaiting_approval", "resolved", "escalated", "failed", "interrupted"}
 )
@@ -104,15 +105,20 @@ class RemediationService:
         self._sandbox = sandbox_runner
         self._llm_factory = llm_factory
         self._publisher = DurableEventPublisher(redis, session_factory)
+        self._enqueue_lock = asyncio.Lock()
 
     def close(self) -> None:
         return None
 
-    async def enqueue(self, incident_id: str) -> str | None:
-        """Create a durable run unless another run is still active."""
+    async def enqueue_run(self, incident_id: str) -> tuple[str | None, bool]:
+        """Return ``(run_id, created)``, reusing any blocking run for the incident."""
         with bind_log_context(incident_id=incident_id, component="remediation"):
-            async with self._session_factory() as session:
-                incident = await session.get(Incident, incident_id)
+            async with self._enqueue_lock, self._session_factory() as session:
+                incident = await session.scalar(
+                    select(Incident)
+                    .where(Incident.incident_id == incident_id)
+                    .with_for_update()
+                )
                 if incident is None:
                     logger.info(
                         "remediation.enqueue_skipped",
@@ -121,12 +127,12 @@ class RemediationService:
                             "reason": "incident_not_found",
                         },
                     )
-                    return None
+                    return None, False
                 active = await session.scalar(
                     select(RemediationRun)
                     .where(
                         RemediationRun.incident_id == incident_id,
-                        RemediationRun.status.in_(ACTIVE_RUN_STATUSES),
+                        RemediationRun.status.in_(BLOCKING_RUN_STATUSES),
                     )
                     .order_by(RemediationRun.created_at.desc())
                     .limit(1)
@@ -140,7 +146,7 @@ class RemediationService:
                             "status": active.status,
                         },
                     )
-                    return active.run_id
+                    return active.run_id, False
                 run = _new_run(incident_id, incident.workspace_id)
                 session.add(run)
                 incident.last_run_id = run.run_id
@@ -149,16 +155,28 @@ class RemediationService:
                     "remediation.enqueued",
                     extra={"event": "remediation.enqueued", "run_id": run.run_id},
                 )
-                return run.run_id
+                return run.run_id, True
+
+    async def enqueue(self, incident_id: str) -> str | None:
+        """Create a durable run unless another run is still active."""
+        run_id, _ = await self.enqueue_run(incident_id)
+        return run_id
 
     async def run(self, incident_id: str, run_id: str | None = None) -> RemediationResult:
         if run_id is None:
-            run_id = await self.enqueue(incident_id)
+            run_id, created = await self.enqueue_run(incident_id)
             if run_id is None:
                 return RemediationResult(
                     incident_id=incident_id,
                     status="not_found",
                     failure_reason="Incident not found",
+                )
+            if not created:
+                return RemediationResult(
+                    incident_id=incident_id,
+                    run_id=run_id,
+                    status="busy",
+                    failure_reason="Remediation is already running",
                 )
         with bind_log_context(
             incident_id=incident_id,
@@ -494,6 +512,16 @@ class RemediationService:
             message=message,
         )
         await self._publisher.emit(event)
+
+
+async def enqueue_remediation_run(service: Any, incident_id: str) -> tuple[str | None, bool]:
+    """Enqueue once, falling back to legacy fake services exposing only ``enqueue``."""
+    enqueue_run = getattr(service, "enqueue_run", None)
+    if callable(enqueue_run):
+        run_id, created = await enqueue_run(incident_id)
+        return run_id, bool(created)
+    run_id = await service.enqueue(incident_id)
+    return run_id, run_id is not None
 
 
 def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:

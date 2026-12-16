@@ -207,7 +207,7 @@ export interface IntegrationTestResponse {
 export interface Project {
   id: string;
   name: string;
-  repo_url: string;
+  repo_url: string | null;
   default_branch: string;
   service_name: string | null;
   observability_project_slug: string | null;
@@ -227,7 +227,7 @@ export interface Project {
 
 export interface ProjectPayload {
   name: string;
-  repo_url: string;
+  repo_url: string | null;
   default_branch: string;
   service_name: string | null;
   observability_project_slug: string | null;
@@ -323,8 +323,9 @@ export interface SessionUser {
   email: string | null;
   avatar_url: string | null;
   created_at: string;
-  active_workspace_id: string;
+  active_workspace_id: string | null;
   workspaces: WorkspaceSummary[];
+  has_projects: boolean;
 }
 
 export interface GitHubRepository {

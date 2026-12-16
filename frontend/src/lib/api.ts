@@ -20,6 +20,7 @@ import type {
   SandboxProfilePayload,
   SentryProject,
   SessionUser,
+  WorkspaceSummary,
 } from "./types";
 
 export const API_BASE = (
@@ -107,12 +108,25 @@ export const verifixApi = {
     );
   },
 
-  githubInstallUrl(): Promise<{ install_url: string }> {
-    return request("/api/v1/integrations/github/install-url");
+  createWorkspace(name: string): Promise<WorkspaceSummary> {
+    return request("/api/v1/auth/workspaces", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
   },
 
-  sentryInstallUrl(): Promise<{ install_url: string }> {
-    return request("/api/v1/integrations/sentry/install-url");
+  githubInstallUrl(returnTo?: string): Promise<{ install_url: string }> {
+    const query = returnTo
+      ? `?return_to=${encodeURIComponent(returnTo)}`
+      : "";
+    return request(`/api/v1/integrations/github/install-url${query}`);
+  },
+
+  sentryInstallUrl(returnTo?: string): Promise<{ install_url: string }> {
+    const query = returnTo
+      ? `?return_to=${encodeURIComponent(returnTo)}`
+      : "";
+    return request(`/api/v1/integrations/sentry/install-url${query}`);
   },
 
   githubRepositories(integrationId: string): Promise<GitHubRepository[]> {
@@ -127,8 +141,12 @@ export const verifixApi = {
     );
   },
 
-  listIncidents(limit = 100): Promise<IncidentListResponse> {
-    return request(`/api/v1/incidents?limit=${limit}`);
+  listIncidents(projectId: string, limit = 100): Promise<IncidentListResponse> {
+    const query = new URLSearchParams({
+      project_id: projectId,
+      limit: String(limit),
+    });
+    return request(`/api/v1/incidents?${query.toString()}`);
   },
 
   getIncident(incidentId: string): Promise<Incident> {
@@ -173,10 +191,17 @@ export const verifixApi = {
     );
   },
 
-  simulateDemo(scenario: DemoScenario): Promise<DemoSimulationResponse> {
+  simulateDemo(
+    scenario: DemoScenario,
+    projectId: string,
+  ): Promise<DemoSimulationResponse> {
     return request("/api/v1/demo/simulate", {
       method: "POST",
-      body: JSON.stringify({ scenario, auto_start: true }),
+      body: JSON.stringify({
+        scenario,
+        project_id: projectId,
+        auto_start: true,
+      }),
     });
   },
 
@@ -227,6 +252,10 @@ export const verifixApi = {
 
   listProjects(): Promise<Project[]> {
     return request("/api/v1/projects");
+  },
+
+  getProject(projectId: string): Promise<Project> {
+    return request(`/api/v1/projects/${encodeURIComponent(projectId)}`);
   },
 
   createProject(payload: ProjectPayload): Promise<Project> {
