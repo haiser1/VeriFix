@@ -363,7 +363,7 @@ class NotificationIntegrationRead(BaseModel):
 
 class ProjectCreate(_StrictModel):
     name: str = Field(min_length=1, max_length=128)
-    repo_url: str
+    repo_url: str | None = None
     default_branch: str = Field(default="main", min_length=1, max_length=128)
     service_name: str | None = Field(default=None, max_length=128)
     observability_project_slug: str | None = Field(default=None, max_length=255)
@@ -380,9 +380,11 @@ class ProjectCreate(_StrictModel):
 
     @field_validator("repo_url")
     @classmethod
-    def _validate_repo_url(cls, value: str) -> str:
+    def _validate_repo_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
         try:
-            return normalize_repo_slug(value)
+            return normalize_repo_slug(value.strip())
         except RepoUrlError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -407,10 +409,10 @@ class ProjectUpdate(_StrictModel):
     @field_validator("repo_url")
     @classmethod
     def _validate_repo_url(cls, value: str | None) -> str | None:
-        if value is None:
+        if value is None or not value.strip():
             return None
         try:
-            return normalize_repo_slug(value)
+            return normalize_repo_slug(value.strip())
         except RepoUrlError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -421,7 +423,7 @@ class ProjectRead(BaseModel):
     id: UUID
     workspace_id: UUID
     name: str
-    repo_url: str
+    repo_url: str | None
     default_branch: str
     service_name: str | None
     observability_project_slug: str | None
@@ -491,6 +493,7 @@ class HitlDecisionResponse(BaseModel):
 
 class DemoSimulationRequest(_StrictModel):
     scenario: Literal["promo", "fx", "inventory"] = "promo"
+    project_id: UUID | None = None
     service_name: str | None = Field(default=None, min_length=1, max_length=128)
     environment: str = Field(default="production", min_length=1, max_length=32)
     repo_url: str | None = None

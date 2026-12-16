@@ -19,6 +19,8 @@ async def analyze_project_repo(
     ref: str = "HEAD",
 ) -> RepoAnalysis:
     """Resolve the repo's runtime, package manager, and manifests."""
+    if not project.repo_url:
+        raise ValueError("Project has no repository URL")
     analyzer = GitHubRepoAnalyzer(config)
     try:
         return await analyzer.analyze(project.repo_url, ref)

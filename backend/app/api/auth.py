@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 from typing import Annotated, Any
 from urllib.parse import urlencode
@@ -12,6 +13,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,10 +23,11 @@ from app.core.auth import (
     create_session_token,
     get_current_user,
     get_current_workspace,
+    get_optional_workspace,
     set_session_cookie,
 )
 from app.db import Base, get_db_session
-from app.models import User, Workspace, WorkspaceMember
+from app.models import Project, User, Workspace, WorkspaceMember
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +64,13 @@ def _api_base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def slugify_workspace_name(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug[:SLUG_MAX_LENGTH].rstrip("-") or "workspace"
+
+
 async def _unique_slug(session: AsyncSession, base: str) -> str:
-    slug = base[:SLUG_MAX_LENGTH].strip("-").lower() or "workspace"
+    slug = slugify_workspace_name(base)
     candidate = slug
     suffix = 1
     while True:
@@ -131,31 +139,15 @@ async def _upsert_user(
     return user
 
 
-async def _ensure_personal_workspace(session: AsyncSession, user: User) -> Workspace:
-    """Give a new user a personal workspace they own."""
-    existing = await session.scalar(
+async def _find_user_workspace(session: AsyncSession, user: User) -> Workspace | None:
+    """Return the first workspace the signed-in user belongs to, if any."""
+    return await session.scalar(
         select(Workspace)
         .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
         .where(WorkspaceMember.user_id == user.id)
+        .order_by(WorkspaceMember.joined_at.asc(), Workspace.id.asc())
         .limit(1)
     )
-    if existing is not None:
-        return existing
-
-    slug = await _unique_slug(session, f"{user.github_username}-workspace")
-    workspace = Workspace(
-        name=f"{user.github_username}'s Workspace",
-        slug=slug,
-        owner_id=user.id,
-    )
-    session.add(workspace)
-    await session.flush()
-    session.add(
-        WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="owner")
-    )
-    await session.commit()
-    await session.refresh(workspace)
-    return workspace
 
 
 @router.get("/github/login")
@@ -266,16 +258,25 @@ async def github_callback(
                         break
 
     user = await _upsert_user(session, profile, email)
-    workspace = await _ensure_personal_workspace(session, user)
-    await _claim_orphan_rows(session, workspace)
+    workspace = await _find_user_workspace(session, user)
+    if workspace is not None:
+        await _claim_orphan_rows(session, workspace)
+        has_project = await session.scalar(
+            select(Project.id).where(Project.workspace_id == workspace.id).limit(1)
+        )
+        destination = "/projects" if has_project is not None else "/onboarding"
+    else:
+        destination = "/onboarding"
 
     response = RedirectResponse(
-        url=f"{settings.frontend_url.rstrip('/')}/dashboard",
+        url=f"{settings.frontend_url.rstrip('/')}{destination}",
         status_code=status.HTTP_302_FOUND,
     )
     set_session_cookie(
         response,
-        create_session_token(user.id, workspace.id, settings),
+        create_session_token(
+            user.id, workspace.id if workspace is not None else None, settings
+        ),
         settings,
     )
     response.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
@@ -288,7 +289,7 @@ async def read_current_user(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     workspace_pair: Annotated[
-        tuple[Workspace, WorkspaceMember], Depends(get_current_workspace)
+        tuple[Workspace, WorkspaceMember] | None, Depends(get_optional_workspace)
     ],
 ) -> dict[str, Any]:
     """Return the signed-in user with the workspaces they can access."""
@@ -308,7 +309,16 @@ async def read_current_user(
         }
         for workspace, membership in rows.all()
     ]
-    active_workspace, _ = workspace_pair
+    active_workspace = workspace_pair[0] if workspace_pair is not None else None
+    has_projects = False
+    if active_workspace is not None:
+        has_projects = (
+            await session.scalar(
+                select(Project.id)
+                .where(Project.workspace_id == active_workspace.id)
+                .limit(1)
+            )
+        ) is not None
     return {
         "id": str(user.id),
         "github_user_id": user.github_user_id,
@@ -316,8 +326,11 @@ async def read_current_user(
         "email": user.email,
         "avatar_url": user.avatar_url,
         "created_at": user.created_at.isoformat(),
-        "active_workspace_id": str(active_workspace.id),
+        "active_workspace_id": (
+            str(active_workspace.id) if active_workspace is not None else None
+        ),
         "workspaces": workspaces,
+        "has_projects": has_projects,
     }
 
 
@@ -361,6 +374,54 @@ async def activate_workspace(
     set_session_cookie(
         response,
         create_session_token(user.id, workspace_id, settings),
+        settings,
+    )
+    return response
+
+
+class WorkspaceCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/workspaces", status_code=status.HTTP_201_CREATED)
+async def create_workspace(
+    payload: WorkspaceCreate,
+    request: Request,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> JSONResponse:
+    """Create a workspace owned by the signed-in user and activate it."""
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Workspace name is required",
+        )
+    slug = await _unique_slug(session, name)
+    workspace = Workspace(name=name, slug=slug, owner_id=user.id)
+    session.add(workspace)
+    await session.flush()
+    session.add(
+        WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="owner")
+    )
+    await session.commit()
+    await session.refresh(workspace)
+    await _claim_orphan_rows(session, workspace)
+
+    settings = _settings(request)
+    response = JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content={
+            "id": str(workspace.id),
+            "name": workspace.name,
+            "slug": workspace.slug,
+            "plan_tier": workspace.plan_tier,
+            "role": "owner",
+        },
+    )
+    set_session_cookie(
+        response,
+        create_session_token(user.id, workspace.id, settings),
         settings,
     )
     return response

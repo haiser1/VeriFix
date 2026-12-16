@@ -146,7 +146,9 @@ async def _resolve_membership(
     session: AsyncSession,
     user_id: uuid.UUID,
     workspace_id: uuid.UUID | None,
-) -> tuple[Workspace, WorkspaceMember]:
+    *,
+    require: bool = True,
+) -> tuple[Workspace, WorkspaceMember] | None:
     """Return the workspace and the membership granting access to it."""
     stmt = select(WorkspaceMember).where(WorkspaceMember.user_id == user_id)
     if workspace_id is not None:
@@ -158,6 +160,8 @@ async def _resolve_membership(
     if membership is None:
         if workspace_id is not None:
             raise AuthError(status.HTTP_403_FORBIDDEN, "Not a member of this workspace")
+        if not require:
+            return None
         raise AuthError(status.HTTP_403_FORBIDDEN, "User has no workspace")
 
     workspace = await session.get(Workspace, membership.workspace_id)
@@ -196,7 +200,40 @@ async def get_current_workspace(
         _extract_token(request) or "", _settings(request)
     )
     requested = _requested_workspace_id(request) or claims.workspace_id
-    return await _resolve_membership(session, user.id, requested)
+    resolved = await _resolve_membership(session, user.id, requested)
+    if resolved is None:
+        raise AuthError(status.HTTP_403_FORBIDDEN, "User has no workspace")
+    return resolved
+
+
+async def resolve_session_workspace(
+    request: Request,
+    session: AsyncSession,
+) -> tuple[Workspace, WorkspaceMember]:
+    """Resolve the active workspace of the session without FastAPI dependencies."""
+    token = _extract_token(request)
+    if not token:
+        raise AuthError(status.HTTP_401_UNAUTHORIZED, "Authentication required")
+    claims = decode_session_token(token, _settings(request))
+    user = await session.get(User, claims.user_id)
+    if user is None:
+        raise AuthError(status.HTTP_401_UNAUTHORIZED, "Unknown session user")
+    requested = _requested_workspace_id(request) or claims.workspace_id
+    resolved = await _resolve_membership(session, user.id, requested)
+    if resolved is None:
+        raise AuthError(status.HTTP_403_FORBIDDEN, "User has no workspace")
+    return resolved
+
+
+async def get_optional_workspace(
+    request: Request,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> tuple[Workspace, WorkspaceMember] | None:
+    """Resolve the active workspace, or None for a user still onboarding."""
+    claims = decode_session_token(_extract_token(request) or "", _settings(request))
+    requested = _requested_workspace_id(request) or claims.workspace_id
+    return await _resolve_membership(session, user.id, requested, require=False)
 
 
 async def get_current_tenant(
@@ -236,7 +273,10 @@ async def get_current_tenant(
         raise AuthError(status.HTTP_401_UNAUTHORIZED, "Unknown session user")
 
     requested = _requested_workspace_id(request) or claims.workspace_id
-    workspace, member = await _resolve_membership(session, session_user.id, requested)
+    resolved = await _resolve_membership(session, session_user.id, requested)
+    if resolved is None:
+        raise AuthError(status.HTTP_403_FORBIDDEN, "User has no workspace")
+    workspace, member = resolved
     return TenantContext(
         workspace=workspace,
         member=member,

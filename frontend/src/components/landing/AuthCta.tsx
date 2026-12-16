@@ -1,6 +1,6 @@
 "use client";
 
-import { LayoutDashboard, Loader2 } from "lucide-react";
+import { FolderGit2, Loader2 } from "lucide-react";
 import Link from "next/link";
 
 import { GITHUB_LOGIN_URL, useAuthState } from "./auth";
@@ -11,7 +11,7 @@ interface AuthCtaProps {
 
 /**
  * The landing page's main call to action. Signed out it starts the GitHub
- * OAuth flow, signed in it opens the command center.
+ * OAuth flow, signed in it opens the project list.
  */
 export function AuthCta({ className }: AuthCtaProps) {
   const auth = useAuthState();
@@ -27,14 +27,15 @@ export function AuthCta({ className }: AuthCtaProps) {
     );
   }
 
-  if (auth === "signed-in") {
+  if (auth === "signed-in" || auth === "needs-workspace") {
+    const href = auth === "signed-in" ? "/projects" : "/onboarding";
     return (
       <Link
-        href="/dashboard"
+        href={href}
         className={`inline-flex items-center gap-2 rounded-xl border border-cyan-400/40 bg-cyan-400/10 px-5 py-3 text-sm font-medium text-cyan-100 transition hover:bg-cyan-400/20 ${className ?? ""}`}
       >
-        <LayoutDashboard className="h-4 w-4" />
-        Open Dashboard
+        <FolderGit2 className="h-4 w-4" />
+        {auth === "signed-in" ? "Open Projects" : "Continue setup"}
       </Link>
     );
   }

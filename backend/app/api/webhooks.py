@@ -33,6 +33,7 @@ from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
 from app.models import ObservabilityIntegration, Project
+from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import IngestResponse
 
 logger = logging.getLogger(__name__)
@@ -385,7 +386,7 @@ async def ingest_webhook(
         service = getattr(request.app.state, "remediation_service", None)
         if service is not None:
             try:
-                run_id = await service.enqueue(outcome.incident_id)
+                run_id, created = await enqueue_remediation_run(service, outcome.incident_id)
             except Exception as exc:  # noqa: BLE001 - ingestion already persisted
                 logger.exception(
                     "webhook.auto_remediation_failed",
@@ -397,7 +398,7 @@ async def ingest_webhook(
                     },
                 )
             else:
-                if run_id is not None:
+                if run_id is not None and created:
                     logger.info(
                         "webhook.remediation_queued",
                         extra={
@@ -408,6 +409,16 @@ async def ingest_webhook(
                         },
                     )
                     background_tasks.add_task(service.run, outcome.incident_id, run_id)
+                elif run_id is not None:
+                    logger.info(
+                        "webhook.remediation_already_active",
+                        extra={
+                            "event": "webhook.remediation_already_active",
+                            **webhook_fields,
+                            "incident_id": outcome.incident_id,
+                            "run_id": run_id,
+                        },
+                    )
                 else:
                     logger.info(
                         "webhook.remediation_not_queued",

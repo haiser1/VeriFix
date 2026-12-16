@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Activity,
   FolderGit2,
   Loader2,
   Pencil,
@@ -9,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { verifixApi } from "@/lib/api";
@@ -74,7 +76,7 @@ const EMPTY_FORM: ProjectFormState = {
 function toForm(project: Project): ProjectFormState {
   return {
     name: project.name,
-    repo_url: project.repo_url,
+    repo_url: project.repo_url ?? "",
     default_branch: project.default_branch,
     service_name: project.service_name ?? "",
     observability_project_slug: project.observability_project_slug ?? "",
@@ -94,7 +96,7 @@ function toForm(project: Project): ProjectFormState {
 function toPayload(form: ProjectFormState): ProjectPayload {
   return {
     name: form.name.trim(),
-    repo_url: form.repo_url.trim(),
+    repo_url: form.repo_url.trim() || null,
     default_branch: form.default_branch.trim(),
     service_name: form.service_name.trim() || null,
     observability_project_slug:
@@ -355,12 +357,11 @@ export function ProjectManager() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Repository URL">
+              <Field label="Repository URL" hint="Optional — link a repository now or later.">
                 <input
                   value={form.repo_url}
                   onChange={(event) => update("repo_url", event.target.value)}
                   placeholder="https://github.com/acme/orders-api"
-                  required
                   spellCheck={false}
                   className={inputClass}
                 />
@@ -617,9 +618,12 @@ export function ProjectManager() {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-sm font-semibold text-slate-100">
+                        <Link
+                          href={`/projects/${project.id}`}
+                          className="text-sm font-semibold text-slate-100 transition hover:text-cyan-200"
+                        >
                           {project.name}
-                        </h3>
+                        </Link>
                         <span
                           className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
                             project.is_active
@@ -632,7 +636,7 @@ export function ProjectManager() {
                         </span>
                       </div>
                       <p className="mt-1 truncate font-mono text-[10px] text-slate-500">
-                        {project.repo_url}
+                        {project.repo_url ?? "No repository linked"}
                       </p>
                       <p className="mt-1 text-[10px] text-slate-500">
                         {project.service_name || "no service name"} · branch{" "}
@@ -642,6 +646,13 @@ export function ProjectManager() {
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      <Link
+                        href={`/projects/${project.id}`}
+                        className={secondaryButtonClass}
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        Command center
+                      </Link>
                       <button
                         type="button"
                         onClick={() => void resolve(project)}

@@ -180,7 +180,7 @@ async def test_migration_backfills_legacy_rows_into_default_workspace(
 
 
 @pytest.mark.asyncio
-async def test_github_login_sets_state_and_callback_creates_tenant(
+async def test_github_login_onboarding_workspace_and_project_flow(
     client: httpx.AsyncClient,
     test_app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
@@ -245,7 +245,7 @@ async def test_github_login_sets_state_and_callback_creates_tenant(
         "/api/v1/auth/github/callback", params={"code": "abc", "state": state}
     )
     assert callback.status_code == 302
-    assert callback.headers["location"].endswith("/dashboard")
+    assert callback.headers["location"].endswith("/onboarding")
     assert "verifix_session" in client.cookies
     set_cookie = callback.headers.get("set-cookie", "")
     assert "HttpOnly" in set_cookie
@@ -260,18 +260,64 @@ async def test_github_login_sets_state_and_callback_creates_tenant(
             .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
             .where(WorkspaceMember.user_id == user.id)
         )
-        assert workspace is not None
-        assert workspace.slug == "octocat-workspace"
-        assert workspace.name == "octocat's Workspace"
+        assert workspace is None
 
     me = await client.get("/api/v1/auth/me")
     assert me.status_code == 200
     assert me.json()["github_username"] == "octocat"
+    assert me.json()["active_workspace_id"] is None
+    assert me.json()["workspaces"] == []
+    assert me.json()["has_projects"] is False
+
+    created_workspace = await client.post(
+        "/api/v1/auth/workspaces", json={"name": "Octocat Workspace"}
+    )
+    assert created_workspace.status_code == 201
+    workspace_body = created_workspace.json()
+    assert workspace_body["name"] == "Octocat Workspace"
+    assert workspace_body["slug"] == "octocat-workspace"
+    assert workspace_body["role"] == "owner"
+    workspace_id = workspace_body["id"]
+    assert "verifix_session" in client.cookies
+
+    me = await client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["active_workspace_id"] == workspace_id
+    assert me.json()["workspaces"][0]["id"] == workspace_id
     assert me.json()["workspaces"][0]["role"] == "owner"
+    assert me.json()["has_projects"] is False
+
+    # A workspace without any project still needs onboarding.
+    logout = await client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200
+    login = await client.get("/api/v1/auth/github/login")
+    state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+    callback = await client.get(
+        "/api/v1/auth/github/callback", params={"code": "abc", "state": state}
+    )
+    assert callback.status_code == 302
+    assert callback.headers["location"].endswith("/onboarding")
+
+    project = await client.post(
+        "/api/v1/projects", json={"name": "Octocat project"}
+    )
+    assert project.status_code == 201
+    assert project.json()["repo_url"] is None
+    assert project.json()["name"] == "Octocat project"
+    assert (await client.get("/api/v1/auth/me")).json()["has_projects"] is True
 
     logout = await client.post("/api/v1/auth/logout")
     assert logout.status_code == 200
     assert "verifix_session" not in client.cookies
+
+    # A returning user with a project lands on the project overview.
+    login = await client.get("/api/v1/auth/github/login")
+    state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+    callback = await client.get(
+        "/api/v1/auth/github/callback", params={"code": "abc", "state": state}
+    )
+    assert callback.status_code == 302
+    assert callback.headers["location"].endswith("/projects")
 
 
 @pytest.mark.asyncio
@@ -477,7 +523,11 @@ async def test_github_app_connect_flow_and_repository_endpoint(
     workspace, user = await _make_workspace(session_factory, "github-app")
     headers = _headers(user, workspace, settings)
 
-    install_url = await client.get("/api/v1/integrations/github/install-url", headers=headers)
+    install_url = await client.get(
+        "/api/v1/integrations/github/install-url",
+        headers=headers,
+        params={"return_to": "/onboarding?github=connected"},
+    )
     assert install_url.status_code == 200
     body = install_url.json()
     assert body["install_url"].startswith(
@@ -485,8 +535,22 @@ async def test_github_app_connect_flow_and_repository_endpoint(
     )
     state = body["state"]
     stored = json.loads(await test_app.state.redis.get(f"gh:install:{state}"))
-    assert stored == {"user_id": str(user.id), "workspace_id": str(workspace.id)}
+    assert stored == {
+        "user_id": str(user.id),
+        "workspace_id": str(workspace.id),
+        "return_to": "/onboarding?github=connected",
+    }
     assert 0 < await test_app.state.redis.ttl(f"gh:install:{state}") <= 600
+
+    unsafe = await client.get(
+        "/api/v1/integrations/github/install-url",
+        headers=headers,
+        params={"return_to": "https://evil.example/steal"},
+    )
+    unsafe_stored = json.loads(
+        await test_app.state.redis.get(f"gh:install:{unsafe.json()['state']}")
+    )
+    assert "return_to" not in unsafe_stored
 
     async def fake_get_installation(self: GitHubAppService, installation_id: int) -> dict[str, Any]:
         return {"account": {"login": "acme-org", "type": "Organization"}}
@@ -499,7 +563,7 @@ async def test_github_app_connect_flow_and_repository_endpoint(
         params={"installation_id": 4242, "state": state},
     )
     assert callback.status_code == 302
-    assert "github=connected" in callback.headers["location"]
+    assert callback.headers["location"].endswith("/onboarding?github=connected")
 
     async with session_factory() as session:
         integration = await session.scalar(
@@ -570,11 +634,25 @@ async def test_sentry_connect_flow_and_project_listing(
     workspace, user = await _make_workspace(session_factory, "sentry-app")
     headers = _headers(user, workspace, settings)
 
-    install = await client.get("/api/v1/integrations/sentry/install-url", headers=headers)
-    assert install.status_code == 200
-    assert install.json()["install_url"] == (
-        "https://sentry.io/sentry-apps/verifix-sentry/external-install/"
+    install = await client.get(
+        "/api/v1/integrations/sentry/install-url",
+        headers=headers,
+        params={"return_to": "/onboarding?sentry=connected"},
     )
+    assert install.status_code == 200
+    install_body = install.json()
+    state = install_body["state"]
+    assert install_body["install_url"] == (
+        "https://sentry.io/sentry-apps/verifix-sentry"
+        f"/external-install/?state={state}"
+    )
+    stored = json.loads(await test_app.state.redis.get(f"sentry:install:{state}"))
+    assert stored == {
+        "user_id": str(user.id),
+        "workspace_id": str(workspace.id),
+        "return_to": "/onboarding?sentry=connected",
+    }
+    assert 0 < await test_app.state.redis.ttl(f"sentry:install:{state}") <= 600
 
     async def fake_exchange(
         self: SentryAppService, installation_uuid: str, code: str
@@ -588,17 +666,30 @@ async def test_sentry_connect_flow_and_project_listing(
         }
 
     monkeypatch.setattr(SentryAppService, "exchange_authorization_code", fake_exchange)
-    callback = await client.get(
+    unauthenticated = await client.get(
         "/api/v1/integrations/sentry/callback",
-        headers=headers,
         params={
             "code": "sentry-code",
             "installationId": "install-uuid-1",
             "orgSlug": "acme-sentry",
         },
     )
+    assert unauthenticated.status_code == 401
+
+    # The callback completes from the state even without the session cookie,
+    # e.g. when the browser returns from Sentry across sites.
+    callback = await client.get(
+        "/api/v1/integrations/sentry/callback",
+        params={
+            "code": "sentry-code",
+            "installationId": "install-uuid-1",
+            "orgSlug": "acme-sentry",
+            "state": state,
+        },
+    )
     assert callback.status_code == 302
-    assert "sentry=connected" in callback.headers["location"]
+    assert callback.headers["location"].endswith("/onboarding?sentry=connected")
+    assert await test_app.state.redis.get(f"sentry:install:{state}") is None
 
     async with session_factory() as session:
         integration = await session.scalar(
@@ -638,6 +729,74 @@ async def test_sentry_connect_flow_and_project_listing(
         f"/api/v1/integrations/sentry/{integration_id}/projects", headers=other_headers
     )
     assert denied.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_sentry_callback_defaults_to_onboarding_without_a_project(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_app_slug = "verifix-sentry"
+    workspace, user = await _make_workspace(session_factory, "sentry-onboard-default")
+    headers = _headers(user, workspace, settings)
+
+    async def fake_exchange(
+        self: SentryAppService, installation_uuid: str, code: str
+    ) -> dict[str, Any]:
+        return {
+            "token": f"token-{installation_uuid}",
+            "refreshToken": f"refresh-{installation_uuid}",
+            "expiresAt": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+
+    monkeypatch.setattr(SentryAppService, "exchange_authorization_code", fake_exchange)
+
+    first_install = await client.get(
+        "/api/v1/integrations/sentry/install-url", headers=headers
+    )
+    first_state = first_install.json()["state"]
+    first_callback = await client.get(
+        "/api/v1/integrations/sentry/callback",
+        params={
+            "code": "code-1",
+            "installationId": "install-onboard-1",
+            "orgSlug": "acme",
+            "state": first_state,
+        },
+    )
+    assert first_callback.status_code == 302
+    assert first_callback.headers["location"].endswith("/onboarding?sentry=connected")
+
+    async with session_factory() as session:
+        session.add(
+            Project(
+                workspace_id=workspace.id,
+                name="orders-api",
+                repo_url="acme/orders",
+            )
+        )
+        await session.commit()
+
+    second_install = await client.get(
+        "/api/v1/integrations/sentry/install-url", headers=headers
+    )
+    second_state = second_install.json()["state"]
+    second_callback = await client.get(
+        "/api/v1/integrations/sentry/callback",
+        params={
+            "code": "code-2",
+            "installationId": "install-onboard-2",
+            "orgSlug": "acme",
+            "state": second_state,
+        },
+    )
+    assert second_callback.status_code == 302
+    assert second_callback.headers["location"].endswith(
+        "/manage?tab=integrations&sentry=connected"
+    )
 
 
 @pytest.mark.asyncio

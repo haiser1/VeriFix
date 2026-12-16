@@ -329,7 +329,7 @@ write** for the target repository. Never commit the token. `ALLOW_LOCAL_REPOS`
 stays `false` outside tests, and `GITHUB_PR_BASE_BRANCH` defaults to `main`.
 
 For live Phase 3 remediation, configure `LLM_PROVIDER` (`openai`,
-`openai_compatible`, `openrouter`, `groq`, or `ollama`), `LLM_MODEL`, and
+`openai_compatible`, `openrouter`, `groq`, `google`, or `ollama`), `LLM_MODEL`, and
 `LLM_API_KEY` in the environment or through `/api/v1/integrations/llm`; set
 `LLM_API_BASE` for a custom OpenAI-compatible gateway. The Phase 3 DoD uses a
 scripted deterministic LLM and does not require a hosted model or API key.

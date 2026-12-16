@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, cast
 
 import httpx
@@ -136,6 +137,14 @@ async def test_enqueue_reuses_active_run_and_creates_new_terminal_run(
         async with session_factory() as session:
             run = await session.get(RemediationRun, "run-active")
             assert run is not None
+            run.status = "awaiting_approval"
+            await session.commit()
+
+        assert await service.enqueue("incident-enqueue") == "run-active"
+
+        async with session_factory() as session:
+            run = await session.get(RemediationRun, "run-active")
+            assert run is not None
             run.status = "escalated"
             await session.commit()
 
@@ -160,6 +169,75 @@ async def test_enqueue_reuses_active_run_and_creates_new_terminal_run(
     assert len(runs) == 2
     assert incident is not None
     assert incident.last_run_id == new_run_id
+
+
+@pytest.mark.asyncio
+async def test_concurrent_enqueue_creates_one_active_run_per_incident(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-concurrent")
+    service = RemediationService(
+        settings=Settings(
+            database_url="sqlite+aiosqlite://",
+            redis_url="redis://fake:6379/0",
+        ),
+        session_factory=session_factory,
+        redis=None,
+        sandbox_runner=cast(Any, _NoopSandbox()),
+    )
+    try:
+        outcomes = await asyncio.gather(
+            *(service.enqueue_run("incident-concurrent") for _ in range(5))
+        )
+    finally:
+        service.close()
+
+    run_ids = {run_id for run_id, _ in outcomes}
+    assert len(run_ids) == 1
+    assert sum(1 for _, created in outcomes if created) == 1
+
+    async with session_factory() as session:
+        runs = (
+            (
+                await session.execute(
+                    select(RemediationRun).where(
+                        RemediationRun.incident_id == "incident-concurrent"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(runs) == 1
+
+
+@pytest.mark.asyncio
+async def test_remediation_endpoint_does_not_schedule_duplicate_active_run(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-active")
+
+    class _ActiveService:
+        def __init__(self) -> None:
+            self.ran: list[tuple[str, str | None]] = []
+
+        async def enqueue_run(self, incident_id: str) -> tuple[str, bool]:
+            return "run-existing", False
+
+        async def run(self, incident_id: str, run_id: str | None = None) -> None:
+            self.ran.append((incident_id, run_id))
+
+    service = _ActiveService()
+    test_app.state.remediation_service = service
+
+    response = await client.post("/api/v1/incidents/incident-active/remediate")
+
+    assert response.status_code == 202
+    assert response.json()["run_id"] == "run-existing"
+    assert "already active" in response.json()["message"]
+    assert service.ran == []
 
 
 @pytest.mark.asyncio

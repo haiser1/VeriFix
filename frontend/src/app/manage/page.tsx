@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  ArrowLeft,
   Box,
   FolderGit2,
   GitBranch,
@@ -71,13 +70,15 @@ export default function ManagePage() {
               </p>
             </div>
           </div>
-          <Link
-            href="/dashboard"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-slate-200"
-          >
-            <ArrowLeft className="h-3 w-3" />
-            Command center
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/projects"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
+            >
+              <FolderGit2 className="h-3 w-3" />
+              Projects
+            </Link>
+          </div>
         </div>
       </header>
 
