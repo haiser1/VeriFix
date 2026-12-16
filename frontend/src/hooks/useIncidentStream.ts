@@ -43,6 +43,7 @@ export function useIncidentStream({
     const connect = () => {
       source = new EventSource(
         traceStreamUrl(incidentId, runId, lastEventId),
+        { withCredentials: true },
       );
       setState("connecting");
 

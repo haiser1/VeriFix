@@ -47,6 +47,7 @@ class IncidentRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     incident_id: str
+    workspace_id: UUID
     fingerprint: str
     source: str
     service_name: str
@@ -189,9 +190,14 @@ class VcsIntegrationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    workspace_id: UUID
     name: str
     provider: str
     api_url: str
+    auth_mode: str = "github_app"
+    installation_id: int | None = None
+    account_login: str | None = None
+    account_type: str | None = None
     token_hint: str | None
     last_tested_at: datetime | None
     last_test_status: str | None
@@ -238,11 +244,15 @@ class ObservabilityIntegrationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    workspace_id: UUID
     name: str
     provider: str
     api_url: str | None
     logs_url: str | None
     org_slug: str | None
+    auth_mode: str = "sentry_app"
+    installation_uuid: str | None = None
+    token_expires_at: datetime | None = None
     token_hint: str | None
     has_webhook_secret: bool = False
     last_tested_at: datetime | None
@@ -288,6 +298,7 @@ class LlmIntegrationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    workspace_id: UUID
     name: str
     provider: str
     base_url: str | None
@@ -336,6 +347,7 @@ class NotificationIntegrationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    workspace_id: UUID
     name: str
     provider: str
     webhook_hint: str | None
@@ -407,6 +419,7 @@ class ProjectRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    workspace_id: UUID
     name: str
     repo_url: str
     default_branch: str

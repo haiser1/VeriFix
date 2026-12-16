@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -140,7 +141,7 @@ class RemediationService:
                         },
                     )
                     return active.run_id
-                run = _new_run(incident_id)
+                run = _new_run(incident_id, incident.workspace_id)
                 session.add(run)
                 incident.last_run_id = run.run_id
                 await session.commit()
@@ -239,7 +240,12 @@ class RemediationService:
                 # Build the repo-aware image first so the resolved config below
                 # carries the freshly built tag instead of a stale one.
                 await self._ensure_sandbox_image(session, incident.repo_url)
-                config = await resolve_project_config(session, incident.repo_url, self._settings)
+                config = await resolve_project_config(
+                    session,
+                    incident.repo_url,
+                    self._settings,
+                    workspace_id=incident.workspace_id,
+                )
             logger.info(
                 "remediation.config_resolved",
                 extra={
@@ -490,11 +496,12 @@ class RemediationService:
         await self._publisher.emit(event)
 
 
-def _new_run(incident_id: str) -> RemediationRun:
+def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:
     run_id = uuid4().hex
     return RemediationRun(
         run_id=run_id,
         incident_id=incident_id,
+        workspace_id=workspace_id,
         thread_id=run_id,
         status="queued",
     )

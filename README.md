@@ -12,7 +12,7 @@ approval.
 > Project context: `project_context_for_ai_coding_agents.md` · Third-party log:
 > `DISCLOSURES.md`.
 
-## Current status — Phase 4 command center (live trace UI + HITL)
+## Current status — Phase 5 hardening (multi-tenant auth, connectors, and docs)
 
 > Known Phase 3 limitations and deferred follow-ups:
 > `PHASE3_SHORTCOMINGS.md`.
@@ -114,6 +114,69 @@ Phase 4 (live trace UI and human approval):
 - `POST /api/v1/demo/simulate` is disabled unless `ENABLE_DEMO_ENDPOINTS=true`.
   It ingests a seeded promo, FX, or inventory payload, deduplicates through the
   existing path, and optionally queues remediation.
+
+Phase 5 (multi-tenant auth, connectors, and hardening):
+
+- Multi-tenant workspaces with GitHub OAuth2 login and an HS256 HttpOnly
+  `verifix_session` cookie whose signed claims carry the user id and the active
+  workspace id. Every request resolves its tenant from that claim and verifies
+  the membership in the database (401 for a missing/invalid session, 403 for a
+  workspace the user is not a member of), with a legacy single-tenant fallback
+  to the default system workspace.
+- One-click GitHub App install flow (RS256 App JWT, Redis-cached installation
+  tokens, no plaintext token persistence) and Sentry Public Integration install
+  flow (Fernet-encrypted access/refresh tokens refreshed under a per-integration
+  lock). Manual `manual_pat` and `manual_token` modes remain supported.
+- Public Sentry integration webhooks verify `Sentry-Hook-Signature` in constant
+  time and route strictly by `installation.uuid` + project slug within the
+  owning workspace; unknown installs/signatures/unlinked projects fail closed.
+- Global sandbox presets (`workspace_id IS NULL`) are readable by every
+  workspace but mutable only by their owning workspace.
+- Fault-tolerance tests cover unreproducible-bug escalation (`needs_human_repro`
+  path), stagnant patch early exit, and LLM rate-limit/timeout retry recovery.
+- Idempotent schema migration backfills legacy rows into the default workspace,
+  preserves PostgreSQL NOT NULL/FK guarantees, and uses compatible UUID columns
+  on SQLite.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    UI[Next.js command center]
+    Sentry[Sentry / OTLP webhooks]
+    Demo[demo-target-service]
+  end
+  subgraph Backend[FastAPI backend]
+    Auth[GitHub OAuth sessions<br/>workspaces + memberships]
+    API[Tenant-scoped REST + SSE]
+    Ingest[Scrub + dedup + parse]
+    Graph[LangGraph cyclic agents]
+    Resolver[ResolvedProjectConfig<br/>5-table hub-and-spoke]
+  end
+  subgraph Infra
+    PG[(PostgreSQL 16)]
+    Redis[(Redis 7)]
+    Docker[Ephemeral sandbox<br/>Docker socket]
+  end
+  GitHub[GitHub App / PR API]
+  LLM[OpenAI-compatible LLM]
+  UI --> Auth
+  UI --> API
+  Sentry --> Ingest
+  Demo --> Sentry
+  Auth --> PG
+  API --> PG
+  API --> Redis
+  API --> Graph
+  Graph --> Resolver
+  Graph --> Docker
+  Graph --> GitHub
+  Graph --> LLM
+  Ingest --> PG
+  Ingest --> Redis
+  Graph --> PG
+```
 
 ## Prerequisites
 
@@ -282,6 +345,40 @@ restarts. If it is empty, startup generates an ephemeral key and logs a warning;
 generate a stable key with
 `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 
+### Multi-tenant sign-in and 1-click connectors
+
+Single-tenant self-hosted installs keep working without configuration: until the
+first GitHub OAuth user signs in, requests fall back to the seeded default
+workspace. To enable workspaces and the 1-click connectors, set in the root
+`.env` / `backend/.env`:
+
+```bash
+JWT_SECRET_KEY=<long random secret>
+FRONTEND_URL=https://your-frontend.example.com
+BACKEND_PUBLIC_URL=https://api.example.com
+# Use "none" when the frontend and the API are on different sites.
+SESSION_COOKIE_SAMESITE=lax
+GITHUB_CLIENT_ID=<GitHub OAuth App client id>
+GITHUB_CLIENT_SECRET=<GitHub OAuth App client secret>
+GITHUB_APP_ID=<GitHub App numeric id>
+GITHUB_APP_SLUG=<GitHub App slug>
+GITHUB_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+SENTRY_APP_SLUG=<Sentry app slug>
+SENTRY_CLIENT_ID=<Sentry app client id>
+SENTRY_CLIENT_SECRET=<Sentry app client secret>
+```
+
+- GitHub OAuth callback URL: `{backend}/api/v1/auth/github/callback`.
+- GitHub App install callback URL: `{backend}/api/v1/integrations/github/callback`.
+- Sentry Public Integration callback URL: `{backend}/api/v1/integrations/sentry/callback`.
+- The Sentry webhook URL is `{backend}/api/v1/webhooks/sentry`; configure the
+  same client secret as `SENTRY_CLIENT_SECRET` so HMAC verification succeeds.
+- The session cookie carries the signed user id and active workspace id, so the
+  browser sends no credential header. Missing sessions return 401, and a
+  workspace the user is not a member of returns 403. The header
+  `X-Workspace-ID` is an optional override for API clients and is still
+  checked against the membership table.
+
 ### 2. Start dependencies
 
 ```bash
@@ -383,11 +480,52 @@ graph and trace console show triage, reproduction, patch/verify retries, and the
 approval gate. Approve or reject in the Human review panel. Approval never merges
 the pull request; merging remains a GitHub action.
 
+## Judge walkthrough (local or live URL)
+
+1. Open the command center (local `http://localhost:3000`, or the deployed
+   `FRONTEND_URL`). Sign in with GitHub when multi-tenant mode is enabled; a
+   local self-hosted stack also works in single-tenant fallback mode.
+2. Open **Settings / Integrations** to inspect the active workspace and connect
+   VCS, observability, LLM, and notification spokes (hints only; secrets never
+   render). A project can be created from a GitHub `repo_url`, which provisions
+   its sandbox profile.
+3. Trigger a seeded production incident with the **Simulate** button (requires
+   `ENABLE_DEMO_ENDPOINTS=true`) or run the simulator script against the demo
+   service. Confirm deduplication shows one incident with the occurrence count.
+4. Watch the live SSE trace: triage, reproduction, patch, verifier retry or
+   stagnation escalation, and PR creation. Review the rendered diff and changed
+   files, then approve or reject at the human gate; approval leaves the PR open
+   for a human to merge on GitHub.
+5. For API-level verification, run `curl http://localhost:8000/api/v1/incidents`
+   or `GET /api/v1/incidents/{id}/trace`; `GET /healthz` reports database and
+   Redis readiness.
+
+### Deploy the full stack to a VPS
+
+The backend container needs `/var/run/docker.sock` for sandbox execution. On a
+fresh Linux VM with Docker Compose v2:
+
+```bash
+# DNS points api.example.com and app.example.com at the VM.
+cp .env.example .env   # set JWT_SECRET_KEY, OAuth/App/Sentry keys, LLM/GitHub keys
+docker compose up --build -d
+docker compose ps
+curl https://api.example.com/healthz
+```
+
+Terminate TLS with a reverse proxy (Caddy or nginx) in front of `:8000`
+(backend) and `:3000` (frontend, or a production Next.js build), set
+`FRONTEND_URL=https://app.example.com`, and
+`NEXT_PUBLIC_VERIFIX_API_URL=https://api.example.com`. Never expose PostgreSQL,
+Redis, or the Docker socket publicly. Back up PostgreSQL and keep the same
+`VERIFIX_ENCRYPTION_KEY` + `JWT_SECRET_KEY` across restarts; rotating the
+encryption key without re-encrypting stored secrets fails closed.
+
 ## Tests and quality checks
 
 ```bash
 cd backend
-uv run pytest -m "not integration"     # fast unit suite (159 passed)
+uv run pytest -m "not integration"     # fast unit suite (255 passed)
 uv run pytest -m integration           # real Docker sandbox checks
 uv run mypy app tests
 uv run ruff check app tests

@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
+from app.core.auth import get_current_tenant
 from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import Incident, RemediationEvent, RemediationRun, utcnow
 from app.orchestrator.events import RedisEventPublisher
@@ -21,6 +23,8 @@ from app.tools.github_pr import GitHubError, GitHubPRClient
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/incidents", tags=["hitl"])
+
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
 
 Decision = Literal["approved", "rejected"]
 
@@ -33,12 +37,14 @@ async def approve_incident(
     incident_id: str,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     body: HitlDecisionRequest | None = None,
 ) -> HitlDecisionResponse:
     return await _decide(
         incident_id,
         request,
         session,
+        tenant,
         body or HitlDecisionRequest(),
         decision="approved",
     )
@@ -52,12 +58,14 @@ async def reject_incident(
     incident_id: str,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     body: HitlDecisionRequest | None = None,
 ) -> HitlDecisionResponse:
     return await _decide(
         incident_id,
         request,
         session,
+        tenant,
         body or HitlDecisionRequest(),
         decision="rejected",
     )
@@ -67,11 +75,17 @@ async def _decide(
     incident_id: str,
     request: Request,
     session: AsyncSession,
+    tenant: TenantContext,
     body: HitlDecisionRequest,
     *,
     decision: Decision,
 ) -> HitlDecisionResponse:
-    incident = await session.get(Incident, incident_id)
+    incident = await session.scalar(
+        select(Incident).where(
+            Incident.incident_id == incident_id,
+            scope_to_workspace(Incident.workspace_id, tenant),
+        )
+    )
     if incident is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -119,6 +133,7 @@ async def _decide(
             event_id=event.event_id,
             run_id=event.run_id,
             incident_id=event.incident_id,
+            workspace_id=incident.workspace_id,
             node=event.node,
             event_type=event.event_type,
             message=event.message,
@@ -179,6 +194,7 @@ async def _close_rejected_pr(
             incident.repo_url,
             settings,
             service_name=incident.service_name,
+            workspace_id=incident.workspace_id,
         )
     except ConfigResolutionError as exc:
         logger.warning("Could not resolve config to close PR: %s", exc)

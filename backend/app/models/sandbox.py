@@ -6,11 +6,11 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
-from app.models.incident import utcnow
+from app.models.tenant import utcnow
 
 if TYPE_CHECKING:
     from app.models.integrations import Project
@@ -22,6 +22,12 @@ class SandboxProfile(Base):
     __tablename__ = "sandbox_profiles"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(String(128))
     generation_mode: Mapped[str] = mapped_column(String(24), default="auto_repo")
     ecosystem: Mapped[str] = mapped_column(String(32), index=True)

@@ -22,6 +22,7 @@ import { IncidentHeader } from "@/components/IncidentHeader";
 import { IncidentList } from "@/components/IncidentList";
 import { SummaryPanel } from "@/components/SummaryPanel";
 import { TraceConsole } from "@/components/TraceConsole";
+import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useIncidentStream } from "@/hooks/useIncidentStream";
 import { ApiError, verifixApi } from "@/lib/api";
 import type {
@@ -360,6 +361,7 @@ export default function HomePage() {
               <Settings className="h-3 w-3" />
               Manage
             </Link>
+            <WorkspaceSwitcher />
             <DemoControls busyScenario={demoBusy} onSimulate={handleDemo} />
           </div>
         </div>

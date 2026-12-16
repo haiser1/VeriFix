@@ -9,13 +9,14 @@ from sqlalchemy import JSON, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
+from app.models.tenant import TenantScopedMixin
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class RemediationRun(Base):
+class RemediationRun(TenantScopedMixin, Base):
     __tablename__ = "remediation_runs"
 
     run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -39,7 +40,7 @@ class RemediationRun(Base):
     )
 
 
-class RemediationEvent(Base):
+class RemediationEvent(TenantScopedMixin, Base):
     __tablename__ = "remediation_events"
 
     event_id: Mapped[str] = mapped_column(String(32), primary_key=True)

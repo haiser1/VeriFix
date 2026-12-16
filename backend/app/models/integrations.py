@@ -6,17 +6,26 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, String, Text, Uuid
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    String,
+    Text,
+    Uuid,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 
 from app.db import Base
-from app.models.incident import utcnow
+from app.models.tenant import TenantScopedMixin, utcnow
 
 if TYPE_CHECKING:
     from app.models.sandbox import SandboxProfile
 
 
-class VcsIntegration(Base):
+class VcsIntegration(TenantScopedMixin, Base):
     """Version-control provider credentials and endpoint."""
 
     __tablename__ = "vcs_integrations"
@@ -25,6 +34,12 @@ class VcsIntegration(Base):
     name: Mapped[str] = mapped_column(String(128))
     provider: Mapped[str] = mapped_column(String(32), default="github")
     api_url: Mapped[str] = mapped_column(String(512), default="https://api.github.com")
+    auth_mode: Mapped[str] = mapped_column(String(24), default="github_app")
+    installation_id: Mapped[int | None] = mapped_column(
+        BigInteger, unique=True, index=True, nullable=True
+    )
+    account_login: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    account_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     token_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -39,7 +54,7 @@ class VcsIntegration(Base):
     projects: Mapped[list[Project]] = relationship(back_populates="vcs_integration")
 
 
-class ObservabilityIntegration(Base):
+class ObservabilityIntegration(TenantScopedMixin, Base):
     """Sentry/OTLP endpoint, credentials, and webhook signing secret."""
 
     __tablename__ = "observability_integrations"
@@ -50,6 +65,14 @@ class ObservabilityIntegration(Base):
     api_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     logs_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     org_slug: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    auth_mode: Mapped[str] = mapped_column(String(24), default="sentry_app")
+    installation_uuid: Mapped[str | None] = mapped_column(
+        String(64), unique=True, index=True, nullable=True
+    )
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     encrypted_api_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     token_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
     encrypted_webhook_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -65,7 +88,7 @@ class ObservabilityIntegration(Base):
     projects: Mapped[list[Project]] = relationship(back_populates="observability_integration")
 
 
-class LlmIntegration(Base):
+class LlmIntegration(TenantScopedMixin, Base):
     """Provider/model/API-key configuration for agent inference."""
 
     __tablename__ = "llm_integrations"
@@ -90,7 +113,7 @@ class LlmIntegration(Base):
     projects: Mapped[list[Project]] = relationship(back_populates="llm_integration")
 
 
-class NotificationIntegration(Base):
+class NotificationIntegration(TenantScopedMixin, Base):
     """Outbound notification target such as a Slack webhook."""
 
     __tablename__ = "notification_integrations"
@@ -109,7 +132,7 @@ class NotificationIntegration(Base):
     projects: Mapped[list[Project]] = relationship(back_populates="notification_integration")
 
 
-class Project(Base):
+class Project(TenantScopedMixin, Base):
     """Hub project linking one record from each integration spoke."""
 
     __tablename__ = "projects"
@@ -122,6 +145,7 @@ class Project(Base):
         String(128), unique=True, index=True, nullable=True
     )
     observability_project_slug: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    sentry_project_slug = synonym("observability_project_slug")
     vcs_integration_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("vcs_integrations.id", ondelete="SET NULL"),

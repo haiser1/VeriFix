@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -31,6 +32,29 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     webhook_api_key: str | None = None
     max_payload_bytes: int = 1_000_000
+
+    # Multi-tenant session auth (GitHub OAuth2 -> HttpOnly JWT session cookie).
+    jwt_secret_key: str = ""
+    jwt_expire_minutes: int = 10_080
+    frontend_url: str = "http://localhost:3000"
+    # Public base URL of this API (used for OAuth redirect_uri). Empty means
+    # "derive it from the incoming request".
+    backend_public_url: str = ""
+    # "lax" for same-site deployments, "none" when the frontend and the API
+    # live on different sites (cross-site cookies require Secure).
+    session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+
+    # GitHub App (1-click installation) and GitHub OAuth2 login.
+    github_app_id: str = ""
+    github_app_slug: str = ""
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    github_private_key: str = ""
+
+    # Sentry Public Integration (1-click install).
+    sentry_app_slug: str = ""
+    sentry_client_id: str = ""
+    sentry_client_secret: str = ""
 
     sandbox_timeout_seconds: int = 30
     sandbox_mem_limit: str = "512m"

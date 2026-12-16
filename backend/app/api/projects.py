@@ -12,8 +12,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
+from app.core.auth import get_current_tenant
 from app.core.config_resolver import ConfigResolutionError, resolve_project_config
 from app.core.logging_config import safe_error, safe_repo_slug
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import (
     LlmIntegration,
@@ -35,10 +37,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
+
 
 async def _verify_fk_targets(
     session: AsyncSession,
     *,
+    workspace_id: UUID,
     vcs_id: UUID | None = None,
     obs_id: UUID | None = None,
     llm_id: UUID | None = None,
@@ -53,7 +58,16 @@ async def _verify_fk_targets(
         (SandboxProfile, sandbox_id, "sandbox_profile_id"),
     ]
     for model, target_id, field_name in checks:
-        if target_id is not None and await session.get(model, target_id) is None:
+        if target_id is None:
+            continue
+        record = await session.get(model, target_id)
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Referenced {field_name} ({target_id}) not found",
+            )
+        owner = getattr(record, "workspace_id", None)
+        if owner is not None and owner != workspace_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Referenced {field_name} ({target_id}) not found",
@@ -63,9 +77,12 @@ async def _verify_fk_targets(
 @router.get("", response_model=list[ProjectRead])
 async def list_projects(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[ProjectRead]:
     result = await session.execute(
-        select(Project).order_by(Project.created_at.asc(), Project.id.asc())
+        select(Project)
+        .where(scope_to_workspace(Project.workspace_id, tenant))
+        .order_by(Project.created_at.asc(), Project.id.asc())
     )
     return [ProjectRead.model_validate(item) for item in result.scalars()]
 
@@ -75,9 +92,11 @@ async def create_project(
     payload: ProjectCreate,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ProjectRead:
     await _verify_fk_targets(
         session,
+        workspace_id=tenant.workspace_id,
         vcs_id=payload.vcs_integration_id,
         obs_id=payload.observability_integration_id,
         llm_id=payload.llm_integration_id,
@@ -85,6 +104,7 @@ async def create_project(
         sandbox_id=payload.sandbox_profile_id,
     )
     record = Project(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         repo_url=payload.repo_url,
         default_branch=payload.default_branch,
@@ -126,7 +146,11 @@ async def _auto_provision_sandbox(
     settings: Settings = request.app.state.settings
     try:
         config = await resolve_project_config(
-            session, repo_url=record.repo_url, settings=settings
+            session,
+            repo_url=record.repo_url,
+            settings=settings,
+            workspace_id=record.workspace_id,
+            redis=getattr(request.app.state, "redis", None),
         )
         await ensure_auto_sandbox_profile(session, record, config)
     except Exception as exc:  # noqa: BLE001 - provisioning must not block the request
@@ -145,8 +169,14 @@ async def _auto_provision_sandbox(
 async def get_project(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ProjectRead:
-    record = await session.get(Project, project_id)
+    record = await session.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            scope_to_workspace(Project.workspace_id, tenant),
+        )
+    )
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -162,8 +192,14 @@ async def update_project(
     payload: ProjectUpdate,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ProjectRead:
-    record = await session.get(Project, project_id)
+    record = await session.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            scope_to_workspace(Project.workspace_id, tenant),
+        )
+    )
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -172,6 +208,7 @@ async def update_project(
 
     await _verify_fk_targets(
         session,
+        workspace_id=tenant.workspace_id,
         vcs_id=payload.vcs_integration_id
         if "vcs_integration_id" in payload.model_fields_set
         else None,
@@ -239,8 +276,14 @@ async def update_project(
 async def delete_project(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
-    record = await session.get(Project, project_id)
+    record = await session.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            scope_to_workspace(Project.workspace_id, tenant),
+        )
+    )
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -255,8 +298,14 @@ async def get_project_resolved_status(
     project_id: UUID,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ProjectResolvedStatusRead:
-    record = await session.get(Project, project_id)
+    record = await session.scalar(
+        select(Project).where(
+            Project.id == project_id,
+            scope_to_workspace(Project.workspace_id, tenant),
+        )
+    )
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -265,7 +314,11 @@ async def get_project_resolved_status(
     settings: Settings = request.app.state.settings
     try:
         resolved = await resolve_project_config(
-            session, repo_url=record.repo_url, settings=settings
+            session,
+            repo_url=record.repo_url,
+            settings=settings,
+            workspace_id=tenant.workspace_id,
+            redis=getattr(request.app.state, "redis", None),
         )
     except ConfigResolutionError as exc:
         raise HTTPException(

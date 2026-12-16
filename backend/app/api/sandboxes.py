@@ -15,10 +15,13 @@ from fastapi import (
     status,
 )
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.core.auth import get_current_tenant
 from app.core.logging_config import bind_log_context, safe_error
+from app.core.tenancy import TenantContext
 from app.db import SessionFactory, get_db_session
 from app.models import SandboxProfile, utcnow
 from app.sandbox.builder import SandboxImageBuilder
@@ -34,6 +37,8 @@ from app.schemas.sandbox import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
+
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
 
 _BUILD_FIELDS = frozenset({"ecosystem", "base_image", "system_packages", "language_packages"})
 
@@ -75,6 +80,36 @@ SANDBOX_PRESETS: tuple[SandboxPresetResponse, ...] = (
         default_test_command="go test ./...",
     ),
 )
+
+
+def _readable_scope(tenant: TenantContext) -> ColumnElement[bool]:
+    return or_(
+        SandboxProfile.workspace_id == tenant.workspace_id,
+        SandboxProfile.workspace_id.is_(None),
+    )
+
+
+async def _profile_or_404(
+    session: AsyncSession,
+    profile_id: UUID,
+    tenant: TenantContext,
+    *,
+    mutable: bool = False,
+) -> SandboxProfile:
+    scope = (
+        SandboxProfile.workspace_id == tenant.workspace_id
+        if mutable
+        else _readable_scope(tenant)
+    )
+    record = await session.scalar(
+        select(SandboxProfile).where(SandboxProfile.id == profile_id, scope)
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sandbox profile not found",
+        )
+    return record
 
 
 def _profile_payload(record: SandboxProfile) -> dict[str, object]:
@@ -193,9 +228,12 @@ async def list_sandbox_presets() -> list[SandboxPresetResponse]:
 @router.get("", response_model=list[SandboxProfileResponse])
 async def list_sandbox_profiles(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[SandboxProfileResponse]:
     result = await session.execute(
-        select(SandboxProfile).order_by(SandboxProfile.created_at.asc(), SandboxProfile.id.asc())
+        select(SandboxProfile)
+        .where(_readable_scope(tenant))
+        .order_by(SandboxProfile.created_at.asc(), SandboxProfile.id.asc())
     )
     return [SandboxProfileResponse.model_validate(record) for record in result.scalars()]
 
@@ -208,6 +246,7 @@ async def list_sandbox_profiles(
 async def create_sandbox_profile(
     payload: SandboxProfileCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> SandboxProfileResponse:
     config_hash = compute_config_hash(
         payload.ecosystem,
@@ -216,6 +255,7 @@ async def create_sandbox_profile(
         payload.language_packages,
     )
     record = SandboxProfile(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         generation_mode=payload.generation_mode,
         ecosystem=payload.ecosystem,
@@ -239,13 +279,9 @@ async def create_sandbox_profile(
 async def get_sandbox_profile(
     profile_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> SandboxProfileResponse:
-    record = await session.get(SandboxProfile, profile_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Sandbox profile not found",
-        )
+    record = await _profile_or_404(session, profile_id, tenant)
     return SandboxProfileResponse.model_validate(record)
 
 
@@ -254,13 +290,9 @@ async def update_sandbox_profile(
     profile_id: UUID,
     payload: SandboxProfileUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> SandboxProfileResponse:
-    record = await session.get(SandboxProfile, profile_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Sandbox profile not found",
-        )
+    record = await _profile_or_404(session, profile_id, tenant, mutable=True)
 
     merged = _profile_payload(record)
     for field in payload.model_fields_set:
@@ -299,13 +331,9 @@ async def update_sandbox_profile(
 async def delete_sandbox_profile(
     profile_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
-    record = await session.get(SandboxProfile, profile_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Sandbox profile not found",
-        )
+    record = await _profile_or_404(session, profile_id, tenant, mutable=True)
     await session.delete(record)
     await session.commit()
 
@@ -340,14 +368,10 @@ async def build_sandbox_profile(
     background_tasks: BackgroundTasks,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     force: bool = False,
 ) -> SandboxProfileResponse:
-    record = await session.get(SandboxProfile, profile_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Sandbox profile not found",
-        )
+    record = await _profile_or_404(session, profile_id, tenant, mutable=True)
 
     record.build_status = "building"
     record.build_error = None

@@ -1,0 +1,870 @@
+"""Multi-tenant auth, GitHub App, and Sentry integration coverage."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fakeredis.aioredis import FakeRedis
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from app.config import Settings
+from app.core.auth import create_session_token
+from app.core.security import decrypt_secret, encrypt_secret
+from app.core.tenancy import (
+    DEFAULT_WORKSPACE_ID,
+    DEFAULT_WORKSPACE_SLUG,
+    SYSTEM_USER_ID,
+)
+from app.db import Base, SessionFactory
+from app.integrations.github_app import (
+    GitHubAppService,
+    generate_app_jwt,
+    get_installation_token,
+    normalize_private_key,
+)
+from app.integrations.sentry_app import SentryAppService, get_valid_sentry_token
+from app.migrations import ensure_schema_compatibility
+from app.models import (
+    Incident,
+    LlmIntegration,
+    NotificationIntegration,
+    ObservabilityIntegration,
+    Project,
+    RemediationEvent,
+    RemediationRun,
+    SandboxProfile,
+    User,
+    VcsIntegration,
+    Workspace,
+    WorkspaceMember,
+)
+from tests.conftest import make_sentry_payload
+
+
+def _rsa_private_key() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return pem.decode("utf-8")
+
+
+def _rsa_public_key(private_pem: str) -> str:
+    private_key = serialization.load_pem_private_key(private_pem.encode(), password=None)
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+
+
+async def _make_workspace(
+    session_factory: SessionFactory,
+    slug: str,
+) -> tuple[SimpleNamespace, SimpleNamespace]:
+    async with session_factory() as session:
+        user = User(
+            github_user_id=abs(hash(slug)) % 1_000_000 + 20_000,
+            github_username=f"oauth-{slug}",
+        )
+        session.add(user)
+        await session.flush()
+        workspace = Workspace(name=f"{slug} workspace", slug=slug, owner_id=user.id)
+        session.add(workspace)
+        await session.flush()
+        session.add(
+            WorkspaceMember(workspace_id=workspace.id, user_id=user.id, role="owner")
+        )
+        workspace_id = workspace.id
+        slug_value = workspace.slug
+        user_id = user.id
+        username = user.github_username
+        await session.commit()
+        return (
+            SimpleNamespace(id=workspace_id, slug=slug_value),
+            SimpleNamespace(id=user_id, github_username=username),
+        )
+
+
+def _headers(
+    user: SimpleNamespace, workspace: SimpleNamespace, settings: Settings
+) -> dict[str, str]:
+    token = create_session_token(user.id, workspace.id, settings)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_tenant_schema_contract() -> None:
+    for model in (
+        Project,
+        Incident,
+        RemediationEvent,
+        RemediationRun,
+        VcsIntegration,
+        ObservabilityIntegration,
+        LlmIntegration,
+        NotificationIntegration,
+    ):
+        column = model.__table__.c.workspace_id
+        assert column.nullable is False
+        assert column.foreign_keys
+    assert SandboxProfile.__table__.c.workspace_id.nullable is True
+    assert VcsIntegration.__table__.c.auth_mode.default.arg == "github_app"
+    assert ObservabilityIntegration.__table__.c.auth_mode.default.arg == "sentry_app"
+    assert "installation_id" in VcsIntegration.__table__.c
+    assert "installation_uuid" in ObservabilityIntegration.__table__.c
+    assert "org_slug" in ObservabilityIntegration.__table__.c
+    assert "encrypted_refresh_token" in ObservabilityIntegration.__table__.c
+    assert "token_expires_at" in ObservabilityIntegration.__table__.c
+    for tenant_model in (User, Workspace, WorkspaceMember):
+        assert tenant_model.__tablename__ in Base.metadata.tables
+
+
+@pytest.mark.asyncio
+async def test_migration_backfills_legacy_rows_into_default_workspace(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tenant.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(
+                "CREATE TABLE projects ("
+                "id TEXT PRIMARY KEY, name TEXT, repo_url TEXT, updated_at TEXT)"
+            )
+            await connection.exec_driver_sql(
+                "INSERT INTO projects (id, name, repo_url) VALUES ('p1', 'Legacy', 'acme/legacy')"
+            )
+            await connection.run_sync(ensure_schema_compatibility)
+            await connection.run_sync(ensure_schema_compatibility)
+
+        async with engine.connect() as connection:
+            project_row = (
+                await connection.exec_driver_sql(
+                    "SELECT workspace_id FROM projects WHERE id = 'p1'"
+                )
+            ).first()
+            user_count = (
+                await connection.exec_driver_sql("SELECT COUNT(*) FROM users")
+            ).scalar_one()
+            workspace_slug = (
+                await connection.exec_driver_sql("SELECT slug FROM workspaces")
+            ).scalar_one()
+            member_count = (
+                await connection.exec_driver_sql("SELECT COUNT(*) FROM workspace_members")
+            ).scalar_one()
+
+        assert project_row is not None
+        stored = str(project_row[0]).replace("-", "")
+        assert stored == DEFAULT_WORKSPACE_ID.hex
+        assert user_count == 1
+        assert workspace_slug == DEFAULT_WORKSPACE_SLUG
+        assert member_count == 1
+        assert SYSTEM_USER_ID is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_github_login_sets_state_and_callback_creates_tenant(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.github_client_id = "client-id"
+    settings.github_client_secret = "client-secret"
+
+    login = await client.get("/api/v1/auth/github/login")
+    assert login.status_code == 302
+    location = urlparse(login.headers["location"])
+    query = parse_qs(location.query)
+    state = query["state"][0]
+    assert query["scope"][0] == "read:user,user:email"
+    assert query["client_id"][0] == "client-id"
+    redis = test_app.state.redis
+    assert await redis.get(f"oauth:login:{state}") == "1"
+    assert 0 < await redis.ttl(f"oauth:login:{state}") <= 600
+
+    class FakeAsyncClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            assert url == "https://github.com/login/oauth/access_token"
+            assert kwargs["data"]["redirect_uri"].endswith("/api/v1/auth/github/callback")
+            return httpx.Response(200, json={"access_token": "gho_login"})
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            if url.endswith("/user/emails"):
+                return httpx.Response(
+                    200,
+                    json=[
+                    {"email": "secondary@example.com", "primary": False},
+                    {"email": "dev@example.com", "primary": True},
+                ],
+                )
+            assert url == "https://api.github.com/user"
+            assert kwargs["headers"]["Authorization"] == "Bearer gho_login"
+            return httpx.Response(
+                200,
+                json={
+                    "id": 987654,
+                    "login": "octocat",
+                    "avatar_url": "https://avatars.example/u/1",
+                    "email": None,
+                },
+            )
+
+    monkeypatch.setattr(
+        "app.api.auth.httpx",
+        SimpleNamespace(AsyncClient=FakeAsyncClient),
+    )
+
+    callback = await client.get(
+        "/api/v1/auth/github/callback", params={"code": "abc", "state": state}
+    )
+    assert callback.status_code == 302
+    assert callback.headers["location"].endswith("/")
+    assert "verifix_session" in client.cookies
+    set_cookie = callback.headers.get("set-cookie", "")
+    assert "HttpOnly" in set_cookie
+    assert await redis.get(f"oauth:login:{state}") is None
+
+    async with test_app.state.session_factory() as session:
+        user = await session.scalar(select(User).where(User.github_user_id == 987654))
+        assert user is not None
+        assert user.email == "dev@example.com"
+        workspace = await session.scalar(
+            select(Workspace)
+            .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
+            .where(WorkspaceMember.user_id == user.id)
+        )
+        assert workspace is not None
+        assert workspace.slug == "octocat-workspace"
+        assert workspace.name == "octocat's Workspace"
+
+    me = await client.get("/api/v1/auth/me")
+    assert me.status_code == 200
+    assert me.json()["github_username"] == "octocat"
+    assert me.json()["workspaces"][0]["role"] == "owner"
+
+    logout = await client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200
+    assert "verifix_session" not in client.cookies
+
+
+@pytest.mark.asyncio
+async def test_auth_guard_rejects_missing_token_and_non_member_workspace(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    async with session_factory() as session:
+        user = User(github_user_id=555001, github_username="tenant-user")
+        session.add(user)
+        await session.flush()
+        workspace = Workspace(name="Tenant", slug="tenant-a", owner_id=user.id)
+        other = Workspace(name="Other", slug="tenant-b", owner_id=user.id)
+        session.add_all([workspace, other])
+        await session.flush()
+        session.add(WorkspaceMember(workspace_id=workspace.id, user_id=user.id))
+        await session.commit()
+        user_id = user.id
+        workspace_id = workspace.id
+        other_id = other.id
+
+    assert (await client.get("/api/v1/auth/me")).status_code == 401
+
+    # The signed claim names a workspace the user is not a member of.
+    settings = test_app.state.settings
+    token = create_session_token(user_id, other_id, settings)
+    forbidden = await client.get(
+        "/api/v1/projects",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert forbidden.status_code == 403
+
+    # A tampered payload no longer verifies.
+    tampered = jwt.encode(
+        {
+            "sub": str(user_id),
+            "workspace_id": str(workspace_id),
+            "iat": int(datetime.now(UTC).timestamp()),
+            "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
+        },
+        "not-the-signing-key",
+        algorithm="HS256",
+    )
+    assert (
+        await client.get(
+            "/api/v1/projects",
+            headers={"Authorization": f"Bearer {tampered}"},
+        )
+    ).status_code == 401
+
+    # The claim alone selects the tenant: no X-Workspace-ID header needed.
+    token = create_session_token(user_id, workspace_id, settings)
+    allowed = await client.get(
+        "/api/v1/projects",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert allowed.status_code == 200
+
+    # The header override still works, but only for a member workspace.
+    assert (
+        await client.get(
+            "/api/v1/projects",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Workspace-ID": str(other_id),
+            },
+        )
+    ).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_workspace_activation_reissues_the_session_cookie(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    """Switching the active workspace reissues the cookie with the new claim."""
+    workspace_a, user = await _make_workspace(session_factory, "switch-a")
+    async with session_factory() as session:
+        workspace_b = Workspace(
+            name="Switch B", slug="switch-b", owner_id=user.id
+        )
+        session.add(workspace_b)
+        await session.flush()
+        session.add(
+            WorkspaceMember(workspace_id=workspace_b.id, user_id=user.id, role="member")
+        )
+        await session.commit()
+        workspace_b_id = workspace_b.id
+
+    settings = test_app.state.settings
+    token = create_session_token(user.id, workspace_a.id, settings)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    me = await client.get("/api/v1/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["active_workspace_id"] == str(workspace_a.id)
+
+    activated = await client.post(
+        f"/api/v1/auth/workspaces/{workspace_b_id}/activate", headers=headers
+    )
+    assert activated.status_code == 200
+    assert "verifix_session" in client.cookies
+
+    # The new cookie names the new workspace as the active tenant.
+    switched = await client.get("/api/v1/auth/me")
+    assert switched.status_code == 200
+    assert switched.json()["active_workspace_id"] == str(workspace_b_id)
+
+    # A workspace the user is not a member of cannot be activated.
+    denied = await client.post(
+        f"/api/v1/auth/workspaces/{uuid4()}/activate", headers=headers
+    )
+    assert denied.status_code == 403
+
+
+def test_github_app_jwt_and_private_key_normalization() -> None:
+    private_pem = _rsa_private_key()
+    settings = Settings(github_app_id="12345", github_private_key=private_pem)
+    token = generate_app_jwt(settings)
+    decoded = jwt.decode(
+        token,
+        _rsa_public_key(private_pem),
+        algorithms=["RS256"],
+        options={"verify_aud": False},
+    )
+    now = int(datetime.now(UTC).timestamp())
+    assert decoded["iss"] == "12345"
+    assert now - 120 <= decoded["iat"] <= now - 30
+    assert now + 480 <= decoded["exp"] <= now + 560
+
+    escaped = private_pem.strip().replace("\n", "\\n")
+    normalized = normalize_private_key(escaped)
+    assert normalized.count("BEGIN") == 1
+    assert "\n" in normalized
+    assert normalize_private_key(normalized).startswith("-----BEGIN")
+
+
+@pytest.mark.asyncio
+async def test_github_installation_token_cache_and_repo_listing() -> None:
+    private_pem = _rsa_private_key()
+    settings = Settings(github_app_id="12345", github_private_key=private_pem)
+    redis = FakeRedis(decode_responses=True)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path.endswith("/access_tokens"):
+            assert request.headers["authorization"].startswith("Bearer ")
+            return httpx.Response(201, json={"token": "ghs_install_token"})
+        assert request.url.path == "/installation/repositories"
+        assert request.headers["authorization"] == "Bearer ghs_install_token"
+        return httpx.Response(
+            200,
+            json={
+                "repositories": [
+                    {
+                        "id": 1,
+                        "full_name": "acme/orders",
+                        "default_branch": "main",
+                        "private": True,
+                        "html_url": "https://github.com/acme/orders",
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    try:
+        first = await get_installation_token(
+            installation_id=77,
+            settings=settings,
+            redis_client=redis,
+            http_client=httpx.AsyncClient(transport=transport),
+        )
+        assert first == "ghs_install_token"
+        assert await redis.get("gh:inst_token:77") == "ghs_install_token"
+        assert 0 < await redis.ttl("gh:inst_token:77") <= 3000
+
+        http = httpx.AsyncClient(transport=transport)
+        service = GitHubAppService(settings=settings, redis=redis, http_client=http)
+        try:
+            assert await service.get_installation_token(77) == "ghs_install_token"
+            repos = await service.list_installation_repositories(77)
+            assert repos[0]["full_name"] == "acme/orders"
+        finally:
+            await http.aclose()
+    finally:
+        await redis.aclose()
+    assert seen.count("https://api.github.com/app/installations/77/access_tokens") == 1
+
+
+@pytest.mark.asyncio
+async def test_github_app_connect_flow_and_repository_endpoint(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.github_app_slug = "verifix-test"
+    workspace, user = await _make_workspace(session_factory, "github-app")
+    headers = _headers(user, workspace, settings)
+
+    install_url = await client.get("/api/v1/integrations/github/install-url", headers=headers)
+    assert install_url.status_code == 200
+    body = install_url.json()
+    assert body["install_url"].startswith(
+        "https://github.com/apps/verifix-test/installations/new?"
+    )
+    state = body["state"]
+    stored = json.loads(await test_app.state.redis.get(f"gh:install:{state}"))
+    assert stored == {"user_id": str(user.id), "workspace_id": str(workspace.id)}
+    assert 0 < await test_app.state.redis.ttl(f"gh:install:{state}") <= 600
+
+    async def fake_get_installation(self: GitHubAppService, installation_id: int) -> dict[str, Any]:
+        return {"account": {"login": "acme-org", "type": "Organization"}}
+
+    monkeypatch.setattr(GitHubAppService, "get_installation", fake_get_installation)
+
+    callback = await client.get(
+        "/api/v1/integrations/github/callback",
+        headers=headers,
+        params={"installation_id": 4242, "state": state},
+    )
+    assert callback.status_code == 302
+    assert "github=connected" in callback.headers["location"]
+
+    async with session_factory() as session:
+        integration = await session.scalar(
+            select(VcsIntegration).where(VcsIntegration.installation_id == 4242)
+        )
+        assert integration is not None
+        assert integration.workspace_id == workspace.id
+        assert integration.auth_mode == "github_app"
+        assert integration.account_login == "acme-org"
+        integration_id = str(integration.id)
+
+    async def fake_list(self: GitHubAppService, installation_id: int) -> list[dict[str, Any]]:
+        assert installation_id == 4242
+        return [{"id": 9, "full_name": "acme-org/orders"}]
+
+    monkeypatch.setattr(GitHubAppService, "list_installation_repositories", fake_list)
+    repos = await client.get(
+        f"/api/v1/integrations/github/{integration_id}/repositories",
+        headers=headers,
+    )
+    assert repos.status_code == 200
+    assert repos.json()[0]["full_name"] == "acme-org/orders"
+
+
+@pytest.mark.asyncio
+async def test_github_install_state_is_bound_to_the_issuing_user(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another signed-in user cannot complete someone else's install state."""
+    settings = test_app.state.settings
+    settings.github_app_slug = "verifix-test"
+    workspace, user = await _make_workspace(session_factory, "install-owner")
+    other_workspace, other_user = await _make_workspace(session_factory, "install-other")
+
+    install_url = await client.get(
+        "/api/v1/integrations/github/install-url",
+        headers=_headers(user, workspace, settings),
+    )
+    state = install_url.json()["state"]
+
+    async def fake_get_installation(
+        self: GitHubAppService, installation_id: int
+    ) -> dict[str, Any]:
+        return {"account": {"login": "acme-org", "type": "Organization"}}
+
+    monkeypatch.setattr(GitHubAppService, "get_installation", fake_get_installation)
+
+    denied = await client.get(
+        "/api/v1/integrations/github/callback",
+        headers=_headers(other_user, other_workspace, settings),
+        params={"installation_id": 5150, "state": state},
+    )
+    assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_sentry_connect_flow_and_project_listing(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_app_slug = "verifix-sentry"
+    workspace, user = await _make_workspace(session_factory, "sentry-app")
+    headers = _headers(user, workspace, settings)
+
+    install = await client.get("/api/v1/integrations/sentry/install-url", headers=headers)
+    assert install.status_code == 200
+    assert install.json()["install_url"] == (
+        "https://sentry.io/sentry-apps/verifix-sentry/external-install/"
+    )
+
+    async def fake_exchange(
+        self: SentryAppService, installation_uuid: str, code: str
+    ) -> dict[str, Any]:
+        assert installation_uuid == "install-uuid-1"
+        assert code == "sentry-code"
+        return {
+            "token": "sentry-access-token-1234",
+            "refreshToken": "sentry-refresh-token-5678",
+            "expiresAt": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        }
+
+    monkeypatch.setattr(SentryAppService, "exchange_authorization_code", fake_exchange)
+    callback = await client.get(
+        "/api/v1/integrations/sentry/callback",
+        headers=headers,
+        params={
+            "code": "sentry-code",
+            "installationId": "install-uuid-1",
+            "orgSlug": "acme-sentry",
+        },
+    )
+    assert callback.status_code == 302
+    assert "sentry=connected" in callback.headers["location"]
+
+    async with session_factory() as session:
+        integration = await session.scalar(
+            select(ObservabilityIntegration).where(
+                ObservabilityIntegration.installation_uuid == "install-uuid-1"
+            )
+        )
+        assert integration is not None
+        assert integration.workspace_id == workspace.id
+        assert integration.auth_mode == "sentry_app"
+        assert integration.org_slug == "acme-sentry"
+        assert decrypt_secret(integration.encrypted_api_token or "") == "sentry-access-token-1234"
+        assert (
+            decrypt_secret(integration.encrypted_refresh_token or "")
+            == "sentry-refresh-token-5678"
+        )
+        assert integration.token_expires_at is not None
+        integration_id = str(integration.id)
+
+    async def fake_projects(
+        self: SentryAppService,
+        db: AsyncSession,
+        integration: ObservabilityIntegration,
+    ) -> list[dict[str, Any]]:
+        return [{"id": "1", "slug": "orders", "name": "Orders", "platform": "python"}]
+
+    monkeypatch.setattr(SentryAppService, "list_organization_projects", fake_projects)
+    projects = await client.get(
+        f"/api/v1/integrations/sentry/{integration_id}/projects", headers=headers
+    )
+    assert projects.status_code == 200
+    assert projects.json()[0]["slug"] == "orders"
+
+    other_workspace, other_user = await _make_workspace(session_factory, "sentry-other")
+    other_headers = _headers(other_user, other_workspace, settings)
+    denied = await client.get(
+        f"/api/v1/integrations/sentry/{integration_id}/projects", headers=other_headers
+    )
+    assert denied.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_sentry_token_refresh_persists_encrypted_pair(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, _ = await _make_workspace(session_factory, "sentry-refresh")
+    async with session_factory() as session:
+        integration = ObservabilityIntegration(
+            workspace_id=workspace.id,
+            name="Sentry refresh",
+            provider="sentry",
+            auth_mode="sentry_app",
+            installation_uuid="refresh-uuid",
+            org_slug="acme",
+            encrypted_api_token=encrypt_secret("old-access-token-0000"),
+            encrypted_refresh_token=encrypt_secret("old-refresh-token-0000"),
+            token_expires_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+        session.add(integration)
+        await session.commit()
+        integration_id = integration.id
+
+        calls: list[str] = []
+
+        async def fake_refresh(
+            self: SentryAppService, installation_uuid: str, refresh_token: str
+        ) -> dict[str, Any]:
+            calls.append(refresh_token)
+            return {
+                "access_token": "new-access-token-1111",
+                "refresh_token": "new-refresh-token-2222",
+                "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+            }
+
+        monkeypatch.setattr(SentryAppService, "refresh_access_token", fake_refresh)
+        token = await get_valid_sentry_token(session, integration)
+        assert token == "new-access-token-1111"
+        assert calls == ["old-refresh-token-0000"]
+
+        await session.refresh(integration)
+        assert decrypt_secret(integration.encrypted_api_token or "") == "new-access-token-1111"
+        assert (
+            decrypt_secret(integration.encrypted_refresh_token or "")
+            == "new-refresh-token-2222"
+        )
+        assert integration.token_hint == "new-••••1111"
+        assert integration.token_expires_at is not None
+        expires_at = integration.token_expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        assert expires_at > datetime.now(UTC) + timedelta(minutes=30)
+
+        # Fresh token is reused without refreshing again.
+        assert await SentryAppService.get_valid_sentry_token(session, integration) == (
+            "new-access-token-1111"
+        )
+        assert calls == ["old-refresh-token-0000"]
+        assert integration_id is not None
+
+
+@pytest.mark.asyncio
+async def test_sentry_public_webhook_routes_to_installation_workspace(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_client_secret = "sentry-webhook-client-secret"
+    workspace_a, _ = await _make_workspace(session_factory, "hook-a")
+    workspace_b, _ = await _make_workspace(session_factory, "hook-b")
+
+    async with session_factory() as session:
+        integration_a = ObservabilityIntegration(
+            workspace_id=workspace_a.id,
+            name="Sentry A",
+            provider="sentry",
+            auth_mode="sentry_app",
+            installation_uuid="hook-install-a",
+            org_slug="acme-a",
+            encrypted_api_token=encrypt_secret("token-a-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        integration_b = ObservabilityIntegration(
+            workspace_id=workspace_b.id,
+            name="Sentry B",
+            provider="sentry",
+            auth_mode="sentry_app",
+            installation_uuid="hook-install-b",
+            org_slug="acme-b",
+            encrypted_api_token=encrypt_secret("token-b-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add_all([integration_a, integration_b])
+        await session.flush()
+        project_a = Project(
+            workspace_id=workspace_a.id,
+            name="Orders A",
+            repo_url="acme-a/orders",
+            service_name="orders-a",
+            observability_project_slug="orders-project-a",
+            observability_integration_id=integration_a.id,
+        )
+        session.add(project_a)
+        await session.commit()
+
+    payload = make_sentry_payload()
+    payload["installation"] = {"uuid": "hook-install-a"}
+    payload["data"]["issue"] = {"project": {"slug": "orders-project-a"}}
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    signature = hmac.new(b"sentry-webhook-client-secret", raw, hashlib.sha256).hexdigest()
+
+    response = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": signature,
+        },
+    )
+    assert response.status_code == 202
+    incident_id = response.json()["incident_id"]
+    async with session_factory() as session:
+        incident = await session.get(Incident, incident_id)
+        assert incident is not None
+        assert incident.workspace_id == workspace_a.id
+
+    wrong_payload = dict(payload)
+    wrong_payload["data"] = {
+        **payload["data"],
+        "issue": {"project": {"slug": "unknown-project"}},
+    }
+    wrong_raw = json.dumps(wrong_payload, separators=(",", ":")).encode()
+    wrong_sig = hmac.new(b"sentry-webhook-client-secret", wrong_raw, hashlib.sha256).hexdigest()
+    wrong = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=wrong_raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": wrong_sig,
+        },
+    )
+    assert wrong.status_code == 404
+
+    bad_sig = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": "deadbeef",
+        },
+    )
+    assert bad_sig.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_manual_crud_keeps_manual_auth_modes(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+) -> None:
+    vcs = await client.post(
+        "/api/v1/integrations/vcs",
+        json={"name": "Manual GitHub", "provider": "github", "token": "ghp_manual_token_1234"},
+    )
+    assert vcs.status_code == 201
+    assert vcs.json()["auth_mode"] == "manual_pat"
+
+    obs = await client.post(
+        "/api/v1/integrations/observability",
+        json={
+            "name": "Manual Sentry",
+            "provider": "sentry",
+            "api_token": "sentry_manual_token_1234",
+        },
+    )
+    assert obs.status_code == 201
+    assert obs.json()["auth_mode"] == "manual_token"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_global_presets_are_readable_but_not_mutable(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    settings = test_app.state.settings
+    workspace, user = await _make_workspace(session_factory, "sandbox-scope")
+    headers = _headers(user, workspace, settings)
+    async with session_factory() as session:
+        global_profile = SandboxProfile(
+            workspace_id=None,
+            name="Global Python",
+            ecosystem="python",
+            base_image="python:3.12-slim",
+            package_manager="pip",
+            generation_mode="manual",
+            default_test_command="pytest",
+            manifest_hash="abc123",
+        )
+        session.add(global_profile)
+        await session.commit()
+        profile_id = global_profile.id
+
+    listed = await client.get("/api/v1/sandboxes", headers=headers)
+    assert listed.status_code == 200
+    assert any(item["id"] == str(profile_id) for item in listed.json())
+
+    updated = await client.put(
+        f"/api/v1/sandboxes/{profile_id}",
+        headers=headers,
+        json={"name": "Hijacked"},
+    )
+    assert updated.status_code == 404
+    deleted = await client.delete(f"/api/v1/sandboxes/{profile_id}", headers=headers)
+    assert deleted.status_code == 404
+
+
+def test_router_paths_registered(test_app: FastAPI) -> None:
+    paths = test_app.openapi()["paths"]
+    assert "/api/v1/auth/github/login" in paths
+    assert "/api/v1/auth/github/callback" in paths
+    assert "/api/v1/auth/me" in paths
+    assert "/api/v1/auth/logout" in paths
+    assert "/api/v1/integrations/github/install-url" in paths
+    assert "/api/v1/integrations/github/callback" in paths
+    assert "/api/v1/integrations/sentry/install-url" in paths
+    assert "/api/v1/integrations/sentry/callback" in paths
+    assert "/api/v1/webhooks/sentry" in paths
+    assert uuid4() != DEFAULT_WORKSPACE_ID

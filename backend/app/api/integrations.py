@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import get_current_tenant
 from app.core.repo import RepoUrlError, normalize_repo_slug
 from app.core.security import (
     SecretDecryptionError,
@@ -19,6 +20,7 @@ from app.core.security import (
     is_masked_or_empty,
     make_secret_hint,
 )
+from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import (
     LlmIntegration,
@@ -46,6 +48,8 @@ from app.schemas import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
+
+TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
 
 IntegrationCategory = Literal["vcs", "observability", "llm", "notifications"]
 
@@ -83,11 +87,15 @@ def _decrypt_for_test(ciphertext: str | None) -> str:
 def _obs_read(record: ObservabilityIntegration) -> ObservabilityIntegrationRead:
     return ObservabilityIntegrationRead(
         id=record.id,
+        workspace_id=record.workspace_id,
         name=record.name,
         provider=record.provider,
         api_url=record.api_url,
         logs_url=record.logs_url,
         org_slug=record.org_slug,
+        auth_mode=record.auth_mode,
+        installation_uuid=record.installation_uuid,
+        token_expires_at=record.token_expires_at,
         token_hint=record.token_hint,
         has_webhook_secret=bool(record.encrypted_webhook_secret),
         last_tested_at=record.last_tested_at,
@@ -97,9 +105,26 @@ def _obs_read(record: ObservabilityIntegration) -> ObservabilityIntegrationRead:
     )
 
 
-async def _get_or_404[T](session: AsyncSession, model: type[T], item_id: UUID, label: str) -> T:
+class _TenantOwned(Protocol):
+    id: Any
+    workspace_id: Any
+
+
+def _visible_to_tenant(record: _TenantOwned, tenant: TenantContext) -> bool:
+    if record.workspace_id is None:
+        return tenant.single_tenant
+    return bool(record.workspace_id == tenant.workspace_id)
+
+
+async def _get_or_404[T: _TenantOwned](
+    session: AsyncSession,
+    model: type[T],
+    item_id: UUID,
+    label: str,
+    tenant: TenantContext,
+) -> T:
     record = await session.get(model, item_id)
-    if record is None:
+    if record is None or not _visible_to_tenant(record, tenant):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"{label} not found",
@@ -115,8 +140,13 @@ async def _get_or_404[T](session: AsyncSession, model: type[T], item_id: UUID, l
 @router.get("/vcs", response_model=list[VcsIntegrationRead])
 async def list_vcs_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[VcsIntegrationRead]:
-    result = await session.execute(select(VcsIntegration).order_by(VcsIntegration.created_at.asc()))
+    result = await session.execute(
+        select(VcsIntegration)
+        .where(scope_to_workspace(VcsIntegration.workspace_id, tenant))
+        .order_by(VcsIntegration.created_at.asc())
+    )
     return [VcsIntegrationRead.model_validate(item) for item in result.scalars()]
 
 
@@ -128,12 +158,15 @@ async def list_vcs_integrations(
 async def create_vcs_integration(
     payload: VcsIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> VcsIntegrationRead:
     encrypted_token, token_hint = _encrypt_pair(payload.token)
     record = VcsIntegration(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         provider=payload.provider,
         api_url=payload.api_url,
+        auth_mode="manual_pat",
         encrypted_token=encrypted_token,
         token_hint=token_hint,
     )
@@ -147,8 +180,9 @@ async def create_vcs_integration(
 async def get_vcs_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> VcsIntegrationRead:
-    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration", tenant)
     return VcsIntegrationRead.model_validate(record)
 
 
@@ -158,8 +192,9 @@ async def update_vcs_integration(
     integration_id: UUID,
     payload: VcsIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> VcsIntegrationRead:
-    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration", tenant)
     if payload.name is not None:
         record.name = payload.name
     if payload.provider is not None:
@@ -167,6 +202,8 @@ async def update_vcs_integration(
     if payload.api_url is not None:
         record.api_url = payload.api_url
     if "token" in payload.model_fields_set:
+        if not is_masked_or_empty(payload.token):
+            record.auth_mode = "manual_pat"
         record.encrypted_token, record.token_hint = _update_secret_pair(
             payload.token, record.encrypted_token, record.token_hint
         )
@@ -179,8 +216,9 @@ async def update_vcs_integration(
 async def delete_vcs_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
-    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+    record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration", tenant)
     await session.delete(record)
     await session.commit()
 
@@ -193,9 +231,12 @@ async def delete_vcs_integration(
 @router.get("/observability", response_model=list[ObservabilityIntegrationRead])
 async def list_observability_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[ObservabilityIntegrationRead]:
     result = await session.execute(
-        select(ObservabilityIntegration).order_by(ObservabilityIntegration.created_at.asc())
+        select(ObservabilityIntegration)
+        .where(scope_to_workspace(ObservabilityIntegration.workspace_id, tenant))
+        .order_by(ObservabilityIntegration.created_at.asc())
     )
     return [_obs_read(item) for item in result.scalars()]
 
@@ -208,15 +249,18 @@ async def list_observability_integrations(
 async def create_observability_integration(
     payload: ObservabilityIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ObservabilityIntegrationRead:
     encrypted_token, token_hint = _encrypt_pair(payload.api_token)
     encrypted_webhook, _ = _encrypt_pair(payload.webhook_secret)
     record = ObservabilityIntegration(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         provider=payload.provider,
         api_url=payload.api_url or None,
         logs_url=payload.logs_url or None,
         org_slug=payload.org_slug or None,
+        auth_mode="manual_token",
         encrypted_api_token=encrypted_token,
         token_hint=token_hint,
         encrypted_webhook_secret=encrypted_webhook,
@@ -234,9 +278,14 @@ async def create_observability_integration(
 async def get_observability_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ObservabilityIntegrationRead:
     record = await _get_or_404(
-        session, ObservabilityIntegration, integration_id, "Observability integration"
+        session,
+        ObservabilityIntegration,
+        integration_id,
+        "Observability integration",
+        tenant,
     )
     return _obs_read(record)
 
@@ -253,9 +302,14 @@ async def update_observability_integration(
     integration_id: UUID,
     payload: ObservabilityIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> ObservabilityIntegrationRead:
     record = await _get_or_404(
-        session, ObservabilityIntegration, integration_id, "Observability integration"
+        session,
+        ObservabilityIntegration,
+        integration_id,
+        "Observability integration",
+        tenant,
     )
     if payload.name is not None:
         record.name = payload.name
@@ -268,6 +322,8 @@ async def update_observability_integration(
     if "org_slug" in payload.model_fields_set:
         record.org_slug = payload.org_slug or None
     if "api_token" in payload.model_fields_set:
+        if not is_masked_or_empty(payload.api_token):
+            record.auth_mode = "manual_token"
         record.encrypted_api_token, record.token_hint = _update_secret_pair(
             payload.api_token, record.encrypted_api_token, record.token_hint
         )
@@ -287,9 +343,14 @@ async def update_observability_integration(
 async def delete_observability_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
     record = await _get_or_404(
-        session, ObservabilityIntegration, integration_id, "Observability integration"
+        session,
+        ObservabilityIntegration,
+        integration_id,
+        "Observability integration",
+        tenant,
     )
     await session.delete(record)
     await session.commit()
@@ -303,8 +364,13 @@ async def delete_observability_integration(
 @router.get("/llm", response_model=list[LlmIntegrationRead])
 async def list_llm_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[LlmIntegrationRead]:
-    result = await session.execute(select(LlmIntegration).order_by(LlmIntegration.created_at.asc()))
+    result = await session.execute(
+        select(LlmIntegration)
+        .where(scope_to_workspace(LlmIntegration.workspace_id, tenant))
+        .order_by(LlmIntegration.created_at.asc())
+    )
     return [LlmIntegrationRead.model_validate(item) for item in result.scalars()]
 
 
@@ -316,9 +382,11 @@ async def list_llm_integrations(
 async def create_llm_integration(
     payload: LlmIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> LlmIntegrationRead:
     encrypted_key, api_key_hint = _encrypt_pair(payload.api_key)
     record = LlmIntegration(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         provider=payload.provider.strip().lower(),
         base_url=payload.base_url or None,
@@ -337,8 +405,9 @@ async def create_llm_integration(
 async def get_llm_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> LlmIntegrationRead:
-    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration", tenant)
     return LlmIntegrationRead.model_validate(record)
 
 
@@ -348,8 +417,9 @@ async def update_llm_integration(
     integration_id: UUID,
     payload: LlmIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> LlmIntegrationRead:
-    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration", tenant)
     if payload.name is not None:
         record.name = payload.name
     if payload.provider is not None:
@@ -373,8 +443,9 @@ async def update_llm_integration(
 async def delete_llm_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
-    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+    record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration", tenant)
     await session.delete(record)
     await session.commit()
 
@@ -387,9 +458,12 @@ async def delete_llm_integration(
 @router.get("/notifications", response_model=list[NotificationIntegrationRead])
 async def list_notification_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> list[NotificationIntegrationRead]:
     result = await session.execute(
-        select(NotificationIntegration).order_by(NotificationIntegration.created_at.asc())
+        select(NotificationIntegration)
+        .where(scope_to_workspace(NotificationIntegration.workspace_id, tenant))
+        .order_by(NotificationIntegration.created_at.asc())
     )
     return [NotificationIntegrationRead.model_validate(item) for item in result.scalars()]
 
@@ -402,9 +476,11 @@ async def list_notification_integrations(
 async def create_notification_integration(
     payload: NotificationIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> NotificationIntegrationRead:
     encrypted_url, webhook_hint = _encrypt_pair(payload.webhook_url)
     record = NotificationIntegration(
+        workspace_id=tenant.workspace_id,
         name=payload.name,
         provider=payload.provider,
         encrypted_webhook_url=encrypted_url or "",
@@ -423,9 +499,14 @@ async def create_notification_integration(
 async def get_notification_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> NotificationIntegrationRead:
     record = await _get_or_404(
-        session, NotificationIntegration, integration_id, "Notification integration"
+        session,
+        NotificationIntegration,
+        integration_id,
+        "Notification integration",
+        tenant,
     )
     return NotificationIntegrationRead.model_validate(record)
 
@@ -442,9 +523,14 @@ async def update_notification_integration(
     integration_id: UUID,
     payload: NotificationIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> NotificationIntegrationRead:
     record = await _get_or_404(
-        session, NotificationIntegration, integration_id, "Notification integration"
+        session,
+        NotificationIntegration,
+        integration_id,
+        "Notification integration",
+        tenant,
     )
     if payload.name is not None:
         record.name = payload.name
@@ -468,9 +554,14 @@ async def update_notification_integration(
 async def delete_notification_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> None:
     record = await _get_or_404(
-        session, NotificationIntegration, integration_id, "Notification integration"
+        session,
+        NotificationIntegration,
+        integration_id,
+        "Notification integration",
+        tenant,
     )
     await session.delete(record)
     await session.commit()
@@ -499,11 +590,14 @@ async def test_integration_connection(
     category: IntegrationCategory,
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
     repo_url: Annotated[str | None, Query()] = None,
 ) -> IntegrationTestResponse:
     now = utcnow()
     if category == "vcs":
-        record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration")
+        record = await _get_or_404(
+            session, VcsIntegration, integration_id, "VCS integration", tenant
+        )
         token = _decrypt_for_test(record.encrypted_token)
         ok, status_code, message = await _test_vcs(record.api_url, token, repo_url=repo_url)
         record.last_tested_at = now
@@ -525,6 +619,7 @@ async def test_integration_connection(
             ObservabilityIntegration,
             integration_id,
             "Observability integration",
+            tenant,
         )
         token = _decrypt_for_test(obs_record.encrypted_api_token)
         ok, status_code, message = await _test_observability(
@@ -544,7 +639,9 @@ async def test_integration_connection(
         )
 
     if category == "llm":
-        llm_record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration")
+        llm_record = await _get_or_404(
+            session, LlmIntegration, integration_id, "LLM integration", tenant
+        )
         api_key = _decrypt_for_test(llm_record.encrypted_api_key)
         ok, status_code, message = await _test_llm(
             llm_record.provider, llm_record.base_url, api_key
@@ -563,7 +660,11 @@ async def test_integration_connection(
         )
 
     notif_record = await _get_or_404(
-        session, NotificationIntegration, integration_id, "Notification integration"
+        session,
+        NotificationIntegration,
+        integration_id,
+        "Notification integration",
+        tenant,
     )
     webhook_url = _decrypt_for_test(notif_record.encrypted_webhook_url)
     ok, status_code, message = await _test_notification(webhook_url)

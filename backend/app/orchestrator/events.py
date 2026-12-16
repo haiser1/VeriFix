@@ -67,11 +67,13 @@ class DurableEventPublisher:
                     component="events",
                 ):
                     async with self._session_factory() as session:
+                        run = await session.get(RemediationRun, event.run_id)
                         session.add(
                             RemediationEvent(
                                 event_id=event.event_id,
                                 run_id=event.run_id,
                                 incident_id=event.incident_id,
+                                workspace_id=run.workspace_id if run is not None else None,
                                 node=event.node,
                                 event_type=event.event_type,
                                 message=event.message,
