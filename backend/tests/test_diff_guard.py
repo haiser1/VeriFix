@@ -78,6 +78,7 @@ def repo(tmp_path: Path) -> Path:
     files = {
         "app/main.py": "def add(a, b):\n    return a + b\n",
         "app/billing.py": "def total(value):\n    return value\n",
+        "app/orders.py": "def total():\n    a = 1\n    b = 2\n    return a + b\nVALUE = 1\n",
     }
     for index in range(1, 7):
         files[f"f{index}.py"] = f"value_{index} = {index}\n"
@@ -159,6 +160,24 @@ def test_hunk_counts_and_final_newline_are_normalized(repo: Path, guard: DiffGua
 
     guard.apply(repo, patch)
     assert "def subtract" in (repo / "app/main.py").read_text(encoding="utf-8")
+
+
+def test_hunk_without_trailing_context_applies(repo: Path, guard: DiffGuard) -> None:
+    patch = (
+        "--- a/app/orders.py\n"
+        "+++ b/app/orders.py\n"
+        "@@ -2,3 +2,3 @@\n"
+        "     a = 1\n"
+        "     b = 2\n"
+        "-    return a + b\n"
+        "+    return a + b + 1\n"
+    )
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+    guard.apply(repo, patch)
+    assert "return a + b + 1" in (repo / "app" / "orders.py").read_text(encoding="utf-8")
 
 
 def test_multi_file_patch_without_git_headers_is_normalized(repo: Path, guard: DiffGuard) -> None:
