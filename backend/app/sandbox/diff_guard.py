@@ -89,17 +89,39 @@ class DiffGuard:
         repo = Path(repo_dir).resolve()
         patch_diff = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
         check = self._git(
-            ["apply", "--check", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff
+            [
+                "apply",
+                "--check",
+                "--recount",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            repo,
+            patch_diff,
         )
         if check.returncode != 0:
             raise DiffGuardError(f"git apply --check failed: {check.stderr.strip()}")
-        applied = self._git(["apply", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff)
+        applied = self._git(
+            ["apply", "--recount", "--unidiff-zero", "--whitespace=nowarn", "-"],
+            repo,
+            patch_diff,
+        )
         if applied.returncode != 0:
             raise DiffGuardError(f"git apply failed: {applied.stderr.strip()}")
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
         check = self._git(
-            ["apply", "--check", "--recount", "--whitespace=nowarn", "-"], repo, patch_diff
+            [
+                "apply",
+                "--check",
+                "--recount",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            repo,
+            patch_diff,
         )
         if check.returncode != 0:
             return DiffValidation(
@@ -155,7 +177,16 @@ class DiffGuard:
             worktree_added = True
 
             applied = self._git(
-                ["apply", "--index", "--recount", "--whitespace=nowarn", "-"], worktree, patch_diff
+                [
+                    "apply",
+                    "--index",
+                    "--recount",
+                    "--unidiff-zero",
+                    "--whitespace=nowarn",
+                    "-",
+                ],
+                worktree,
+                patch_diff,
             )
             if applied.returncode != 0:
                 return DiffValidation(
