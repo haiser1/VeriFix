@@ -37,11 +37,11 @@ services:
       DATABASE_URL: postgresql+asyncpg://verifix:verifix@postgres:5432/verifix
       REDIS_URL: redis://redis:6379/0
       DEDUP_TTL_SECONDS: 900
-      CORS_ORIGINS: http://localhost:3000
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: INFO
       LOG_JSON: "true"
-      CREATE_TABLES_ON_STARTUP: "true"
+      RUN_MIGRATIONS_ON_STARTUP: "true"
       SANDBOX_TIMEOUT_SECONDS: 30
       SANDBOX_MEM_LIMIT: 512m
       SANDBOX_NANO_CPUS: 1000000000

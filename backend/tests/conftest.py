@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
-from app.db import Base, SessionFactory
+from app.db import SessionFactory
+from app.db_migrations import upgrade_to_head
 from app.main import create_app
 from app.models import (  # noqa: F401 - register ORM mappings
     Incident,
@@ -217,14 +218,14 @@ async def test_app() -> AsyncIterator[FastAPI]:
         connect_args={"check_same_thread": False},
     )
     async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+        await connection.run_sync(lambda sync: upgrade_to_head(sync, "sqlite+aiosqlite://"))
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     fake_redis = FakeRedis(decode_responses=True)
     settings = Settings(
         database_url="sqlite+aiosqlite://",
         redis_url="redis://fake:6379/0",
         webhook_api_key=None,
-        create_tables_on_startup=False,
+        run_migrations_on_startup=False,
     )
     application = create_app(
         settings=settings,

@@ -23,7 +23,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://verifix:verifix@localhost:55432/verifix"
     redis_url: str = "redis://localhost:6379/0"
     dedup_ttl_seconds: int = 900
-    create_tables_on_startup: bool = True
+    # Runs "alembic upgrade head" on startup so the schema is owned by the
+    # revision chain in backend/migrations/versions.
+    run_migrations_on_startup: bool = True
     enable_demo_endpoints: bool = False
 
     default_repo_url: str = ""

@@ -19,7 +19,8 @@ from app.core.config_resolver import (
     resolve_project_config,
 )
 from app.core.security import configure_encryption
-from app.db import Base, build_engine
+from app.db import build_engine
+from app.db_migrations import upgrade_to_head
 from app.models import Incident
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.service import RemediationService
@@ -354,7 +355,7 @@ def test_phase3_dod(
 
     async def run_service() -> Any:
         async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
+            await connection.run_sync(lambda sync: upgrade_to_head(sync, "sqlite+aiosqlite://"))
         factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         async with factory() as session:
             session.add(

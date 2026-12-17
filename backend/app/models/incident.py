@@ -13,7 +13,9 @@ class Incident(TenantScopedMixin, Base):
     """Clean, deduplicated incident record persisted before any LLM access."""
 
     __tablename__ = "incidents"
-    __table_args__ = (UniqueConstraint("workspace_id", "fingerprint"),)
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "fingerprint", name="uq_incidents_workspace_fingerprint"),
+    )
 
     incident_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     fingerprint: Mapped[str] = mapped_column(String(64), index=True)

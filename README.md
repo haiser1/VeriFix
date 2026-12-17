@@ -134,9 +134,11 @@ Phase 5 (multi-tenant auth, connectors, and hardening):
   workspace but mutable only by their owning workspace.
 - Fault-tolerance tests cover unreproducible-bug escalation (`needs_human_repro`
   path), stagnant patch early exit, and LLM rate-limit/timeout retry recovery.
-- Idempotent schema migration backfills legacy rows into the default workspace,
-  preserves PostgreSQL NOT NULL/FK guarantees, and uses compatible UUID columns
-  on SQLite.
+- Alembic owns the schema: the revision chain in `backend/migrations/versions`
+  creates the tables, upgrades databases created by an earlier release, and
+  backfills legacy rows into the default workspace while preserving the
+  PostgreSQL NOT NULL/FK guarantees and using compatible UUID columns on
+  SQLite.
 
 ## Architecture
 
@@ -393,19 +395,36 @@ uv sync --python 3.12
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
-Database tables are created automatically when `CREATE_TABLES_ON_STARTUP=true`.
-On startup the backend also runs idempotent schema compatibility and data
-migrations: Phase 3 incident columns (`failure_reason`, `last_run_id`) are added
-to databases created by Phase 1, and legacy `project_integrations` rows are
-copied into the five-table hub/spoke schema. The legacy table is left intact;
-re-running either migration is safe. Migration failures fail closed before
-remediation starts.
+Database tables are created and upgraded by Alembic when
+`RUN_MIGRATIONS_ON_STARTUP=true`: startup runs `alembic upgrade head` against
+`DATABASE_URL`. The revision chain lives in `backend/migrations/versions` and
+replaces the hand-written migration code of earlier releases:
+
+| Revision | What it does |
+| --- | --- |
+| `0001_core_schema` | Creates every table and index the application needs. Tables are created only when missing, so a database from an earlier release is not overwritten. |
+| `0002_legacy_schema_upgrades` | Brings a database created by an earlier release up to date: adds missing columns, adds `workspace_id` to every tenant-owned table, backfills legacy rows into the default workspace, creates the missing indexes, and enforces the PostgreSQL NOT NULL/foreign-key guarantees. |
+| `0003_legacy_integration_data` | Copies legacy `project_integrations` rows into the five-table hub/spoke schema, preserving the Fernet ciphertext. The legacy table is left intact. |
+
+Every step is skipped when the database already has it, so re-running the chain
+is safe. Migration failures fail closed before remediation starts.
+
+To run the migrations by hand:
+
+```bash
+cd backend
+uv run alembic upgrade head          # apply the chain
+uv run alembic current               # show the applied revision
+uv run alembic history               # list the chain
+uv run alembic check                 # detect schema drift against the models
+```
 
 ### Upgrade and secret-rotation runbook
 
 1. Back up PostgreSQL and keep the existing `VERIFIX_ENCRYPTION_KEY` available.
-2. Deploy the new backend with `CREATE_TABLES_ON_STARTUP=true`; startup creates
-   the five tables and copies legacy integration rows.
+2. Deploy the new backend with `RUN_MIGRATIONS_ON_STARTUP=true`; startup applies
+   the revision chain, creates the five tables and copies legacy integration
+   rows.
 3. Verify `GET /api/v1/projects` and each `/api/v1/integrations/...` endpoint
    returns records with `*_hint` values and no plaintext.
 4. To rotate a secret, PUT/PATCH a new value to the relevant integration
