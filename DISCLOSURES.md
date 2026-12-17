@@ -6,7 +6,8 @@ AI Hackathon. This file records every third-party library, SDK, API, Docker
 image, and foundation model used by the project, as required by the hackathon
 compliance rules.
 
-_Last updated: Multi-tenant auth, 1-click connectors, and Phase 5 hardening (December 2026)._
+_Last updated: Alembic schema migrations, multi-tenant auth, 1-click connectors,
+and Phase 5 hardening (December 2026)._
 
 ## Python packages (backend + demo target service)
 
@@ -28,6 +29,7 @@ _Last updated: Multi-tenant auth, 1-click connectors, and Phase 5 hardening (Dec
 | langgraph | >=0.2 | Cyclic multi-agent state machine and checkpointing | MIT | https://github.com/langchain-ai/langgraph |
 | langgraph-checkpoint-postgres | >=2.0 | Durable LangGraph checkpoints in PostgreSQL | MIT | https://github.com/langchain-ai/langgraph |
 | psycopg[binary] | >=3.2 | PostgreSQL driver used by the LangGraph checkpointer | LGPL-3.0-only | https://github.com/psycopg/psycopg |
+| alembic | >=1.13 | Schema migrations (versioned revisions run at startup) | MIT | https://github.com/sqlalchemy/alembic |
 
 ## Python dev/test packages
 
@@ -60,7 +62,9 @@ files; the tables above list direct dependencies and Docker base images only.
 FastAPI's bundled test client comes from Starlette (BSD-3-Clause). LangGraph's
 transitive packages (including `langchain-core`, `langsmith`, and
 `orjson`) are recorded in `backend/uv.lock`; `langchain-core` is MIT,
-`langsmith` is MIT, and `orjson` is Apache-2.0/MIT.
+`langsmith` is MIT, and `orjson` is Apache-2.0/MIT. Alembic pulls in `mako`
+(Apache-2.0) as a transitive dependency for rendering revision templates;
+`mako` is recorded in `backend/uv.lock`.
 
 ## Docker images
 

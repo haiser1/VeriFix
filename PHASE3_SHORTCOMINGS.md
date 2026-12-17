@@ -200,11 +200,12 @@ is authoritative. No threshold is presented as a statistical guarantee.
 
 ### P3-14 — Legacy schema migration and operational runbook
 
-`app.migrations.migrate_legacy_integrations()` runs after table creation at
-startup when `CREATE_TABLES_ON_STARTUP=true`. It reflects the legacy
-`project_integrations` table, copies each repo into the hub/spoke schema,
-preserves Fernet ciphertext, derives recognition hints when possible, and skips
-existing repo URLs so it is safe to re-run. The legacy table is not dropped.
+The Alembic revision `0003_legacy_integration_data` runs as part of
+`alembic upgrade head` at startup when `RUN_MIGRATIONS_ON_STARTUP=true`. It
+reflects the legacy `project_integrations` table, copies each repo into the
+hub/spoke schema, preserves Fernet ciphertext, derives recognition hints when
+possible, and skips existing repo URLs so it is safe to re-run. The legacy
+table is not dropped.
 
 `README.md` documents backup, deployment, verification, secret rotation, and the
 Sentry UI step required when the API token lacks integration-mutation

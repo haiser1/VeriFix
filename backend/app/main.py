@@ -34,8 +34,8 @@ from app.core.logging_config import (
     request_log_fields,
 )
 from app.core.security import configure_encryption
-from app.db import Base, SessionFactory, build_engine
-from app.migrations import ensure_schema_compatibility, migrate_legacy_integrations
+from app.db import SessionFactory, build_engine
+from app.db_migrations import upgrade_to_head
 from app.orchestrator.checkpointer import open_checkpointer
 from app.orchestrator.service import RemediationService, reconcile_interrupted_runs
 from app.schemas import HealthResponse
@@ -57,13 +57,13 @@ def create_app(
         async with AsyncExitStack() as resources:
             if owns_factory:
                 engine, factory = build_engine(app_settings.database_url)
-                if app_settings.create_tables_on_startup:
+                if app_settings.run_migrations_on_startup:
                     from app import models  # noqa: F401 - register ORM mappings
 
                     async with engine.begin() as connection:
-                        await connection.run_sync(Base.metadata.create_all)
-                        await connection.run_sync(ensure_schema_compatibility)
-                        await connection.run_sync(migrate_legacy_integrations)
+                        await connection.run_sync(
+                            lambda sync: upgrade_to_head(sync, app_settings.database_url)
+                        )
                 app.state.db_engine = engine
                 app.state.session_factory = factory
                 resources.push_async_callback(engine.dispose)

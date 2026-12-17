@@ -44,12 +44,19 @@ stop for human approval at each phase gate.
    slug. Unknown installs, mismatched signatures, and unlinked projects fail
    closed (404/401). Do not fall back to the first active project for a tenant
    payload; legacy unauthenticated payloads keep the existing manual path.
-5. **Schema migrations.** `ensure_schema_compatibility` must remain idempotent:
-   create tenant tables, add `workspace_id` columns, backfill legacy rows into
-   the default system workspace, add integration indexes, and (on PostgreSQL)
-   enforce NOT NULL + FKs. SQLite compatibility uses `VARCHAR(32)` for added
-   UUID columns so UUID text is not coerced. Pre-existing orphan rows are handed
-   over to the first signed-in workspace by `_claim_orphan_rows`.
+5. **Schema migrations.** Alembic owns the schema. Every schema change goes
+   into a new revision under `backend/migrations/versions`; the chain is
+   applied with `alembic upgrade head` on startup when
+   `RUN_MIGRATIONS_ON_STARTUP=true`. Revisions must be idempotent: create
+   tables only when missing, add `workspace_id` columns (backfilling legacy
+   rows into the default system workspace), add integration indexes, and (on
+   PostgreSQL) enforce NOT NULL + FKs. SQLite compatibility uses
+   `VARCHAR(32)` for added UUID columns so UUID text is not coerced, and
+   SQLite-incompatible server defaults (such as `CURRENT_TIMESTAMP`) must not
+   be used on columns added to an existing table. Pre-existing orphan rows are
+   handed over to the first signed-in workspace by `_claim_orphan_rows`.
+   `backend/app/migrations.py` no longer exists; do not reintroduce
+   hand-written schema migration code.
 6. **Required multi-tenant coverage.** Changes to auth, connectors, webhooks,
    tenant scoping, or migrations require tests in
    `backend/tests/test_multi_tenant_oauth.py` (or adjacent tenant tests) for
@@ -170,8 +177,9 @@ amend, push, or open pull requests unless the human asks.
 ```bash
 cd backend
 uv sync --python 3.12
-uv run ruff check app tests
+uv run ruff check app tests migrations
 uv run mypy app tests
 uv run pytest -m "not integration"
 uv run pytest -m integration
+uv run alembic check
 ```

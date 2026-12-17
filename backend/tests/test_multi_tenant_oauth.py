@@ -31,6 +31,7 @@ from app.core.tenancy import (
     SYSTEM_USER_ID,
 )
 from app.db import Base, SessionFactory
+from app.db_migrations import upgrade_to_head
 from app.integrations.github_app import (
     GitHubAppService,
     generate_app_jwt,
@@ -38,7 +39,6 @@ from app.integrations.github_app import (
     normalize_private_key,
 )
 from app.integrations.sentry_app import SentryAppService, get_valid_sentry_token
-from app.migrations import ensure_schema_compatibility
 from app.models import (
     Incident,
     LlmIntegration,
@@ -149,8 +149,12 @@ async def test_migration_backfills_legacy_rows_into_default_workspace(
             await connection.exec_driver_sql(
                 "INSERT INTO projects (id, name, repo_url) VALUES ('p1', 'Legacy', 'acme/legacy')"
             )
-            await connection.run_sync(ensure_schema_compatibility)
-            await connection.run_sync(ensure_schema_compatibility)
+            await connection.run_sync(
+                lambda sync: upgrade_to_head(sync, f"sqlite:///{tmp_path / 'tenant.db'}")
+            )
+            await connection.run_sync(
+                lambda sync: upgrade_to_head(sync, f"sqlite:///{tmp_path / 'tenant.db'}")
+            )
 
         async with engine.connect() as connection:
             project_row = (

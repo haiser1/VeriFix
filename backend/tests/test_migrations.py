@@ -1,14 +1,20 @@
+"""Coverage for the Alembic revision chain.
+
+The chain must build the schema from scratch, upgrade a database created by an
+earlier release, and copy legacy integration rows into the hub/spoke schema.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, inspect, select
+import sqlalchemy as sa
+from alembic import command
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.security import decrypt_secret, encrypt_secret
-from app.db import Base
-from app.migrations import ensure_schema_compatibility, migrate_legacy_integrations
+from app.db_migrations import alembic_config
 from app.models.integrations import (
     LlmIntegration,
     ObservabilityIntegration,
@@ -37,54 +43,234 @@ CREATE TABLE project_integrations (
 """
 
 
+def _upgrade(url: str) -> None:
+    """Run the whole revision chain against a database URL."""
+    command.upgrade(alembic_config(url), "head")
+
+
+def _tables(url: str) -> set[str]:
+    engine = sa.create_engine(url)
+    try:
+        return set(sa.inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+
+def _columns(url: str, table: str) -> set[str]:
+    engine = sa.create_engine(url)
+    try:
+        return {column["name"] for column in sa.inspect(engine).get_columns(table)}
+    finally:
+        engine.dispose()
+
+
+def _indexes(url: str, table: str) -> set[str]:
+    engine = sa.create_engine(url)
+    try:
+        return {str(index["name"]) for index in sa.inspect(engine).get_indexes(table)}
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.asyncio
-async def test_legacy_integration_rows_migrate_idempotently(tmp_path: Path) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'migration.db'}")
+async def test_chain_creates_the_full_schema(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'chain.db'}"
+    _upgrade(url)
+
+    tables = _tables(url)
+    assert {
+        "users",
+        "workspaces",
+        "workspace_members",
+        "projects",
+        "incidents",
+        "remediation_runs",
+        "remediation_events",
+        "sandbox_profiles",
+        "vcs_integrations",
+        "observability_integrations",
+        "llm_integrations",
+        "notification_integrations",
+        "alembic_version",
+    } <= tables
+
+    assert "sandbox_profile_id" in _columns(url, "projects")
+    assert "auto_remediate" in _columns(url, "projects")
+    assert "failure_reason" in _columns(url, "incidents")
+    assert "last_run_id" in _columns(url, "incidents")
+    assert "generation_mode" in _columns(url, "sandbox_profiles")
+    assert "package_manager" in _columns(url, "sandbox_profiles")
+    assert "manifest_files" in _columns(url, "sandbox_profiles")
+    assert "language_packages" in _columns(url, "sandbox_profiles")
+    assert {"last_tested_at", "last_test_status"} <= _columns(url, "notification_integrations")
+    assert {"auth_mode", "installation_id", "account_login", "account_type"} <= _columns(
+        url, "vcs_integrations"
+    )
+    assert {
+        "auth_mode",
+        "installation_uuid",
+        "org_slug",
+        "encrypted_refresh_token",
+        "token_expires_at",
+    } <= _columns(url, "observability_integrations")
+    assert "workspace_id" in _columns(url, "projects")
+    assert "workspace_id" in _columns(url, "incidents")
+    assert "ix_projects_sandbox_profile_id" in _indexes(url, "projects")
+
+
+@pytest.mark.asyncio
+async def test_chain_is_idempotent(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'idempotent.db'}"
+    _upgrade(url)
+    _upgrade(url)
+
+    engine = sa.create_engine(url)
+    try:
+        with engine.connect() as connection:
+            revision = connection.execute(
+                sa.text("SELECT version_num FROM alembic_version")
+            ).scalar()
+    finally:
+        engine.dispose()
+    assert revision == "0003_legacy_integration_data"
+
+
+@pytest.mark.asyncio
+async def test_chain_upgrades_a_database_created_by_an_earlier_release(
+    tmp_path: Path,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'legacy.db'}"
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(sa.text(LEGACY_SCHEMA))
+            connection.execute(
+                sa.text(
+                    "CREATE TABLE projects ("
+                    "id TEXT PRIMARY KEY, name TEXT, repo_url TEXT, updated_at TEXT)"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO projects (id, name, repo_url) VALUES ('p1', 'Legacy', 'acme/x')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    _upgrade(url)
+
+    assert "sandbox_profile_id" in _columns(url, "projects")
+    assert "auto_remediate" in _columns(url, "projects")
+    assert "workspace_id" in _columns(url, "projects")
+    assert "ix_projects_sandbox_profile_id" in _indexes(url, "projects")
+    # The default workspace and its system owner are created for legacy rows.
+    assert {"users", "workspaces", "workspace_members"} <= _tables(url)
+
+
+@pytest.mark.asyncio
+async def test_chain_backfills_legacy_rows_into_the_default_workspace(
+    tmp_path: Path,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'backfill.db'}"
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "CREATE TABLE projects ("
+                    "id TEXT PRIMARY KEY, name TEXT, repo_url TEXT, updated_at TEXT)"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO projects (id, name, repo_url)"
+                    " VALUES ('p1', 'Legacy', 'acme/legacy')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    _upgrade(url)
+
+    engine = sa.create_engine(url)
+    try:
+        with engine.connect() as connection:
+            project_row = connection.execute(
+                sa.text("SELECT workspace_id FROM projects WHERE id = 'p1'")
+            ).first()
+            user_count = connection.execute(sa.text("SELECT COUNT(*) FROM users")).scalar_one()
+            workspace_slug = connection.execute(sa.text("SELECT slug FROM workspaces")).scalar_one()
+            member_count = connection.execute(
+                sa.text("SELECT COUNT(*) FROM workspace_members")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert project_row is not None
+    stored = str(project_row[0]).replace("-", "")
+    assert stored == "00000000000000000000000000000002"
+    assert user_count == 1
+    assert workspace_slug == "default"
+    assert member_count == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_integration_rows_migrate_into_the_hub_spoke_schema(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_rows.db"
+    url = f"sqlite:///{db_path}"
     vcs_token = encrypt_secret("ghp_legacy_token_9x2a")
     obs_token = encrypt_secret("sntr_legacy_token_abcd")
     llm_key = encrypt_secret("sk-legacy-llm-key-wxyz")
 
+    engine = sa.create_engine(url)
     try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-            await connection.exec_driver_sql(LEGACY_SCHEMA)
-            await connection.exec_driver_sql(
-                """
-                INSERT INTO project_integrations (
-                    id, name, repo_url, default_branch, is_active,
-                    encrypted_github_token, observability_provider,
-                    observability_api_url, encrypted_observability_token,
-                    encrypted_webhook_secret, llm_provider, llm_model,
-                    encrypted_llm_api_key, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    "legacy-1",
-                    "Orders",
-                    "acme/orders",
-                    "main",
-                    1,
-                    vcs_token,
-                    "sentry",
-                    "https://sentry.example.com",
-                    obs_token,
-                    None,
-                    "openai",
-                    "gpt-4.1",
-                    llm_key,
-                    None,
-                    None,
+        with engine.begin() as connection:
+            connection.execute(sa.text(LEGACY_SCHEMA))
+            connection.execute(
+                sa.text(
+                    "INSERT INTO project_integrations ("
+                    "id, name, repo_url, default_branch, is_active,"
+                    " encrypted_github_token, observability_provider,"
+                    " observability_api_url, encrypted_observability_token,"
+                    " encrypted_webhook_secret, llm_provider, llm_model,"
+                    " encrypted_llm_api_key, created_at, updated_at"
+                    ") VALUES (:id, :name, :repo_url, :default_branch, :is_active,"
+                    " :encrypted_github_token, :observability_provider,"
+                    " :observability_api_url, :encrypted_observability_token,"
+                    " :encrypted_webhook_secret, :llm_provider, :llm_model,"
+                    " :encrypted_llm_api_key, :created_at, :updated_at)"
                 ),
+                {
+                    "id": "legacy-1",
+                    "name": "Orders",
+                    "repo_url": "acme/orders",
+                    "default_branch": "main",
+                    "is_active": 1,
+                    "encrypted_github_token": vcs_token,
+                    "observability_provider": "sentry",
+                    "observability_api_url": "https://sentry.example.com",
+                    "encrypted_observability_token": obs_token,
+                    "encrypted_webhook_secret": None,
+                    "llm_provider": "openai",
+                    "llm_model": "gpt-4.1",
+                    "encrypted_llm_api_key": llm_key,
+                    "created_at": None,
+                    "updated_at": None,
+                },
             )
+    finally:
+        engine.dispose()
 
-        async with engine.begin() as connection:
-            assert await connection.run_sync(migrate_legacy_integrations) == 1
-        async with engine.begin() as connection:
-            assert await connection.run_sync(migrate_legacy_integrations) == 0
+    _upgrade(url)
 
-        factory = async_sessionmaker(engine, expire_on_commit=False)
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    try:
         async with factory() as session:
-            projects = (await session.execute(select(Project))).scalars().all()
+            projects = (await session.execute(sa.select(Project))).scalars().all()
             assert len(projects) == 1
             project = projects[0]
             assert project.repo_url == "acme/orders"
@@ -104,96 +290,44 @@ async def test_legacy_integration_rows_migrate_idempotently(tmp_path: Path) -> N
             assert llm is not None
             assert llm.reasoning_model == "gpt-4.1"
             assert llm.api_key_hint == "sk-l••••wxyz"
-
-            assert await session.scalar(select(func.count()).select_from(VcsIntegration)) == 1
     finally:
-        await engine.dispose()
+        await async_engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_schema_compatibility_adds_project_sandbox_column(
-    tmp_path: Path,
-) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'project.db'}")
+async def test_legacy_migration_skips_a_repo_that_already_exists(tmp_path: Path) -> None:
+    db_path = tmp_path / "skip.db"
+    url = f"sqlite:///{db_path}"
+    engine = sa.create_engine(url)
     try:
-        async with engine.begin() as connection:
-            await connection.exec_driver_sql("CREATE TABLE projects (id TEXT PRIMARY KEY)")
-            await connection.run_sync(ensure_schema_compatibility)
-            await connection.run_sync(ensure_schema_compatibility)
-        async with engine.connect() as connection:
-            names = {
-                column["name"]
-                for column in await connection.run_sync(
-                    lambda sync: inspect(sync).get_columns("projects")
+        with engine.begin() as connection:
+            connection.execute(sa.text(LEGACY_SCHEMA))
+            connection.execute(
+                sa.text(
+                    "INSERT INTO project_integrations ("
+                    "id, name, repo_url, default_branch, is_active, observability_provider)"
+                    " VALUES ('legacy-1', 'Orders', 'acme/orders', 'main', 1, 'sentry')"
                 )
-            }
-            indexes = {
-                index["name"]
-                for index in await connection.run_sync(
-                    lambda sync: inspect(sync).get_indexes("projects")
-                )
-            }
-        assert "sandbox_profile_id" in names
-        assert "auto_remediate" in names
-        assert "ix_projects_sandbox_profile_id" in indexes
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_schema_compatibility_adds_notification_test_columns(
-    tmp_path: Path,
-) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'notify.db'}")
-    try:
-        async with engine.begin() as connection:
-            await connection.exec_driver_sql(
-                "CREATE TABLE notification_integrations (id TEXT PRIMARY KEY)"
             )
-            await connection.run_sync(ensure_schema_compatibility)
-            await connection.run_sync(ensure_schema_compatibility)
-        async with engine.connect() as connection:
-            names = {
-                column["name"]
-                for column in await connection.run_sync(
-                    lambda sync: inspect(sync).get_columns("notification_integrations")
-                )
-            }
-        assert {"last_tested_at", "last_test_status"} <= names
     finally:
-        await engine.dispose()
+        engine.dispose()
+
+    # First run creates the hub row, a second run must not duplicate it.
+    _upgrade(url)
+    _upgrade(url)
+
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            projects = (await session.execute(sa.select(Project))).scalars().all()
+            assert len(projects) == 1
+    finally:
+        await async_engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_migration_noop_without_legacy_table(tmp_path: Path) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}")
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-            assert await connection.run_sync(migrate_legacy_integrations) == 0
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_schema_compatibility_adds_phase3_incident_columns(
-    tmp_path: Path,
-) -> None:
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy.db'}")
-    try:
-        async with engine.begin() as connection:
-            await connection.exec_driver_sql(
-                "CREATE TABLE incidents (incident_id TEXT PRIMARY KEY)"
-            )
-            await connection.run_sync(ensure_schema_compatibility)
-            await connection.run_sync(ensure_schema_compatibility)
-        async with engine.connect() as connection:
-            names = {
-                column["name"]
-                for column in await connection.run_sync(
-                    lambda sync: inspect(sync).get_columns("incidents")
-                )
-            }
-        assert {"failure_reason", "last_run_id"} <= names
-    finally:
-        await engine.dispose()
+async def test_chain_is_a_noop_without_a_legacy_table(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'empty.db'}"
+    _upgrade(url)
+    assert "project_integrations" not in _tables(url)
