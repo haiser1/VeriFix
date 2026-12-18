@@ -43,3 +43,27 @@ class InventoryCheckResult(BaseModel):
     checked_sku: str
     requested_quantity: int
     available: bool
+
+
+class ShippingQuote(BaseModel):
+    zone: str
+    subtotal_cents: int
+    shipping_cents: int
+
+
+class CustomerContact(BaseModel):
+    customer_id: str
+    email: str
+
+
+class RefundQuoteRequest(BaseModel):
+    order_id: str
+    amount_cents: int = Field(gt=0)
+    installments: int = 1
+
+
+class RefundQuote(BaseModel):
+    order_id: str
+    amount_cents: int
+    installments: int
+    per_installment_cents: int

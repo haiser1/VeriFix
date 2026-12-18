@@ -30,8 +30,8 @@ import httpx
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVICE_ROOT))
 
-from app import inventory, orders  # noqa: E402
-from app.models import OrderDraft  # noqa: E402
+from app import customers, inventory, orders, refunds, shipping  # noqa: E402
+from app.models import OrderDraft, RefundQuoteRequest  # noqa: E402
 
 EMAIL = "alice.customer@example.com"
 PASSWORD = "SuperSecret!42"
@@ -50,6 +50,12 @@ PROMO_ORDER = {
 }
 
 INVENTORY_EMPTY = {"items": []}
+SHIPPING_QUERY: dict[str, Any] = {"subtotal_cents": 1000, "zone": "APAC"}
+REFUND_QUOTE: dict[str, Any] = {
+    "order_id": "ord_1001",
+    "amount_cents": 3998,
+    "installments": 0,
+}
 
 
 @dataclass(frozen=True)
@@ -84,10 +90,42 @@ def trigger_inventory_error() -> TriggeredError:
     raise RuntimeError("inventory scenario unexpectedly succeeded")
 
 
+def trigger_shipping_error() -> TriggeredError:
+    try:
+        shipping.quote_shipping(
+            SHIPPING_QUERY["subtotal_cents"], SHIPPING_QUERY["zone"]
+        )
+    except Exception as exc:
+        return TriggeredError("shipping", "GET /api/shipping/quote", exc)
+    raise RuntimeError("shipping scenario unexpectedly succeeded")
+
+
+def trigger_customer_error() -> TriggeredError:
+    try:
+        customers.get_customer_contact("cust_77")
+    except Exception as exc:
+        return TriggeredError(
+            "customer", "GET /api/customers/{customer_id}/contact", exc
+        )
+    raise RuntimeError("customer scenario unexpectedly succeeded")
+
+
+def trigger_refund_error() -> TriggeredError:
+    request = RefundQuoteRequest.model_validate(REFUND_QUOTE)
+    try:
+        refunds.quote_refund(request)
+    except Exception as exc:
+        return TriggeredError("refund", "POST /api/refunds/quote", exc)
+    raise RuntimeError("refund scenario unexpectedly succeeded")
+
+
 TRIGGERS = {
     "promo": trigger_promo_error,
     "fx": trigger_fx_error,
     "inventory": trigger_inventory_error,
+    "shipping": trigger_shipping_error,
+    "customer": trigger_customer_error,
+    "refund": trigger_refund_error,
 }
 
 
@@ -290,9 +328,19 @@ def live_check(demo_url: str, scenario: str) -> None:
                     f"{demo_url}/api/orders/ord_1001/total",
                     params={"currency": "EUR"},
                 )
-            else:
+            elif scenario == "inventory":
                 response = client.post(
                     f"{demo_url}/api/inventory/check", json=INVENTORY_EMPTY
+                )
+            elif scenario == "shipping":
+                response = client.get(
+                    f"{demo_url}/api/shipping/quote", params=SHIPPING_QUERY
+                )
+            elif scenario == "customer":
+                response = client.get(f"{demo_url}/api/customers/cust_77/contact")
+            else:
+                response = client.post(
+                    f"{demo_url}/api/refunds/quote", json=REFUND_QUOTE
                 )
     except httpx.HTTPError as exc:
         print(f"warning: demo service unreachable at {demo_url}: {exc}")
@@ -334,7 +382,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--demo-url", default="http://localhost:8001")
     parser.add_argument(
         "--scenario",
-        choices=["all", "promo", "fx", "inventory"],
+        choices=[
+            "all",
+            "promo",
+            "fx",
+            "inventory",
+            "shipping",
+            "customer",
+            "refund",
+        ],
         default="all",
     )
     parser.add_argument(
@@ -355,7 +411,9 @@ def main() -> int:
         return 2
 
     scenario_names = (
-        ["promo", "fx", "inventory"] if args.scenario == "all" else [args.scenario]
+        ["promo", "fx", "inventory", "shipping", "customer", "refund"]
+        if args.scenario == "all"
+        else [args.scenario]
     )
     ingest_url = f"{args.copilot_url.rstrip('/')}/api/v1/webhooks/ingest"
     headers = {"X-API-Key": args.api_key} if args.api_key else {}

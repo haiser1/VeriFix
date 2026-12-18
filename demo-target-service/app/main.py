@@ -4,13 +4,17 @@ import sentry_sdk
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app import inventory, orders
+from app import customers, inventory, orders, refunds, shipping
 from app.models import (
+    CustomerContact,
     InventoryCheckRequest,
     InventoryCheckResult,
     OrderDraft,
     OrderResult,
     OrderTotal,
+    RefundQuote,
+    RefundQuoteRequest,
+    ShippingQuote,
 )
 from app.observability import init_sentry
 
@@ -52,3 +56,18 @@ def order_total_endpoint(order_id: str, currency: str = "USD") -> OrderTotal:
 @app.post("/api/inventory/check", response_model=InventoryCheckResult)
 def inventory_check_endpoint(request: InventoryCheckRequest) -> InventoryCheckResult:
     return inventory.check_inventory(request.items)
+
+
+@app.get("/api/shipping/quote", response_model=ShippingQuote)
+def shipping_quote_endpoint(subtotal_cents: int, zone: str = "US") -> ShippingQuote:
+    return shipping.quote_shipping(subtotal_cents, zone)
+
+
+@app.get("/api/customers/{customer_id}/contact", response_model=CustomerContact)
+def customer_contact_endpoint(customer_id: str) -> CustomerContact:
+    return customers.get_customer_contact(customer_id)
+
+
+@app.post("/api/refunds/quote", response_model=RefundQuote)
+def refund_quote_endpoint(request: RefundQuoteRequest) -> RefundQuote:
+    return refunds.quote_refund(request)
