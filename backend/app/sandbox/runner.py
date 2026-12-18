@@ -58,6 +58,9 @@ _EXCLUDED_WORKSPACE_PARTS = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".next",
+        "dist",
+        "build",
+        "coverage",
     }
 )
 
@@ -168,6 +171,7 @@ class SandboxRunner:
             container = self._client.containers.create(
                 image,
                 command=list(command),
+                user="verifix",
                 working_dir=_SANDBOX_WORKDIR,
                 network_mode="none",
                 mem_limit=self._settings.sandbox_mem_limit,
