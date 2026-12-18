@@ -1,0 +1,18 @@
+{$API_DOMAIN} {
+	request_body {
+		max_size 10MB
+	}
+
+	@compressible not header Content-Type text/event-stream*
+	encode @compressible zstd gzip
+
+	# SSE trace streams (GET /api/v1/incidents/{id}/stream) must not be buffered.
+	reverse_proxy backend:8000 {
+		flush_interval -1
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

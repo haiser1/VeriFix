@@ -542,6 +542,35 @@ Redis, or the Docker socket publicly. Back up PostgreSQL and keep the same
 `VERIFIX_ENCRYPTION_KEY` + `JWT_SECRET_KEY` across restarts; rotating the
 encryption key without re-encrypting stored secrets fails closed.
 
+### Deploy the backend to an Azure VM via GHCR
+
+`.github/workflows/deploy-backend.yml` runs on pushes to `main` that touch
+`backend/**` (plus `docker-compose.prod.yml`, `Caddyfile`, or the workflow
+itself): it runs Ruff, mypy, and unit tests, builds and pushes
+`ghcr.io/<owner>/verifix-backend:<sha>` to GHCR, then SSHes into the VM to copy
+the compose file and Caddyfile and pull/restart the new commit.
+
+VM setup (Ubuntu 24.04 LTS x64, 2 vCPU / 4 GB RAM / 64 GB SSD):
+
+1. Allow inbound TCP 22, 80, and 443 in the Azure NSG.
+2. Install Docker Engine with the Compose v2 plugin and let the deploy user run
+   `docker`.
+3. `mkdir -p /opt/verifix`, copy `.env.prod.example` there as `.env.prod`, and
+   fill in the Neon pooled `DATABASE_URL`, Upstash/Layerbase `rediss://`
+   `REDIS_URL`, `JWT_SECRET_KEY`, `VERIFIX_ENCRYPTION_KEY`, frontend/CORS URLs,
+   and connector/LLM keys.
+
+GitHub repository secrets:
+
+- `VM_HOST`: VM public IP or DNS name
+- `VM_USER`: SSH user (e.g. `azureuser`)
+- `VM_SSH_KEY`: SSH private key for that user
+- `VM_APP_DIR` (optional): compose directory, defaults to `/opt/verifix`
+- `VM_KNOWN_HOSTS` (optional): pinned `known_hosts` line(s); otherwise the
+  workflow falls back to `ssh-keyscan`
+
+Verify with `curl https://verifix-api.japaneast.cloudapp.azure.com/healthz`.
+
 ## Tests and quality checks
 
 ```bash
