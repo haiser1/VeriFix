@@ -1,0 +1,83 @@
+name: verifix-prod
+
+# Azure VM: 2 vCPU, 4 GB RAM, 64 GB SSD, Ubuntu 24.04 LTS, x64.
+# Postgres is Neon and Redis is Upstash/Layerbase, so only the API and Caddy run
+# here. GitHub Actions pushes backend/ changes to GHCR and pulls that commit on
+# the VM. Copy .env.prod.example to .env.prod on the VM once, then deploy with:
+#   BACKEND_IMAGE=ghcr.io/haiser1/verifix-backend:<sha> \
+#     docker compose -f docker-compose.prod.yml up -d
+# Open inbound TCP 80 and 443 in the Azure NSG so Caddy can get a certificate.
+
+services:
+  backend:
+    image: ${BACKEND_IMAGE:-ghcr.io/haiser1/verifix-backend:latest}
+    env_file:
+      # Raw keeps passwords/secrets containing $ or quotes byte-for-byte.
+      - path: .env.prod
+        format: raw
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      LOG_JSON: "true"
+      RUN_MIGRATIONS_ON_STARTUP: "true"
+      # Public origin is https, so the session cookie must be Secure and Lax.
+      SESSION_COOKIE_SAMESITE: lax
+      BACKEND_PUBLIC_URL: https://verifix-api.japaneast.cloudapp.azure.com
+      WORKSPACE_ROOT: /var/lib/verifix/workspaces
+      # Sandbox jobs build and run containers on this host through the socket.
+      SANDBOX_TIMEOUT_SECONDS: 30
+      SANDBOX_MEM_LIMIT: 512m
+      SANDBOX_NANO_CPUS: 1000000000
+      SANDBOX_PIDS_LIMIT: 256
+      SANDBOX_MAX_OUTPUT_CHARS: 200000
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - workspace_data:/var/lib/verifix/workspaces
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=5)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 2g
+    cpus: 1
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      API_DOMAIN: verifix-api.japaneast.cloudapp.azure.com
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: 256m
+    cpus: 0.5
+
+volumes:
+  workspace_data:
+  caddy_data:
+  caddy_config:

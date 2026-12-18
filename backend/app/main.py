@@ -68,7 +68,16 @@ def create_app(
                 app.state.session_factory = factory
                 resources.push_async_callback(engine.dispose)
             if owns_redis:
-                app.state.redis = Redis.from_url(app_settings.redis_url, decode_responses=True)
+                app.state.redis = Redis.from_url(
+                    app_settings.redis_url,
+                    decode_responses=True,
+                    # Managed Redis (Upstash, Layerbase) drops idle connections
+                    # without a FIN, so a dead pooled socket must fail fast and
+                    # be replaced instead of hanging a request.
+                    socket_timeout=30,
+                    socket_connect_timeout=10,
+                    health_check_interval=30,
+                )
                 resources.push_async_callback(app.state.redis.aclose)
 
             try:
