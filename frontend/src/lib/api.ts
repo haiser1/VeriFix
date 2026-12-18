@@ -24,7 +24,7 @@ import type {
 } from "./types";
 
 export const API_BASE = (
-  process.env.NEXT_PUBLIC_VERIFIX_API_URL ?? "http://localhost:8000"
+  process.env.VERIFIX_API_URL || "http://localhost:8000"
 ).replace(/\/$/, "");
 
 export class ApiError extends Error {

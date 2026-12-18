@@ -480,7 +480,7 @@ backend at `http://localhost:8000` by default. Override the API origin when
 needed:
 
 ```bash
-NEXT_PUBLIC_VERIFIX_API_URL=https://verifix.example.com npm run dev
+VERIFIX_API_URL=https://verifix.example.com npm run dev
 ```
 
 Start the demo buttons by enabling the guarded trigger in `backend/.env` (or the
@@ -537,7 +537,7 @@ curl https://api.example.com/healthz
 Terminate TLS with a reverse proxy (Caddy or nginx) in front of `:8000`
 (backend) and `:3000` (frontend, or a production Next.js build), set
 `FRONTEND_URL=https://app.example.com`, and
-`NEXT_PUBLIC_VERIFIX_API_URL=https://api.example.com`. Never expose PostgreSQL,
+`VERIFIX_API_URL=https://api.example.com`. Never expose PostgreSQL,
 Redis, or the Docker socket publicly. Back up PostgreSQL and keep the same
 `VERIFIX_ENCRYPTION_KEY` + `JWT_SECRET_KEY` across restarts; rotating the
 encryption key without re-encrypting stored secrets fails closed.
