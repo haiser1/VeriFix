@@ -442,3 +442,27 @@ async def test_connection_tester_updates_status_and_webhook_hmac(
         )
         assert good_webhook.status_code == 202
         assert good_webhook.json()["status"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_observability_probe_does_not_duplicate_api_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.integrations import _test_observability
+
+    seen: list[str] = []
+
+    async def _fake_probe(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json_body: dict[str, str] | None = None,
+    ) -> tuple[bool, int | None, str]:
+        seen.append(url)
+        return True, 200, "Connection successful"
+
+    monkeypatch.setattr("app.api.integrations._probe", _fake_probe)
+    await _test_observability("https://sentry.io/api/0", None, "tok")
+    await _test_observability("https://sentry.io", None, "tok")
+    assert seen == ["https://sentry.io/api/0/", "https://sentry.io/api/0/"]

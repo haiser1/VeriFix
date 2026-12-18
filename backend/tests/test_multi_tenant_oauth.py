@@ -958,6 +958,198 @@ async def test_sentry_public_webhook_routes_to_installation_workspace(
 
 
 @pytest.mark.asyncio
+async def test_sentry_public_issue_webhook_fetches_latest_event(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_client_secret = "sentry-webhook-client-secret"
+    workspace, _ = await _make_workspace(session_factory, "issue-hook")
+
+    async with session_factory() as session:
+        integration = ObservabilityIntegration(
+            workspace_id=workspace.id,
+            name="Sentry",
+            provider="sentry",
+            api_url="https://sentry.io/api/0",
+            auth_mode="sentry_app",
+            installation_uuid="issue-install",
+            org_slug="acme",
+            encrypted_api_token=encrypt_secret("token-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(integration)
+        await session.flush()
+        session.add(
+            Project(
+                workspace_id=workspace.id,
+                name="Orders",
+                repo_url="acme/orders",
+                service_name="orders-api",
+                observability_project_slug="orders-project",
+                observability_integration_id=integration.id,
+            )
+        )
+        await session.commit()
+
+    fetched: list[str] = []
+
+    async def _fake_fetch(
+        db: AsyncSession,
+        integration: ObservabilityIntegration,
+        issue_id: str,
+        **kwargs: object,
+    ) -> dict[str, Any]:
+        fetched.append(issue_id)
+        return {
+            "eventID": "abc123",
+            "culprit": "app/orders.py in create_order",
+            "dateCreated": "2026-12-07T10:15:30Z",
+            "platform": "python",
+            "metadata": {"type": "TypeError", "value": "not subscriptable"},
+            "tags": [
+                {"key": "service", "value": "orders-api"},
+                {"key": "environment", "value": "production"},
+            ],
+            "entries": [
+                {
+                    "type": "exception",
+                    "data": {
+                        "values": [
+                            {
+                                "type": "TypeError",
+                                "value": "'NoneType' object is not subscriptable",
+                                "stacktrace": {
+                                    "frames": [
+                                        {
+                                            "filename": "app/orders.py",
+                                            "function": "create_order",
+                                            "lineNo": 42,
+                                            "inApp": True,
+                                            "context": [
+                                                [41, "def create_order():"],
+                                                [42, "promo = request.promo['code']"],
+                                            ],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.api.webhooks.fetch_issue_latest_event", _fake_fetch)
+
+    payload = {
+        "action": "created",
+        "installation": {"uuid": "issue-install"},
+        "data": {
+            "issue": {
+                "id": "123456",
+                "title": "TypeError",
+                "project": {"slug": "orders-project"},
+            }
+        },
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    signature = hmac.new(b"sentry-webhook-client-secret", raw, hashlib.sha256).hexdigest()
+    response = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": signature,
+            "Sentry-Hook-Resource": "issue",
+        },
+    )
+    assert response.status_code == 202
+    assert fetched == ["123456"]
+
+    async with session_factory() as session:
+        incident = await session.get(Incident, response.json()["incident_id"])
+        assert incident is not None
+        assert incident.workspace_id == workspace.id
+        assert incident.exception_type == "TypeError"
+        assert incident.service_name == "orders-api"
+        assert incident.environment == "production"
+        assert incident.top_frames[0]["filename"] == "app/orders.py"
+        assert incident.top_frames[0]["lineno"] == 42
+        assert incident.top_frames[0]["context_line"] == "promo = request.promo['code']"
+
+
+@pytest.mark.asyncio
+async def test_sentry_public_non_error_webhooks_are_ignored(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_client_secret = "sentry-webhook-client-secret"
+    workspace, _ = await _make_workspace(session_factory, "ignore-hook")
+
+    async with session_factory() as session:
+        integration = ObservabilityIntegration(
+            workspace_id=workspace.id,
+            name="Sentry",
+            provider="sentry",
+            auth_mode="sentry_app",
+            installation_uuid="ignore-install",
+            org_slug="acme",
+            encrypted_api_token=encrypt_secret("token-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(integration)
+        await session.flush()
+        session.add(
+            Project(
+                workspace_id=workspace.id,
+                name="Orders",
+                repo_url="acme/orders",
+                service_name="orders-api",
+                observability_project_slug="orders-project",
+                observability_integration_id=integration.id,
+            )
+        )
+        await session.commit()
+
+    cases = [
+        {
+            "action": "resolved",
+            "installation": {"uuid": "ignore-install"},
+            "data": {"issue": {"id": "1", "project": {"slug": "orders-project"}}},
+        },
+        {
+            "action": "created",
+            "installation": {"uuid": "ignore-install"},
+            "data": {"installation": {"uuid": "ignore-install"}},
+        },
+    ]
+    for payload in cases:
+        raw = json.dumps(payload, separators=(",", ":")).encode()
+        signature = hmac.new(
+            b"sentry-webhook-client-secret", raw, hashlib.sha256
+        ).hexdigest()
+        response = await client.post(
+            "/api/v1/webhooks/sentry",
+            content=raw,
+            headers={
+                "content-type": "application/json",
+                "Sentry-Hook-Signature": signature,
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {"status": "ignored"}
+
+    async with session_factory() as session:
+        incidents = (await session.execute(select(Incident))).scalars().all()
+        assert incidents == []
+
+
+@pytest.mark.asyncio
 async def test_manual_crud_keeps_manual_auth_modes(
     client: httpx.AsyncClient,
     test_app: FastAPI,
@@ -1017,6 +1209,76 @@ async def test_sandbox_global_presets_are_readable_but_not_mutable(
     assert updated.status_code == 404
     deleted = await client.delete(f"/api/v1/sandboxes/{profile_id}", headers=headers)
     assert deleted.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_github_app_vcs_connection_test_mints_installation_token(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    workspace, user = await _make_workspace(session_factory, "vcs-test")
+    async with session_factory() as session:
+        integration = VcsIntegration(
+            workspace_id=workspace.id,
+            name="GitHub App (acme-org)",
+            provider="github",
+            api_url="https://api.github.com",
+            auth_mode="github_app",
+            installation_id=4242,
+        )
+        session.add(integration)
+        await session.commit()
+        await session.refresh(integration)
+        integration_id = str(integration.id)
+
+    async def fake_get_installation_token(
+        self: GitHubAppService, installation_id: int
+    ) -> str:
+        assert installation_id == 4242
+        return "ghs_install_token"
+
+    monkeypatch.setattr(
+        GitHubAppService, "get_installation_token", fake_get_installation_token
+    )
+    calls: list[tuple[str, str]] = []
+
+    async def fake_probe(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json_body: dict[str, str] | None = None,
+    ) -> tuple[bool, int | None, str]:
+        calls.append((url, (headers or {}).get("Authorization", "")))
+        return True, 200, "Connection successful"
+
+    monkeypatch.setattr("app.api.integrations._probe", fake_probe)
+    headers = _headers(user, workspace, settings)
+
+    tested = await client.post(
+        f"/api/v1/integrations/vcs/{integration_id}/test", headers=headers
+    )
+    assert tested.status_code == 200
+    assert tested.json()["ok"] is True
+    assert tested.json()["last_test_status"] == "ok"
+    assert calls[0] == (
+        "https://api.github.com/installation/repositories",
+        "Bearer ghs_install_token",
+    )
+
+    with_repo = await client.post(
+        f"/api/v1/integrations/vcs/{integration_id}/test",
+        headers=headers,
+        params={"repo_url": "acme-org/orders"},
+    )
+    assert with_repo.status_code == 200
+    assert calls[1] == (
+        "https://api.github.com/repos/acme-org/orders",
+        "Bearer ghs_install_token",
+    )
 
 
 def test_router_paths_registered(test_app: FastAPI) -> None:

@@ -125,27 +125,63 @@ def _sentry_tags(event: dict[str, Any]) -> dict[str, str]:
                 tags[key.lower()] = str(value)
     elif isinstance(raw, list):
         for entry in raw:
-            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            if isinstance(entry, dict):
+                key = entry.get("key")
+                if isinstance(key, str):
+                    tags[key.lower()] = str(entry.get("value", ""))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
                 tags[str(entry[0]).lower()] = str(entry[1])
     return tags
+
+
+def _sentry_context_line(raw: dict[str, Any], lineno: int | None) -> str | None:
+    context_line = _as_str(raw.get("context_line")) or _as_str(raw.get("contextLine"))
+    if context_line:
+        return context_line
+    context = _as_list(raw.get("context"))
+    lines = [
+        entry for entry in context
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2
+    ]
+    for entry in lines:
+        if lineno is not None and _as_int(entry[0]) == lineno:
+            return _as_str(entry[1]) or None
+    return _as_str(lines[-1][1]) or None if lines else None
 
 
 def _sentry_frame(raw: dict[str, Any]) -> Frame:
     filename = (
         _as_str(raw.get("filename"))
         or _as_str(raw.get("abs_path"))
+        or _as_str(raw.get("absPath"))
         or _as_str(raw.get("module"))
         or "<unknown>"
     )
-    in_app_raw = raw.get("in_app")
+    in_app_raw = raw.get("in_app") if raw.get("in_app") is not None else raw.get("inApp")
     in_app = bool(in_app_raw) if in_app_raw is not None else _looks_in_app(filename)
+    lineno_raw = raw.get("lineno") if raw.get("lineno") is not None else raw.get("lineNo")
+    lineno = _as_int(lineno_raw)
     return Frame(
         filename=filename,
         function=_as_str(raw.get("function")) or "<module>",
-        lineno=_as_int(raw.get("lineno")),
+        lineno=lineno,
         in_app=in_app,
-        context_line=_as_str(raw.get("context_line")) or None,
+        context_line=_sentry_context_line(raw, lineno),
     )
+
+
+def _sentry_entries(event: dict[str, Any]) -> tuple[list[Any], str]:
+    """Read exception values and message from a Sentry issue-event API response."""
+    exception_values: list[Any] = []
+    message = ""
+    for entry_raw in _as_list(event.get("entries")):
+        entry = _as_dict(entry_raw)
+        data = _as_dict(entry.get("data"))
+        if entry.get("type") == "exception" and not exception_values:
+            exception_values = _as_list(data.get("values"))
+        elif entry.get("type") == "message" and not message:
+            message = _as_str(data.get("formatted")) or _as_str(data.get("message"))
+    return exception_values, message
 
 
 def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
@@ -155,6 +191,9 @@ def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
         event = payload
 
     exception_values = _as_list(_as_dict(event.get("exception")).get("values"))
+    entry_message = ""
+    if not exception_values:
+        exception_values, entry_message = _sentry_entries(event)
     exception: dict[str, Any] = {}
     for candidate in reversed(exception_values):
         if isinstance(candidate, dict) and (
@@ -163,15 +202,18 @@ def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
             exception = candidate
             break
 
-    message = _as_str(event.get("message")) or _as_str(
-        _as_dict(event.get("logentry")).get("formatted")
+    metadata = _as_dict(event.get("metadata"))
+    message = (
+        _as_str(event.get("message"))
+        or _as_str(_as_dict(event.get("logentry")).get("formatted"))
+        or entry_message
     )
     if exception:
         exception_type = _as_str(exception.get("type")) or "Error"
         error_summary = _as_str(exception.get("value"))
-    elif message:
-        exception_type = "Error"
-        error_summary = message
+    elif message or _as_str(metadata.get("value")):
+        exception_type = _as_str(metadata.get("type")) or "Error"
+        error_summary = message or _as_str(metadata.get("value"))
     elif isinstance(event.get("exception"), dict):
         exception_type = "Error"
         error_summary = ""
@@ -208,7 +250,9 @@ def _parse_sentry(payload: dict[str, Any]) -> IncidentDraft:
         service_name=service_name,
         environment=environment,
         culprit=culprit or "unknown",
-        occurred_at=_parse_timestamp(event.get("timestamp")),
+        occurred_at=_parse_timestamp(
+            event.get("timestamp") or event.get("dateCreated") or event.get("date_created")
+        ),
     )
 
 

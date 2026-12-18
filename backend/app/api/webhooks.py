@@ -32,6 +32,7 @@ from app.core.logging_config import request_log_fields, safe_error, safe_repo_sl
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
+from app.integrations.sentry_app import SentryAppError, fetch_issue_latest_event
 from app.models import ObservabilityIntegration, Project
 from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import IngestResponse
@@ -125,22 +126,30 @@ async def _resolve_tenant_project(
     raw_body: bytes,
     provided_signature: str,
     settings: Settings,
-) -> tuple[Project | None, str | None]:
+) -> tuple[Project | None, str | None, ObservabilityIntegration | None]:
     """Route a Public Integration payload to the tenant that installed Sentry.
 
-    Returns the matched project and the resolved service name. ``(None, None)``
-    means the payload is not a Public Integration payload and the legacy manual
-    path must handle it.
+    Returns the matched project, the resolved service name and the Sentry
+    integration. ``(None, None, None)`` means the payload is not a Public
+    Integration payload and the legacy manual path must handle it.
     """
     installation_uuid = _extract_installation_uuid(payload)
     if not installation_uuid:
-        return None, None
+        return None, None, None
 
     if not verify_sentry_app_signature(
         raw_body,
         provided_signature,
         settings.sentry_client_secret,
     ):
+        logger.warning(
+            "webhook.sentry_signature_failed",
+            extra={
+                "event": "webhook.sentry_signature_failed",
+                "has_signature": bool(provided_signature),
+                "secret_configured": bool(settings.sentry_client_secret),
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid Sentry webhook signature",
@@ -158,6 +167,10 @@ async def _resolve_tenant_project(
         )
 
     project_slug = _extract_sentry_project_slug(payload)
+    data = payload.get("data")
+    data_dict = data if isinstance(data, dict) else {}
+    if not project_slug and not any(k in data_dict for k in ("issue", "event", "error")):
+        return None, None, integration
     project: Project | None = None
     if project_slug:
         project = await session.scalar(
@@ -188,7 +201,7 @@ async def _resolve_tenant_project(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No project is linked to this Sentry installation",
         )
-    return project, project.service_name
+    return project, project.service_name, integration
 
 
 def verify_webhook_secret(
@@ -214,6 +227,38 @@ def verify_webhook_secret(
     return False
 
 
+async def _prepare_tenant_payload(
+    session: AsyncSession,
+    payload: dict[str, Any],
+    resource: str | None,
+    integration: ObservabilityIntegration,
+) -> dict[str, Any] | None:
+    """Return the Sentry event payload to ingest, or None for non-error hooks.
+
+    Public Integration issue webhooks only carry issue metadata, so the full
+    event is fetched from the Sentry API before parsing.
+    """
+    data = payload.get("data")
+    data_dict = data if isinstance(data, dict) else {}
+    if isinstance(data_dict.get("event"), dict):
+        return payload
+    error = data_dict.get("error")
+    if isinstance(error, dict):
+        return {"data": {"event": error}}
+    issue = data_dict.get("issue")
+    if isinstance(issue, dict):
+        if str(payload.get("action") or "created") != "created":
+            return None
+        issue_id = issue.get("id")
+        if not isinstance(issue_id, (str, int)) or not str(issue_id).strip():
+            raise PayloadParseError("Sentry issue webhook is missing the issue id")
+        event = await fetch_issue_latest_event(session, integration, str(issue_id).strip())
+        return {"data": {"event": event}}
+    if resource == "event_alert":
+        raise PayloadParseError("Sentry event alert webhook is missing the event payload")
+    return None
+
+
 @router.post(
     "/ingest",
     status_code=status.HTTP_202_ACCEPTED,
@@ -235,6 +280,7 @@ async def ingest_webhook(
     service_name: Annotated[str | None, Query()] = None,
     x_verifix_repo: Annotated[str | None, Header(alias="X-Verifix-Repo")] = None,
     x_verifix_service: Annotated[str | None, Header(alias="X-Verifix-Service")] = None,
+    sentry_hook_resource: Annotated[str | None, Header(alias="Sentry-Hook-Resource")] = None,
 ) -> JSONResponse:
     settings: Settings = request.app.state.settings
     resolved_repo = x_verifix_repo or repo_url
@@ -263,13 +309,57 @@ async def ingest_webhook(
         or ""
     )
 
-    project, tenant_service = await _resolve_tenant_project(
+    project, tenant_service, integration = await _resolve_tenant_project(
         session,
         payload,
         raw_body,
         provided_sig,
         settings,
     )
+    if integration is not None:
+        try:
+            tenant_payload = await _prepare_tenant_payload(
+                session, payload, sentry_hook_resource, integration
+            )
+        except SentryAppError as exc:
+            logger.warning(
+                "webhook.sentry_event_fetch_failed",
+                extra={
+                    "event": "webhook.sentry_event_fetch_failed",
+                    **webhook_fields,
+                    "error": safe_error(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        except PayloadParseError as exc:
+            logger.warning(
+                "webhook.payload_invalid",
+                extra={
+                    "event": "webhook.payload_invalid",
+                    **webhook_fields,
+                    "error": safe_error(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        if tenant_payload is None:
+            logger.info(
+                "webhook.ignored",
+                extra={"event": "webhook.ignored", **webhook_fields},
+            )
+            return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ignored"})
+        payload = tenant_payload
+        if project is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No project is linked to this Sentry installation",
+            )
+
     if project is not None:
         resolved_repo = project.repo_url
         resolved_service = tenant_service or resolved_service

@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,8 @@ from app.core.security import (
 )
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
+from app.integrations.github_app import GitHubAppError, GitHubAppService
+from app.integrations.sentry_app import SentryAppError, get_valid_sentry_token
 from app.models import (
     LlmIntegration,
     NotificationIntegration,
@@ -589,6 +591,7 @@ _LLM_DEFAULT_BASES = {
 async def test_integration_connection(
     category: IntegrationCategory,
     integration_id: UUID,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
     repo_url: Annotated[str | None, Query()] = None,
@@ -598,8 +601,43 @@ async def test_integration_connection(
         record = await _get_or_404(
             session, VcsIntegration, integration_id, "VCS integration", tenant
         )
-        token = _decrypt_for_test(record.encrypted_token)
-        ok, status_code, message = await _test_vcs(record.api_url, token, repo_url=repo_url)
+        if record.auth_mode == "github_app":
+            if record.installation_id is None:
+                ok, status_code, message = (
+                    False,
+                    None,
+                    "GitHub App installation is missing",
+                )
+            else:
+                service = GitHubAppService(
+                    settings=request.app.state.settings,
+                    redis_client=getattr(request.app.state, "redis", None),
+                )
+                try:
+                    token = await service.get_installation_token(record.installation_id)
+                    if repo_url:
+                        ok, status_code, message = await _test_vcs(
+                            record.api_url, token, repo_url=repo_url
+                        )
+                    else:
+                        ok, status_code, message = await _probe(
+                            "GET",
+                            f"{record.api_url.rstrip('/')}/installation/repositories",
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Accept": "application/vnd.github+json",
+                                "User-Agent": "VeriFix-Copilot",
+                            },
+                        )
+                except GitHubAppError as exc:
+                    ok, status_code, message = False, None, str(exc)
+                finally:
+                    await service.aclose()
+        else:
+            token = _decrypt_for_test(record.encrypted_token)
+            ok, status_code, message = await _test_vcs(
+                record.api_url, token, repo_url=repo_url
+            )
         record.last_tested_at = now
         record.last_test_status = "ok" if ok else "error"
         await session.commit()
@@ -621,10 +659,18 @@ async def test_integration_connection(
             "Observability integration",
             tenant,
         )
-        token = _decrypt_for_test(obs_record.encrypted_api_token)
-        ok, status_code, message = await _test_observability(
-            obs_record.api_url, obs_record.logs_url, token
-        )
+        try:
+            token = (
+                await get_valid_sentry_token(session, obs_record)
+                if obs_record.auth_mode == "sentry_app"
+                else _decrypt_for_test(obs_record.encrypted_api_token)
+            )
+        except SentryAppError as exc:
+            ok, status_code, message = False, None, str(exc)
+        else:
+            ok, status_code, message = await _test_observability(
+                obs_record.api_url, obs_record.logs_url, token
+            )
         obs_record.last_tested_at = now
         obs_record.last_test_status = "ok" if ok else "error"
         await session.commit()
@@ -710,8 +756,10 @@ async def _test_observability(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if api_url:
-        target = f"{api_url.rstrip('/')}/api/0/"
-        return await _probe("GET", target, headers=headers)
+        base = api_url.rstrip("/")
+        if not base.endswith("/api/0"):
+            base = f"{base}/api/0"
+        return await _probe("GET", f"{base}/", headers=headers)
     if logs_url:
         return await _probe("GET", logs_url.rstrip("/"), headers=headers)
     return False, None, "Observability api_url or logs_url is required"
