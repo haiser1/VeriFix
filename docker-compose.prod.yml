@@ -20,8 +20,9 @@ services:
       LOG_LEVEL: INFO
       LOG_JSON: "true"
       RUN_MIGRATIONS_ON_STARTUP: "true"
-      # Public origin is https, so the session cookie must be Secure and Lax.
-      SESSION_COOKIE_SAMESITE: lax
+      # Frontend (Vercel) and API (Azure) are different sites, so the session
+      # cookie must be SameSite=None (and Secure, set from FRONTEND_URL https).
+      SESSION_COOKIE_SAMESITE: none
       BACKEND_PUBLIC_URL: https://verifix-api.japaneast.cloudapp.azure.com
       WORKSPACE_ROOT: /var/lib/verifix/workspaces
       # Sandbox jobs build and run containers on this host through the socket.
