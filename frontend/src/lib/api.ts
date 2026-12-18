@@ -24,7 +24,8 @@ import type {
 } from "./types";
 
 export const API_BASE = (
-  process.env.VERIFIX_API_URL || "http://localhost:8000"
+  process.env.VERIFIX_API_URL ||
+  (process.env.NODE_ENV === "development" ? "http://localhost:8000" : "")
 ).replace(/\/$/, "");
 
 export class ApiError extends Error {
@@ -334,6 +335,9 @@ export function traceStreamUrl(
 ): string {
   const url = new URL(
     `${API_BASE}/api/v1/incidents/${encodeURIComponent(incidentId)}/stream`,
+    typeof window !== "undefined"
+      ? window.location.origin
+      : "http://localhost:3000",
   );
   url.searchParams.set("run_id", runId);
   if (lastEventId) {

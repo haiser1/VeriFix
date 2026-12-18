@@ -4,14 +4,7 @@ import { useEffect, useState } from "react";
 
 import { API_BASE } from "@/lib/api";
 
-/**
- * Public base URL for browser-side calls. `NEXT_PUBLIC_API_URL` wins when
- * present, otherwise the frontend falls back to the shared API base.
- */
-export const PUBLIC_API_BASE = (
-  process.env.NEXT_PUBLIC_API_URL ?? API_BASE
-).replace(/\/$/, "");
-
+export const PUBLIC_API_BASE = API_BASE;
 export const GITHUB_LOGIN_URL = `${PUBLIC_API_BASE}/api/v1/auth/github/login`;
 
 export type AuthState =

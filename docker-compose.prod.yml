@@ -20,10 +20,9 @@ services:
       LOG_LEVEL: INFO
       LOG_JSON: "true"
       RUN_MIGRATIONS_ON_STARTUP: "true"
-      # Frontend (Vercel) and API (Azure) are different sites, so the session
-      # cookie must be SameSite=None (and Secure, set from FRONTEND_URL https).
-      SESSION_COOKIE_SAMESITE: none
-      BACKEND_PUBLIC_URL: https://verifix-api.japaneast.cloudapp.azure.com
+      # Vercel rewrites /api/* to this API, so the browser sees one site.
+      SESSION_COOKIE_SAMESITE: lax
+      BACKEND_PUBLIC_URL: https://veri-fix-five.vercel.app
       WORKSPACE_ROOT: /var/lib/verifix/workspaces
       # Sandbox jobs build and run containers on this host through the socket.
       SANDBOX_TIMEOUT_SECONDS: 30
