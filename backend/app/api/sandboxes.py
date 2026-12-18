@@ -148,11 +148,16 @@ async def _build_in_background(
                 )
                 return
             ecosystem = record.ecosystem
-            dockerfile = render_dockerfile(
-                ecosystem,
-                record.base_image,
-                list(record.system_packages or []),
-                list(record.language_packages or []),
+            repo_detected = record.is_repo_detected
+            dockerfile = (
+                None
+                if repo_detected
+                else render_dockerfile(
+                    ecosystem,
+                    record.base_image,
+                    list(record.system_packages or []),
+                    list(record.language_packages or []),
+                )
             )
 
         logger.info(
@@ -168,7 +173,17 @@ async def _build_in_background(
         builder: SandboxImageBuilder | None = None
         try:
             builder = SandboxImageBuilder()
-            image_tag = await builder.build(ecosystem, expected_hash, dockerfile, force=force)
+            if repo_detected:
+                async with session_factory() as build_session:
+                    profile = await build_session.get(SandboxProfile, profile_id)
+                    if profile is None or profile.manifest_hash != expected_hash:
+                        return
+                    image_tag = await builder.build_from_profile(build_session, profile)
+            else:
+                assert dockerfile is not None
+                image_tag = await builder.build(
+                    ecosystem, expected_hash, dockerfile, force=force
+                )
         except Exception as exc:  # noqa: BLE001 - background build failures are persisted
             logger.exception(
                 "sandbox.build_failed",
@@ -196,7 +211,15 @@ async def _build_in_background(
             record = await session.get(SandboxProfile, profile_id)
             if record is None:
                 return
-            if record.manifest_hash != expected_hash:
+            if repo_detected:
+                if record.cached_image_tag == image_tag:
+                    record.build_status = "ready"
+                    record.build_error = None
+                    record.last_built_at = utcnow()
+                    status_value = "ready"
+                else:
+                    status_value = record.build_status
+            elif record.manifest_hash != expected_hash:
                 record.build_status = "pending"
                 record.cached_image_tag = None
                 status_value = "pending"

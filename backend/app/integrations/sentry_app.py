@@ -12,6 +12,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -229,6 +230,41 @@ async def get_valid_sentry_token(
         integration.token_expires_at = parse_expires_at(expires_at)
         await db.commit()
         return access_token
+
+
+async def fetch_issue_latest_event(
+    db: AsyncSession,
+    integration: ObservabilityIntegration,
+    issue_id: str,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Fetch the latest event for an issue with the integration's token."""
+    token = await get_valid_sentry_token(db, integration)
+    api_base = (integration.api_url or SENTRY_API_URL).rstrip("/")
+    if not api_base.endswith("/api/0"):
+        api_base = f"{api_base}/api/0"
+    url = f"{api_base}/issues/{quote(issue_id, safe='')}/events/latest/"
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=30.0)
+    try:
+        try:
+            response = await client.get(
+                url, headers={"Authorization": f"Bearer {token}"}
+            )
+        except httpx.HTTPError as exc:
+            raise SentryAppError(f"Could not reach the Sentry API: {exc}") from exc
+        if response.status_code >= 400:
+            raise SentryAppError(
+                f"Sentry event fetch failed ({response.status_code})"
+            )
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise SentryAppError("Sentry returned an invalid event payload")
+        return payload
+    finally:
+        if owns_client:
+            await client.aclose()
 
 
 def parse_expires_at(value: Any) -> datetime:

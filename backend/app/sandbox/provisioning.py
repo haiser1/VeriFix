@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,9 +29,12 @@ async def analyze_project_repo(
         await analyzer.aclose()
 
 
-def profile_from_analysis(analysis: RepoAnalysis) -> SandboxProfile:
+def profile_from_analysis(
+    analysis: RepoAnalysis, *, workspace_id: UUID | None = None
+) -> SandboxProfile:
     """Build an unsaved auto-repo sandbox profile from a repository analysis."""
     return SandboxProfile(
+        workspace_id=workspace_id,
         name=analysis.project_slug.replace("/", "-"),
         generation_mode="auto_repo",
         ecosystem=analysis.ecosystem,
@@ -61,13 +65,18 @@ async def ensure_auto_sandbox_profile(
         else None
     )
     if profile is None or not profile.is_repo_detected:
-        profile = profile_from_analysis(analysis)
+        profile = profile_from_analysis(analysis, workspace_id=project.workspace_id)
         db.add(profile)
         await db.flush()
         project.sandbox_profile_id = profile.id
         await db.commit()
         await db.refresh(project)
         return profile
+
+    # Auto-detected profiles are tenant-owned; claim legacy orphan rows on use.
+    if profile.workspace_id != project.workspace_id:
+        profile.workspace_id = project.workspace_id
+        await db.commit()
 
     slug = analysis.project_slug.replace("/", "-")
     if analysis.manifest_hash != profile.manifest_hash or slug != profile.name:

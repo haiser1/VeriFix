@@ -357,6 +357,9 @@ async def test_project_creation_auto_provisions_repo_aware_profile(
         "app.sandbox.repo_analyzer.GitHubRepoAnalyzer.analyze",
         _fake_analyze,
     )
+    docker = FakeClient()
+    builder = SandboxImageBuilder(client=docker)
+    monkeypatch.setattr("app.api.sandboxes.SandboxImageBuilder", lambda: builder)
 
     response = await client.post(
         "/api/v1/projects",
@@ -377,7 +380,15 @@ async def test_project_creation_auto_provisions_repo_aware_profile(
     assert profile["manifest_files"] == MANIFESTS
     assert profile["manifest_hash"] == analysis.manifest_hash
     assert profile["default_test_command"] == "pytest"
-    assert profile["build_status"] == "pending"
+    assert profile["build_status"] == "ready"
+    expected_tag = _expected_tag(_profile(), "acme-orders")
+    assert profile["cached_image_tag"] == expected_tag
+    assert docker.images.built[0]["tag"] == expected_tag
+    assert docker.images.built[0]["labels"]["managed_by"] == "verifix"
+    assert "COPY" in docker.images.built[0]["dockerfile"]
+
+    build = await client.post(f"/api/v1/sandboxes/{profile_id}/build")
+    assert build.status_code == 202
 
 
 @pytest.mark.asyncio
@@ -434,6 +445,9 @@ async def test_project_update_refreshes_repo_aware_profile(
         "app.sandbox.repo_analyzer.GitHubRepoAnalyzer.analyze",
         _fake_analyze,
     )
+    docker = FakeClient()
+    builder = SandboxImageBuilder(client=docker)
+    monkeypatch.setattr("app.api.sandboxes.SandboxImageBuilder", lambda: builder)
 
     created = await client.post(
         "/api/v1/projects",
@@ -457,7 +471,20 @@ async def test_project_update_refreshes_repo_aware_profile(
     assert profile["ecosystem"] == "node"
     assert profile["base_image"] == "node:22-alpine"
     assert profile["manifest_files"] == {"package.json": '{"name": "billing"}'}
-    assert profile["build_status"] == "pending"
+    assert profile["build_status"] == "ready"
+    billing_tag = _expected_tag(
+        _profile(
+            ecosystem="node",
+            base_image="node:22-alpine",
+            package_manager="npm",
+            system_packages=[],
+            language_packages=["vitest"],
+            manifest_files={"package.json": '{"name": "billing"}'},
+        ),
+        "acme-billing",
+    )
+    assert profile["cached_image_tag"] == billing_tag
+    assert docker.images.built[-1]["tag"] == billing_tag
 
 
 @pytest.mark.asyncio

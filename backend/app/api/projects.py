@@ -6,12 +6,13 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.sandboxes import _build_in_background
 from app.config import Settings
 from app.core.auth import get_current_tenant
 from app.core.config_resolver import (
@@ -96,6 +97,7 @@ async def list_projects(
 async def create_project(
     payload: ProjectCreate,
     request: Request,
+    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
 ) -> ProjectRead:
@@ -137,7 +139,7 @@ async def create_project(
         ) from exc
     await session.refresh(record)
     if payload.sandbox_profile_id is None:
-        await _auto_provision_sandbox(record, request, session)
+        await _auto_provision_sandbox(record, request, session, background_tasks)
         await session.refresh(record)
     return ProjectRead.model_validate(record)
 
@@ -146,6 +148,7 @@ async def _auto_provision_sandbox(
     record: Project,
     request: Request,
     session: AsyncSession,
+    background_tasks: BackgroundTasks | None = None,
 ) -> None:
     """Attach a repo-aware sandbox profile detected from the GitHub repository."""
     if not record.repo_url:
@@ -159,7 +162,17 @@ async def _auto_provision_sandbox(
             workspace_id=record.workspace_id,
             redis=getattr(request.app.state, "redis", None),
         )
-        await ensure_auto_sandbox_profile(session, record, config)
+        profile = await ensure_auto_sandbox_profile(session, record, config)
+        if background_tasks is not None and profile.is_repo_detected:
+            profile.build_status = "building"
+            profile.build_error = None
+            await session.commit()
+            background_tasks.add_task(
+                _build_in_background,
+                profile.id,
+                profile.manifest_hash,
+                request.app.state.session_factory,
+            )
     except Exception as exc:  # noqa: BLE001 - provisioning must not block the request
         logger.warning(
             "project.sandbox_auto_provision_failed",
@@ -198,6 +211,7 @@ async def update_project(
     project_id: UUID,
     payload: ProjectUpdate,
     request: Request,
+    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
 ) -> ProjectRead:
@@ -274,7 +288,7 @@ async def update_project(
     if linked_profile is None or linked_profile.is_repo_detected:
         # Same mechanism as create: detect the repository, read its manifests,
         # and keep the sandbox profile in step with the repo.
-        await _auto_provision_sandbox(record, request, session)
+        await _auto_provision_sandbox(record, request, session, background_tasks)
         await session.refresh(record)
     return ProjectRead.model_validate(record)
 
