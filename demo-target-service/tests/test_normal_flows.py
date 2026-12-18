@@ -43,3 +43,39 @@ def test_inventory_check_with_item_succeeds() -> None:
         "requested_quantity": 5,
         "available": True,
     }
+
+
+def test_shipping_quote_in_us_succeeds() -> None:
+    response = client.get(
+        "/api/shipping/quote",
+        params={"subtotal_cents": 1000, "zone": "US"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "zone": "US",
+        "subtotal_cents": 1000,
+        "shipping_cents": 500,
+    }
+
+
+def test_customer_contact_with_email_succeeds() -> None:
+    response = client.get("/api/customers/cust_42/contact")
+    assert response.status_code == 200
+    assert response.json() == {
+        "customer_id": "cust_42",
+        "email": "alice.customer@example.com",
+    }
+
+
+def test_refund_quote_split_succeeds() -> None:
+    response = client.post(
+        "/api/refunds/quote",
+        json={"order_id": "ord_1001", "amount_cents": 3998, "installments": 2},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "order_id": "ord_1001",
+        "amount_cents": 3998,
+        "installments": 2,
+        "per_installment_cents": 1999,
+    }
