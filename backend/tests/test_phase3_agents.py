@@ -154,6 +154,43 @@ async def test_reproducer_writes_failing_test_and_verifies_it(
 
 
 @pytest.mark.asyncio
+async def test_reproducer_avoids_overwriting_existing_test_path(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    existing = repo / "tests" / "test_repro.py"
+    existing.write_text("# existing regression test\n", encoding="utf-8")
+    llm = FakeLLM(
+        [
+            ReproPlan(
+                test_path="tests/test_repro.py",
+                test_code=(
+                    "from app.orders import create_order\n"
+                    "\n"
+                    "def test_missing_promo():\n"
+                    "    create_order(None)\n"
+                ),
+                summary="missing promo",
+            )
+        ]
+    )
+    sandbox = FakeSandbox([sandbox_result(1, stdout="1 failed", stderr="TypeError")])
+    agent = ReproducerAgent(_services(tmp_path, llm, sandbox))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "error_summary": "TypeError",
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+    }
+
+    update = await agent(state)
+
+    assert update["repro_verified"] is True
+    assert update["repro_script_path"] == "tests/test_repro_2.py"
+    assert existing.read_text(encoding="utf-8") == "# existing regression test\n"
+    assert (repo / "tests" / "test_repro_2.py").exists()
+    assert sandbox.calls[0]["command"][-1].endswith("tests/test_repro_2.py")
+
+
+@pytest.mark.asyncio
 async def test_reproducer_repairs_invalid_reproduction_test(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     first = ReproPlan(

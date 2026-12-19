@@ -43,7 +43,9 @@ safe change. Follow the detected runtime profile: preserve the repository's
 language, framework, and package manager, and do not introduce a new language,
 test framework, dependency, or install step. The diff must apply to the current
 repository HEAD, must not touch .git, credentials, CI configuration, or more
-than five files combined with the test diff. The reproduction test is
+than five files combined with the test diff. Copy removed and context lines
+verbatim from the current repository with accurate hunk headers; never
+abbreviate code or include the reproduction test in ``diff``. The reproduction test is
 authoritative: the patched behavior must satisfy its assertions exactly. Put
 application changes in ``diff`` and regression-test updates in ``test_diff``.
 When existing tests encode the old buggy behavior, update or remove those

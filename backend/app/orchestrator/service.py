@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -26,6 +27,7 @@ from app.models import Incident, Project, RemediationRun, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
 from app.orchestrator.graph import build_graph
+from app.orchestrator.resume import hydrate_retry_repo, resume_stage, retry_state
 from app.orchestrator.state import IncidentState, TraceEventType, make_event
 from app.sandbox.builder import SandboxImageBuilder
 from app.sandbox.executor import ConfiguredSandboxRunner
@@ -36,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 LLMFactory = Callable[[LLMRuntime, ResolvedProjectConfig], LLMClient]
 _LOCK_PREFIX = "verifix:remediation:"
+_STOP_PREFIX = "verifix:remediation:stop:"
+_PAUSED_REASON = "Stopped by user; resume to continue."
 ACTIVE_RUN_STATUSES = frozenset(
     {
         "queued",
@@ -46,7 +50,7 @@ ACTIVE_RUN_STATUSES = frozenset(
         "verifying",
     }
 )
-BLOCKING_RUN_STATUSES = ACTIVE_RUN_STATUSES | {"awaiting_approval"}
+BLOCKING_RUN_STATUSES = ACTIVE_RUN_STATUSES | {"awaiting_approval", "paused"}
 TERMINAL_RUN_STATUSES = frozenset(
     {"awaiting_approval", "resolved", "escalated", "failed", "interrupted"}
 )
@@ -106,6 +110,7 @@ class RemediationService:
         self._llm_factory = llm_factory
         self._publisher = DurableEventPublisher(redis, session_factory)
         self._enqueue_lock = asyncio.Lock()
+        self._stop_events: dict[str, asyncio.Event] = {}
 
     def close(self) -> None:
         return None
@@ -115,9 +120,7 @@ class RemediationService:
         with bind_log_context(incident_id=incident_id, component="remediation"):
             async with self._enqueue_lock, self._session_factory() as session:
                 incident = await session.scalar(
-                    select(Incident)
-                    .where(Incident.incident_id == incident_id)
-                    .with_for_update()
+                    select(Incident).where(Incident.incident_id == incident_id).with_for_update()
                 )
                 if incident is None:
                     logger.info(
@@ -162,7 +165,14 @@ class RemediationService:
         run_id, _ = await self.enqueue_run(incident_id)
         return run_id
 
-    async def run(self, incident_id: str, run_id: str | None = None) -> RemediationResult:
+    async def run(
+        self,
+        incident_id: str,
+        run_id: str | None = None,
+        *,
+        resume: bool = False,
+        restart: bool = False,
+    ) -> RemediationResult:
         if run_id is None:
             run_id, created = await self.enqueue_run(incident_id)
             if run_id is None:
@@ -185,11 +195,18 @@ class RemediationService:
         ):
             logger.info(
                 "remediation.started",
-                extra={"event": "remediation.started"},
+                extra={"event": "remediation.started", "resume": resume, "restart": restart},
             )
-            return await self._run_with_lock(incident_id, run_id)
+            return await self._run_with_lock(incident_id, run_id, resume=resume, restart=restart)
 
-    async def _run_with_lock(self, incident_id: str, run_id: str) -> RemediationResult:
+    async def _run_with_lock(
+        self,
+        incident_id: str,
+        run_id: str,
+        *,
+        resume: bool = False,
+        restart: bool = False,
+    ) -> RemediationResult:
         lock_key = f"{_LOCK_PREFIX}{incident_id}"
         lock_acquired = False
         if self._redis is not None:
@@ -213,7 +230,7 @@ class RemediationService:
                     failure_reason="Remediation is already running",
                 )
         try:
-            return await self._run_locked(incident_id, run_id)
+            return await self._run_locked(incident_id, run_id, resume=resume, restart=restart)
         finally:
             if lock_acquired and self._redis is not None:
                 try:
@@ -227,7 +244,164 @@ class RemediationService:
                         },
                     )
 
-    async def _run_locked(self, incident_id: str, run_id: str) -> RemediationResult:
+    async def prepare_retry(
+        self, incident_id: str, *, mode: str = "failed"
+    ) -> tuple[str | None, str]:
+        """Reuse a failed run for partial retry, or create a fresh run for full retry."""
+        if mode not in {"failed", "full"}:
+            return None, "invalid"
+        async with self._enqueue_lock, self._session_factory() as session:
+            incident = await session.scalar(
+                select(Incident).where(Incident.incident_id == incident_id).with_for_update()
+            )
+            if incident is None:
+                return None, "not_found"
+            active = await session.scalar(
+                select(RemediationRun)
+                .where(
+                    RemediationRun.incident_id == incident_id,
+                    RemediationRun.status.in_(BLOCKING_RUN_STATUSES),
+                )
+                .order_by(RemediationRun.created_at.desc())
+                .limit(1)
+            )
+            if active is not None:
+                return active.run_id, "busy"
+            run = await session.scalar(
+                select(RemediationRun)
+                .where(RemediationRun.incident_id == incident_id)
+                .order_by(RemediationRun.created_at.desc())
+                .limit(1)
+            )
+            if run is None:
+                return None, "not_found"
+            if run.status not in {"escalated", "failed", "interrupted"}:
+                return run.run_id, "not_retryable"
+            now = utcnow()
+            if mode == "full":
+                new_run = _new_run(incident_id, incident.workspace_id)
+                session.add(new_run)
+                incident.status = "queued"
+                incident.failure_reason = ""
+                incident.last_run_id = new_run.run_id
+                incident.updated_at = now
+                await session.commit()
+                return new_run.run_id, "queued"
+            run.status = "queued"
+            run.failure_reason = ""
+            run.pr_url = None
+            run.branch_name = None
+            run.attempt_count = 0
+            run.confidence_score = 0.0
+            run.started_at = None
+            run.finished_at = None
+            run.updated_at = now
+            incident.status = "queued"
+            incident.failure_reason = ""
+            incident.last_run_id = run.run_id
+            incident.updated_at = now
+            await session.commit()
+            return run.run_id, "queued"
+
+    async def prepare_resume(self, incident_id: str) -> tuple[str | None, str]:
+        """Requeue a paused run for checkpoint resume without creating a new run."""
+        async with self._enqueue_lock, self._session_factory() as session:
+            incident = await session.scalar(
+                select(Incident).where(Incident.incident_id == incident_id).with_for_update()
+            )
+            if incident is None:
+                return None, "not_found"
+            active = await session.scalar(
+                select(RemediationRun)
+                .where(
+                    RemediationRun.incident_id == incident_id,
+                    RemediationRun.status.in_(ACTIVE_RUN_STATUSES | {"awaiting_approval"}),
+                )
+                .order_by(RemediationRun.created_at.desc())
+                .limit(1)
+            )
+            if active is not None:
+                return active.run_id, "busy"
+            run = await session.scalar(
+                select(RemediationRun)
+                .where(RemediationRun.incident_id == incident_id)
+                .order_by(RemediationRun.created_at.desc())
+                .limit(1)
+            )
+            if run is None:
+                return None, "not_found"
+            if run.status != "paused":
+                return run.run_id, "not_paused"
+            now = utcnow()
+            run.status = "queued"
+            run.failure_reason = ""
+            run.finished_at = None
+            run.updated_at = now
+            incident.status = "queued"
+            incident.failure_reason = ""
+            incident.last_run_id = run.run_id
+            incident.updated_at = now
+            await session.commit()
+            return run.run_id, "queued"
+
+    async def request_stop(
+        self, incident_id: str, run_id: str | None = None
+    ) -> tuple[str | None, str]:
+        """Signal an active run to pause after its current graph node completes."""
+        async with self._session_factory() as session:
+            incident = await session.scalar(
+                select(Incident).where(Incident.incident_id == incident_id)
+            )
+            if incident is None:
+                return None, "not_found"
+            query = select(RemediationRun).where(RemediationRun.incident_id == incident_id)
+            if run_id is not None:
+                target = await session.scalar(query.where(RemediationRun.run_id == run_id).limit(1))
+                if target is None:
+                    return None, "not_found"
+                if target.status == "paused":
+                    return target.run_id, "paused"
+                if target.status not in ACTIVE_RUN_STATUSES:
+                    return target.run_id, "not_active"
+            else:
+                target = await session.scalar(
+                    query.where(RemediationRun.status.in_(ACTIVE_RUN_STATUSES))
+                    .order_by(RemediationRun.created_at.desc())
+                    .limit(1)
+                )
+                if target is None:
+                    latest = await session.scalar(
+                        query.order_by(RemediationRun.created_at.desc()).limit(1)
+                    )
+                    if latest is not None and latest.status == "paused":
+                        return latest.run_id, "paused"
+                    return (latest.run_id if latest else None), "not_active"
+        self._stop_events.setdefault(target.run_id, asyncio.Event()).set()
+        if self._redis is not None:
+            try:
+                await self._redis.set(
+                    f"{_STOP_PREFIX}{target.run_id}",
+                    "1",
+                    ex=3600,
+                )
+            except Exception as exc:  # noqa: BLE001 - local event still stops the run
+                logger.warning(
+                    "remediation.stop_signal_unavailable",
+                    extra={
+                        "event": "remediation.stop_signal_unavailable",
+                        "error": safe_error(exc),
+                    },
+                )
+        return target.run_id, "stopping"
+
+    async def _run_locked(
+        self,
+        incident_id: str,
+        run_id: str,
+        *,
+        resume: bool = False,
+        restart: bool = False,
+    ) -> RemediationResult:
         incident, run = await self._load_records(incident_id, run_id)
         if incident is None:
             logger.warning(
@@ -252,8 +426,11 @@ class RemediationService:
                 failure_reason="Remediation run not found",
             )
 
+        self._stop_events.setdefault(run_id, asyncio.Event())
         config: ResolvedProjectConfig | None = None
         try:
+            if await self._stop_requested(run_id):
+                return await self._pause_run(incident_id, run_id, {})
             async with self._session_factory() as session:
                 # Build the repo-aware image first so the resolved config below
                 # carries the freshly built tag instead of a stale one.
@@ -282,13 +459,6 @@ class RemediationService:
                 "Remediation graph started",
             )
             git = GitOps(self._settings)
-            clone_name = f"incident-{incident_id[:12]}-{uuid4().hex[:6]}"
-            info = await git.clone(
-                config.repo_url or incident.repo_url,
-                clone_name,
-                base_commit=incident.base_commit,
-                config=config,
-            )
             created: ConfiguredSandboxRunner | None = None
             sandbox = self._sandbox
             try:
@@ -305,21 +475,106 @@ class RemediationService:
                     git=git,
                     sandbox=sandbox,
                 )
-                initial_state = _initial_state(incident, info.path, run_id)
                 graph = build_graph(services, checkpointer=self._checkpointer)
+                retry_values: dict[str, Any] = {}
+                retry_from: str | None = None
+                if resume and not restart:
+                    previous = await self._snapshot_for_thread(graph, run.thread_id)
+                    if previous is not None:
+                        retry_from = resume_stage(previous)
+                        if retry_from is not None and isinstance(previous.values, dict):
+                            retry_values = previous.values
+                if await self._stop_requested(run_id):
+                    return await self._pause_run(incident_id, run_id, retry_values)
+
+                clone_name = f"incident-{incident_id[:12]}-{uuid4().hex[:6]}"
+                info = await git.clone(
+                    config.repo_url or incident.repo_url,
+                    clone_name,
+                    base_commit=incident.base_commit,
+                    config=config,
+                )
+                initial_state = _initial_state(incident, info.path, run_id)
+                if retry_from is not None and retry_values:
+                    effective_stage = await asyncio.to_thread(
+                        hydrate_retry_repo,
+                        info.path,
+                        retry_values,
+                        retry_from,
+                        self._settings,
+                    )
+                    if effective_stage == "triage":
+                        retry_from = None
+                        retry_values = {}
+                    else:
+                        if effective_stage != retry_from:
+                            await self._publish(
+                                incident_id,
+                                run_id,
+                                "orchestrator",
+                                "status",
+                                f"Could not restore {retry_from}; retrying from {effective_stage}",
+                            )
+                        initial_state.update(
+                            retry_state(
+                                retry_values,
+                                stage=effective_stage,
+                                repo_path=info.path,
+                                run_id=run_id,
+                                max_attempts=int(retry_values.get("max_attempts") or 3),
+                            )
+                        )
+                        await self._set_status(
+                            incident_id,
+                            str(initial_state["status"]),
+                            run_id=run_id,
+                        )
+                        await self._publish(
+                            incident_id,
+                            run_id,
+                            "orchestrator",
+                            "status",
+                            f"Retrying from {effective_stage} using the previous checkpoint",
+                        )
+                if await self._stop_requested(run_id):
+                    return await self._pause_run(incident_id, run_id, retry_values)
+
+                thread_id = run.thread_id
+                if resume or restart:
+                    thread_id = f"{run_id}-{uuid4().hex[:8]}"
+                    async with self._session_factory() as session:
+                        await session.execute(
+                            update(RemediationRun)
+                            .where(RemediationRun.run_id == run_id)
+                            .values(thread_id=thread_id, updated_at=utcnow())
+                        )
+                        await session.commit()
                 run_config = {
                     "configurable": {
-                        "thread_id": run.thread_id,
+                        "thread_id": thread_id,
                     }
                 }
-                async for node_update in graph.astream(
-                    initial_state,
-                    config=run_config,
-                    stream_mode="updates",
-                ):
-                    await self._persist_update(incident_id, run_id, node_update)
+                stopped = False
+                async with contextlib.aclosing(
+                    graph.astream(
+                        initial_state,
+                        config=run_config,
+                        stream_mode="updates",
+                    )
+                ) as stream:
+                    async for node_update in stream:
+                        await self._persist_update(incident_id, run_id, node_update)
+                        if await self._stop_requested(run_id):
+                            pending_snapshot = await graph.aget_state(run_config)
+                            pending = tuple(getattr(pending_snapshot, "next", ()) or ())
+                            if not pending or "escalate" in pending:
+                                continue
+                            stopped = True
+                            break
                 snapshot = await graph.aget_state(run_config)
                 values = snapshot.values if isinstance(snapshot.values, dict) else {}
+                if stopped:
+                    return await self._pause_run(incident_id, run_id, values)
                 status = str(values.get("status") or "escalated")
                 await self._finish_run(
                     incident_id=incident_id,
@@ -366,6 +621,96 @@ class RemediationService:
             run = await session.get(RemediationRun, run_id)
             return incident, run
 
+    async def _snapshot_for_thread(self, graph: Any, thread_id: str) -> Any | None:
+        """Return the checkpoint for one thread, if it contains state."""
+        try:
+            snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+        except Exception as exc:  # noqa: BLE001 - fall back to a full run
+            logger.warning(
+                "remediation.resume_unavailable",
+                extra={"event": "remediation.resume_unavailable", "error": safe_error(exc)},
+            )
+            return None
+        values = getattr(snapshot, "values", None)
+        return snapshot if isinstance(values, dict) and values else None
+
+    async def _stop_requested(self, run_id: str) -> bool:
+        event = self._stop_events.get(run_id)
+        if event is not None and event.is_set():
+            return True
+        if self._redis is not None:
+            try:
+                if await self._redis.get(f"{_STOP_PREFIX}{run_id}"):
+                    self._stop_events.setdefault(run_id, asyncio.Event()).set()
+                    return True
+            except Exception:  # noqa: BLE001 - local signal remains authoritative
+                return False
+        return False
+
+    async def _clear_stop_request(self, run_id: str) -> None:
+        event = self._stop_events.pop(run_id, None)
+        if event is not None:
+            event.clear()
+        if self._redis is not None:
+            try:
+                await self._redis.delete(f"{_STOP_PREFIX}{run_id}")
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                return
+
+    async def _pause_run(
+        self,
+        incident_id: str,
+        run_id: str,
+        values: dict[str, Any],
+    ) -> RemediationResult:
+        now = utcnow()
+        attempt_count = int(values.get("attempt_count", 0))
+        confidence = float(values.get("confidence_score", 0.0))
+        async with self._session_factory() as session:
+            await session.execute(
+                update(RemediationRun)
+                .where(RemediationRun.run_id == run_id)
+                .values(
+                    status="paused",
+                    failure_reason=_PAUSED_REASON,
+                    attempt_count=attempt_count,
+                    confidence_score=confidence,
+                    pr_url=values.get("pr_url"),
+                    branch_name=values.get("branch_name"),
+                    finished_at=None,
+                    updated_at=now,
+                )
+            )
+            await session.execute(
+                update(Incident)
+                .where(Incident.incident_id == incident_id)
+                .values(
+                    status="paused",
+                    failure_reason=_PAUSED_REASON,
+                    last_run_id=run_id,
+                    updated_at=now,
+                )
+            )
+            await session.commit()
+        await self._clear_stop_request(run_id)
+        await self._publish(
+            incident_id,
+            run_id,
+            "orchestrator",
+            "status",
+            "Remediation stopped safely; resume to continue.",
+        )
+        logger.info("remediation.paused", extra={"event": "remediation.paused"})
+        return RemediationResult(
+            incident_id=incident_id,
+            run_id=run_id,
+            status="paused",
+            attempt_count=attempt_count,
+            confidence_score=confidence,
+            pr_url=values.get("pr_url"),
+            failure_reason=_PAUSED_REASON,
+        )
+
     async def _ensure_sandbox_image(self, session: Any, repo_url: str) -> None:
         """Refresh and build the project's repo-aware sandbox image when stale."""
         project = await session.scalar(
@@ -381,9 +726,7 @@ class RemediationService:
             return
         builder = SandboxImageBuilder()
         try:
-            await builder.ensure_project_sandbox_ready(
-                session, project, settings=self._settings
-            )
+            await builder.ensure_project_sandbox_ready(session, project, settings=self._settings)
         finally:
             builder.close()
 
@@ -461,6 +804,7 @@ class RemediationService:
                 )
             )
             await session.commit()
+        await self._clear_stop_request(run_id)
         logger.info(
             "remediation.finished",
             extra={
@@ -522,6 +866,51 @@ async def enqueue_remediation_run(service: Any, incident_id: str) -> tuple[str |
         return run_id, bool(created)
     run_id = await service.enqueue(incident_id)
     return run_id, run_id is not None
+
+
+async def prepare_retry_run(
+    service: Any,
+    incident_id: str,
+    *,
+    mode: str = "failed",
+) -> tuple[str | None, str]:
+    """Resolve a retry target, preferring same-run reuse over legacy enqueue."""
+    prepare = getattr(service, "prepare_retry", None)
+    if callable(prepare):
+        return cast(tuple[str | None, str], await prepare(incident_id, mode=mode))
+    run_id, created = await enqueue_remediation_run(service, incident_id)
+    return run_id, "queued" if created else "busy"
+
+
+async def prepare_resume_run(service: Any, incident_id: str) -> tuple[str | None, str]:
+    prepare = getattr(service, "prepare_resume", None)
+    if not callable(prepare):
+        return None, "not_supported"
+    return cast(tuple[str | None, str], await prepare(incident_id))
+
+
+async def run_remediation(
+    service: Any,
+    incident_id: str,
+    run_id: str,
+    *,
+    resume: bool = False,
+    restart: bool = False,
+) -> None:
+    """Run a queued remediation, tolerating legacy services without new flags."""
+    run = service.run
+    parameters: set[str] = set()
+    if resume or restart:
+        try:
+            parameters = set(inspect.signature(run).parameters)
+        except (TypeError, ValueError):
+            parameters = set()
+    kwargs: dict[str, Any] = {}
+    if resume and "resume" in parameters:
+        kwargs["resume"] = True
+    if restart and "restart" in parameters:
+        kwargs["restart"] = True
+    await run(incident_id, run_id, **kwargs)
 
 
 def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:

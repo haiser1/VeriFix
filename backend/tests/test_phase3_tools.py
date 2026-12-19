@@ -113,6 +113,51 @@ async def test_observability_fetches_scrubbed_spans_and_logs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_observability_skips_sentry_api_base_url() -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(301, headers={"Location": "https://sentry.io/api/0/"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        incident_payload={"error_summary": "incident payload fallback"},
+        http_client=http,
+    )
+    try:
+        assert await tools.fetch_otel_spans("trace-123") == []
+        logs = await tools.fetch_surrounding_logs("trace-123")
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert calls == []
+    assert "incident payload fallback" in logs
+
+
+@pytest.mark.asyncio
+async def test_observability_reports_redirect_as_http_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(301, headers={"Location": "https://sentry.example.com/events"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.example.com/api/events"),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(ObservabilityError, match="HTTP 301"):
+            await tools.fetch_otel_spans("trace-123")
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+
+@pytest.mark.asyncio
 async def test_observability_falls_back_to_incident_payload() -> None:
     tools = ObservabilityTools(
         phase3_settings(Path("/tmp")),

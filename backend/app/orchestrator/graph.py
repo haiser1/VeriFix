@@ -56,7 +56,17 @@ def build_graph(
     builder.add_node("open_pr", cast(Any, graph_nodes.open_pr))
     builder.add_node("escalate", cast(Any, graph_nodes.escalate))
 
-    builder.add_edge(START, "triage")
+    builder.add_conditional_edges(
+        START,
+        route_start,
+        {
+            "triage": "triage",
+            "reproduce": "reproduce",
+            "patch": "patch",
+            "verify": "verify",
+            "open_pr": "open_pr",
+        },
+    )
     builder.add_conditional_edges(
         "triage",
         route_after_triage,
@@ -76,6 +86,11 @@ def build_graph(
     builder.add_edge("open_pr", END)
     builder.add_edge("escalate", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def route_start(state: IncidentState) -> str:
+    stage = str(state.get("resume_from") or "triage")
+    return stage if stage in {"triage", "reproduce", "patch", "verify", "open_pr"} else "triage"
 
 
 def route_after_triage(state: IncidentState) -> str:

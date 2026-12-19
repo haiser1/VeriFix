@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import difflib
 import logging
 import os
 import re
@@ -79,7 +80,7 @@ class DiffGuard:
                 passed=False,
                 errors=(f"Repository directory is not a git checkout: {repo}",),
             )
-        patch_diff = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
+        patch_diff = self._prepare_patch(repo, patch_diff)
         try:
             return self._validate(repo, patch_diff)
         except DiffGuardError as exc:
@@ -87,7 +88,7 @@ class DiffGuard:
 
     def apply(self, repo_dir: str | Path, patch_diff: str) -> None:
         repo = Path(repo_dir).resolve()
-        patch_diff = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
+        patch_diff = self._prepare_patch(repo, patch_diff)
         check = self._git(
             [
                 "apply",
@@ -109,6 +110,17 @@ class DiffGuard:
         )
         if applied.returncode != 0:
             raise DiffGuardError(f"git apply failed: {applied.stderr.strip()}")
+
+    def _prepare_patch(self, repo: Path, patch_diff: str) -> str:
+        prepared = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
+        check = self._git(
+            ["apply", "--check", "--recount", "--unidiff-zero", "--whitespace=nowarn", "-"],
+            repo,
+            prepared,
+        )
+        if check.returncode == 0:
+            return prepared
+        return _reanchor_patch(repo, prepared)
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
         check = self._git(
@@ -259,6 +271,287 @@ class DiffGuard:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise DiffGuardError(f"git command failed to run: {exc}") from exc
+
+
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+@dataclass(frozen=True)
+class _HunkBlock:
+    old_line: int
+    leading: tuple[str, ...]
+    removed: tuple[str, ...]
+    added: tuple[str, ...]
+    trailing: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _FileHunk:
+    blocks: tuple[_HunkBlock, ...]
+
+
+@dataclass(frozen=True)
+class _FilePatch:
+    path: str
+    hunks: tuple[_FileHunk, ...]
+
+
+def _reanchor_patch(repo: Path, patch_diff: str) -> str:
+    files = _parse_patch_files(patch_diff)
+    if files is None:
+        return patch_diff
+    sections: list[str] = []
+    for file_patch in files:
+        target = _existing_repo_file(repo, file_patch.path)
+        if target is None:
+            return patch_diff
+        try:
+            old_text = target.read_text(encoding="utf-8")
+        except OSError:
+            return patch_diff
+        if not old_text.endswith("\n"):
+            return patch_diff
+        current = old_text.splitlines()
+        delta = 0
+        for hunk in file_patch.hunks:
+            for block in hunk.blocks:
+                expected = max(0, block.old_line - 1 + delta)
+                if block.removed:
+                    position = _locate_removed(current, block, expected)
+                    if position is None:
+                        return patch_diff
+                    current[position : position + len(block.removed)] = list(block.added)
+                else:
+                    position = _locate_insertion(current, block, expected)
+                    if position is None:
+                        return patch_diff
+                    current[position:position] = list(block.added)
+                delta += len(block.added) - len(block.removed)
+        new_text = "\n".join(current) + "\n"
+        if new_text == old_text:
+            continue
+        diff = difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{file_patch.path}",
+            tofile=f"b/{file_patch.path}",
+        )
+        sections.append(f"diff --git a/{file_patch.path} b/{file_patch.path}\n{''.join(diff)}")
+    return "".join(sections) if sections else patch_diff
+
+
+def _parse_patch_files(patch_diff: str) -> list[_FilePatch] | None:
+    lines = patch_diff.splitlines()
+    files: list[_FilePatch] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].startswith("diff --git "):
+            index += 1
+            continue
+        if not (
+            lines[index].startswith("--- ")
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("+++ ")
+        ):
+            index += 1
+            continue
+        old_path = lines[index][4:].split("\t", 1)[0]
+        new_path = lines[index + 1][4:].split("\t", 1)[0]
+        old_path = old_path[2:] if old_path.startswith("a/") else old_path
+        new_path = new_path[2:] if new_path.startswith("b/") else new_path
+        if old_path == "/dev/null" or new_path == "/dev/null" or old_path != new_path:
+            return None
+        hunks: list[_FileHunk] = []
+        index += 2
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith("diff --git ") or (
+                line.startswith("--- ")
+                and index + 1 < len(lines)
+                and lines[index + 1].startswith("+++ ")
+            ):
+                break
+            if not line.startswith("@@ "):
+                index += 1
+                continue
+            match = _HUNK_HEADER.match(line)
+            if match is None:
+                return None
+            old_start = int(match.group(1))
+            index += 1
+            hunk_lines: list[str] = []
+            while index < len(lines):
+                current = lines[index]
+                if (
+                    current.startswith("@@ ")
+                    or current.startswith("diff --git ")
+                    or (
+                        current.startswith("--- ")
+                        and index + 1 < len(lines)
+                        and lines[index + 1].startswith("+++ ")
+                    )
+                ):
+                    break
+                hunk_lines.append(current)
+                index += 1
+            blocks = _parse_hunk_blocks(hunk_lines, old_start)
+            if blocks is None:
+                return None
+            hunks.append(_FileHunk(blocks=blocks))
+        if not hunks:
+            return None
+        files.append(_FilePatch(path=new_path, hunks=tuple(hunks)))
+    return files or None
+
+
+def _parse_hunk_blocks(
+    lines: list[str],
+    old_start: int,
+) -> tuple[_HunkBlock, ...] | None:
+    ops: list[tuple[str, str]] = []
+    for line in lines:
+        if line.startswith("\\"):
+            continue
+        if line.startswith("+"):
+            ops.append(("add", line[1:]))
+        elif line.startswith("-"):
+            ops.append(("remove", line[1:]))
+        elif line.startswith(" "):
+            ops.append(("context", line[1:]))
+        elif line == "":
+            ops.append(("context", ""))
+        else:
+            return None
+    segments: list[tuple[str, list[tuple[str, str]]]] = []
+    for op in ops:
+        kind = "context" if op[0] == "context" else "change"
+        if segments and segments[-1][0] == kind:
+            segments[-1][1].append(op)
+        else:
+            segments.append((kind, [op]))
+    blocks: list[_HunkBlock] = []
+    old_line = old_start
+    for segment_index, (kind, items) in enumerate(segments):
+        if kind == "context":
+            old_line += len(items)
+            continue
+        leading = (
+            tuple(content for _, content in segments[segment_index - 1][1])
+            if segment_index > 0 and segments[segment_index - 1][0] == "context"
+            else ()
+        )
+        trailing = (
+            tuple(content for _, content in segments[segment_index + 1][1])
+            if segment_index + 1 < len(segments) and segments[segment_index + 1][0] == "context"
+            else ()
+        )
+        removed = tuple(content for op, content in items if op == "remove")
+        added = tuple(content for op, content in items if op == "add")
+        blocks.append(
+            _HunkBlock(
+                old_line=old_line,
+                leading=leading,
+                removed=removed,
+                added=added,
+                trailing=trailing,
+            )
+        )
+        old_line += len(removed)
+    return tuple(blocks)
+
+
+def _existing_repo_file(repo: Path, path: str) -> Path | None:
+    posix = PurePosixPath(path.replace("\\", "/"))
+    if posix.is_absolute() or ".." in posix.parts or not posix.parts:
+        return None
+    if posix.parts[0] == ".git" or ".git" in posix.parts:
+        return None
+    root = repo.resolve()
+    candidate = root / posix
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file() or candidate.is_symlink():
+        return None
+    return resolved
+
+
+def _context_scores(
+    current: list[str],
+    position: int,
+    leading: tuple[str, ...],
+    trailing: tuple[str, ...],
+    removed_count: int,
+) -> tuple[int, int]:
+    before = 0
+    index = position - 1
+    context_index = len(leading) - 1
+    while index >= 0 and context_index >= 0 and current[index] == leading[context_index]:
+        before += 1
+        index -= 1
+        context_index -= 1
+    after = 0
+    index = position + removed_count
+    context_index = 0
+    while (
+        index < len(current)
+        and context_index < len(trailing)
+        and current[index] == trailing[context_index]
+    ):
+        after += 1
+        index += 1
+        context_index += 1
+    return before, after
+
+
+def _locate_removed(current: list[str], block: _HunkBlock, expected: int) -> int | None:
+    removed = list(block.removed)
+    count = len(removed)
+    candidates = [
+        position
+        for position in range(len(current) - count + 1)
+        if current[position : position + count] == removed
+    ]
+    if not candidates:
+        return None
+
+    def score(position: int) -> tuple[int, int]:
+        before, after = _context_scores(
+            current,
+            position,
+            block.leading,
+            block.trailing,
+            count,
+        )
+        return before + after, -abs(position - expected)
+
+    best = max(candidates, key=score)
+    if len(candidates) > 1 and score(best)[0] == 0:
+        return None
+    return best
+
+
+def _locate_insertion(current: list[str], block: _HunkBlock, expected: int) -> int | None:
+    if not block.leading and not block.trailing:
+        return None
+    best_position: int | None = None
+    best_score: tuple[int, int, int] | None = None
+    for position in range(len(current) + 1):
+        before, after = _context_scores(
+            current,
+            position,
+            block.leading,
+            block.trailing,
+            0,
+        )
+        if before == 0 and after == 0:
+            continue
+        score = (before + after, -abs(position - expected), -position)
+        if best_score is None or score > best_score:
+            best_position = position
+            best_score = score
+    return best_position
 
 
 _REDACTION = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")

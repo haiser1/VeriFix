@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.common import AgentServices
 from app.agents.models import PatchPlan, ReproPlan, RootCauseHypothesis
 from app.config import Settings
-from app.models import Incident
+from app.models import Incident, RemediationRun
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.graph import (
     AgentNodes,
@@ -178,6 +183,53 @@ def test_graph_routes() -> None:
     assert route_after_verify({"test_passed": False, "status": "patching"}) == "patch"
 
 
+@pytest.mark.asyncio
+async def test_graph_resumes_from_requested_stage() -> None:
+    calls: list[str] = []
+
+    async def unused(state: IncidentState) -> dict[str, Any]:
+        calls.append("unused")
+        return {}
+
+    async def patch(state: IncidentState) -> dict[str, Any]:
+        calls.append("patch")
+        return {"patch_diff": "diff", "attempt_count": 1}
+
+    async def verify(state: IncidentState) -> dict[str, Any]:
+        calls.append("verify")
+        return {"test_passed": True, "status": "verifying", "confidence_score": 1.0}
+
+    async def open_pr(state: IncidentState) -> dict[str, Any]:
+        calls.append("open_pr")
+        return {"status": "awaiting_approval", "pr_url": "https://example.test/pr/1"}
+
+    graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        nodes=AgentNodes(
+            triage=unused,
+            reproduce=unused,
+            patch=patch,
+            verify=verify,
+            open_pr=open_pr,
+            escalate=unused,
+        ),
+    )
+    final = await graph.ainvoke(
+        {
+            "incident_id": "incident-1",
+            "resume_from": "patch",
+            "root_cause_hypothesis": {"root_cause": "x"},
+            "repro_verified": True,
+            "max_attempts": 3,
+        },
+        config={"configurable": {"thread_id": "incident-resume"}},
+    )
+
+    assert calls == ["patch", "verify", "open_pr"]
+    assert final["status"] == "awaiting_approval"
+
+
 class _FakePRClient:
     contexts: list[Any] = []
 
@@ -327,6 +379,277 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
         assert incident.status == "awaiting_approval"
 
 
+_T = TypeVar("_T", bound=BaseModel)
+
+
+class _BlockingLLM(FakeLLM):
+    def __init__(
+        self,
+        responses: Sequence[BaseModel | Exception],
+        started: asyncio.Event,
+        release: asyncio.Event,
+    ) -> None:
+        super().__init__(responses)
+        self.started = started
+        self.release = release
+        self.blocked = False
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[_T],
+    ) -> _T:
+        if not self.blocked:
+            self.blocked = True
+            self.started.set()
+            await self.release.wait()
+        return await super().complete_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_model=response_model,
+        )
+
+
+@pytest.mark.asyncio
+async def test_prepare_retry_full_creates_new_run(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_factory() as session:
+        session.add(
+            Incident(
+                incident_id="incident-full",
+                fingerprint="fingerprint-full",
+                source="sentry",
+                service_name="orders-api",
+                environment="production",
+                exception_type="TypeError",
+                error_summary="NoneType is not subscriptable",
+                stack_trace="Traceback...",
+                top_frames=[],
+                repo_url="acme/widgets",
+                base_commit="HEAD",
+                scrubbed_payload={},
+                status="escalated",
+                failure_reason="old failure",
+            )
+        )
+        session.add(
+            RemediationRun(
+                run_id="run-full",
+                incident_id="incident-full",
+                thread_id="thread-full",
+                status="failed",
+                attempt_count=2,
+                confidence_score=0.4,
+                failure_reason="old failure",
+                pr_url="https://github.com/acme/widgets/pull/1",
+                branch_name="verifix/old",
+            )
+        )
+        await session.commit()
+
+    service = RemediationService(
+        settings=Settings(
+            default_repo_url="acme/widgets",
+            verifix_encryption_key="",
+        ),
+        session_factory=session_factory,
+        redis=None,
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        sandbox_runner=cast(Any, FakeSandbox([])),
+        llm_factory=lambda _settings, _config: cast(Any, FakeLLM([])),
+    )
+
+    run_id, outcome = await service.prepare_retry("incident-full", mode="full")
+
+    assert outcome == "queued"
+    assert run_id is not None
+    assert run_id != "run-full"
+    async with session_factory() as session:
+        incident = await session.get(Incident, "incident-full")
+        runs = list(
+            (await session.execute(select(RemediationRun))).scalars()
+        )
+    assert incident is not None
+    assert incident.status == "queued"
+    assert incident.failure_reason == ""
+    assert incident.last_run_id == run_id
+    assert len(runs) == 2
+    old_run = next(run for run in runs if run.run_id == "run-full")
+    new_run = next(run for run in runs if run.run_id == run_id)
+    assert old_run.status == "failed"
+    assert old_run.attempt_count == 2
+    assert old_run.failure_reason == "old failure"
+    assert old_run.pr_url == "https://github.com/acme/widgets/pull/1"
+    assert old_run.branch_name == "verifix/old"
+    assert new_run.status == "queued"
+    assert new_run.attempt_count == 0
+    assert new_run.confidence_score == 0.0
+    assert new_run.failure_reason == ""
+    assert new_run.pr_url is None
+    assert new_run.branch_name is None
+    assert new_run.thread_id == run_id
+
+
+@pytest.mark.asyncio
+async def test_stop_pauses_run_and_resume_reuses_same_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = make_repo(tmp_path)
+    original = (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    first_patch = diff_for(repo, {"app/orders.py": f"{original}\n# first attempt\n"})
+    fixed_source = (
+        "def create_order(promo):\n"
+        "    promo = promo or {}\n"
+        '    code = promo.get("code", "")\n'
+        '    return {"promo_code": code}\n'
+    )
+    second_patch = diff_for(repo, {"app/orders.py": fixed_source})
+    started = asyncio.Event()
+    release = asyncio.Event()
+    llm = _BlockingLLM(
+        [
+            RootCauseHypothesis(
+                summary="missing promo",
+                root_cause="promo indexed without default",
+                suspected_files=["app/orders.py"],
+                fix_strategy="default promo",
+                confidence=0.95,
+            ),
+            ReproPlan(
+                test_path="tests/test_repro.py",
+                test_code="def test_repro():\n    assert True\n",
+                summary="repro",
+            ),
+            PatchPlan(diff=first_patch, summary="first", confidence=0.5),
+            PatchPlan(diff=second_patch, summary="fixed", confidence=0.95),
+        ],
+        started=started,
+        release=release,
+    )
+    sandbox = FakeSandbox(
+        [
+            sandbox_result(1, stdout="1 failed"),
+            sandbox_result(
+                1,
+                stdout="FAILED tests/test_orders.py::test_existing - AssertionError",
+            ),
+            sandbox_result(
+                1,
+                stdout="FAILED tests/test_repro.py::test_repro - AssertionError",
+            ),
+            sandbox_result(0, stdout="5 passed"),
+        ]
+    )
+
+    async def fake_clone(
+        self: Any,
+        repo_url: str | None,
+        dest: str | Path,
+        base_commit: str | None = None,
+        config: Any = None,
+    ) -> RepositoryInfo:
+        return RepositoryInfo(
+            path=str(repo),
+            repo_url="acme/widgets",
+            base_commit="HEAD",
+            resolved_commit=git(repo, "rev-parse", "HEAD").strip(),
+        )
+
+    async def fake_push(
+        self: Any,
+        repo_dir: str | Path,
+        branch: str,
+        remote: str = "origin",
+        config: Any = None,
+    ) -> None:
+        return None
+
+    monkeypatch.setattr("app.orchestrator.service.GitOps.clone", fake_clone)
+    monkeypatch.setattr("app.orchestrator.service.GitOps.push_branch", fake_push)
+    monkeypatch.setattr("app.agents.pull_request.GitHubPRClient", _FakePRClient)
+    _FakePRClient.contexts.clear()
+
+    async with session_factory() as session:
+        session.add(
+            Incident(
+                incident_id="incident-stop",
+                fingerprint="fingerprint-stop",
+                source="sentry",
+                service_name="orders-api",
+                environment="production",
+                exception_type="TypeError",
+                error_summary="NoneType is not subscriptable",
+                stack_trace="Traceback...",
+                top_frames=[{"filename": "app/orders.py", "lineno": 2}],
+                repo_url="acme/widgets",
+                base_commit="HEAD",
+                scrubbed_payload={},
+                status="queued",
+            )
+        )
+        await session.commit()
+
+    settings = phase3_settings(
+        tmp_path,
+        default_repo_url="acme/widgets",
+        github_pr_base_branch="main",
+    )
+    service = RemediationService(
+        settings=settings,
+        session_factory=session_factory,
+        redis=None,
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        sandbox_runner=cast(Any, sandbox),
+        llm_factory=lambda _settings, _config: cast(Any, llm),
+    )
+
+    task = asyncio.create_task(service.run("incident-stop"))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    async with session_factory() as session:
+        run = await session.scalar(select(RemediationRun))
+    assert run is not None
+    assert await service.request_stop("incident-stop", run.run_id) == (
+        run.run_id,
+        "stopping",
+    )
+    release.set()
+    stopped = await task
+
+    assert stopped.status == "paused"
+    assert [call["response_model"] for call in llm.calls] == ["RootCauseHypothesis"]
+    async with session_factory() as session:
+        incident = await session.get(Incident, "incident-stop")
+        runs = list((await session.execute(select(RemediationRun))).scalars())
+    assert incident is not None
+    assert incident.status == "paused"
+    assert len(runs) == 1
+    assert runs[0].run_id == run.run_id
+    assert runs[0].status == "paused"
+
+    resume_run_id, outcome = await service.prepare_resume("incident-stop")
+    assert (resume_run_id, outcome) == (run.run_id, "queued")
+    resumed = await service.run("incident-stop", run.run_id, resume=True)
+
+    assert resumed.status == "awaiting_approval"
+    assert resumed.run_id == run.run_id
+    assert [call["response_model"] for call in llm.calls] == [
+        "RootCauseHypothesis",
+        "ReproPlan",
+        "PatchPlan",
+        "PatchPlan",
+    ]
+    assert len(sandbox.calls) == 4
+    async with session_factory() as session:
+        runs = list((await session.execute(select(RemediationRun))).scalars())
+    assert len(runs) == 1
+    assert runs[0].status == "awaiting_approval"
+
+
 @pytest.mark.asyncio
 async def test_remediation_service_handles_missing_incident(
     session_factory: async_sessionmaker[AsyncSession],
@@ -346,3 +669,149 @@ async def test_remediation_service_handles_missing_incident(
     result = await service.run("missing")
 
     assert result.status == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_retry_resumes_from_failed_stage_and_skips_earlier_agents(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = make_repo(tmp_path)
+    fixed_source = (
+        "def create_order(promo):\n"
+        "    promo = promo or {}\n"
+        '    code = promo.get("code", "")\n'
+        '    return {"promo_code": code}\n'
+    )
+    patch_diff = diff_for(repo, {"app/orders.py": fixed_source})
+    llm = FakeLLM([PatchPlan(diff=patch_diff, summary="fixed", confidence=0.95)])
+    sandbox = FakeSandbox([sandbox_result(0, stdout="5 passed")])
+
+    async def fake_clone(
+        self: Any,
+        repo_url: str | None,
+        dest: str | Path,
+        base_commit: str | None = None,
+        config: Any = None,
+    ) -> RepositoryInfo:
+        return RepositoryInfo(
+            path=str(repo),
+            repo_url="acme/widgets",
+            base_commit="HEAD",
+            resolved_commit=git(repo, "rev-parse", "HEAD").strip(),
+        )
+
+    async def fake_push(
+        self: Any,
+        repo_dir: str | Path,
+        branch: str,
+        remote: str = "origin",
+        config: Any = None,
+    ) -> None:
+        return None
+
+    monkeypatch.setattr("app.orchestrator.service.GitOps.clone", fake_clone)
+    monkeypatch.setattr("app.orchestrator.service.GitOps.push_branch", fake_push)
+    monkeypatch.setattr("app.agents.pull_request.GitHubPRClient", _FakePRClient)
+    _FakePRClient.contexts.clear()
+
+    checkpointer = InMemorySaver(serde=incident_state_serde())
+
+    async def noop(state: IncidentState) -> dict[str, Any]:
+        return {}
+
+    seed_graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=checkpointer,
+        nodes=AgentNodes(
+            triage=noop,
+            reproduce=noop,
+            patch=noop,
+            verify=noop,
+            open_pr=noop,
+            escalate=noop,
+        ),
+    )
+    await seed_graph.aupdate_state(
+        {"configurable": {"thread_id": "thread-prior"}},
+        {
+            "incident_id": "incident-retry",
+            "run_id": "run-retry",
+            "repo_path": str(repo),
+            "root_cause_hypothesis": {
+                "summary": "missing promo",
+                "root_cause": "promo indexed without default",
+                "suspected_files": ["app/orders.py"],
+                "fix_strategy": "default promo",
+                "confidence": 0.95,
+            },
+            "repro_verified": True,
+            "repro_script_path": "tests/test_repro.py",
+            "repro_code": "def test_repro():\n    assert True\n",
+            "baseline_captured": True,
+            "baseline_failed_tests": [],
+            "baseline_output_hash": "",
+            "attempt_count": 1,
+            "max_attempts": 3,
+            "trace_events": [],
+        },
+        as_node="reproduce",
+    )
+
+    async with session_factory() as session:
+        session.add(
+            Incident(
+                incident_id="incident-retry",
+                fingerprint="fingerprint-retry",
+                source="sentry",
+                service_name="orders-api",
+                environment="production",
+                exception_type="TypeError",
+                error_summary="NoneType is not subscriptable",
+                stack_trace="Traceback...",
+                top_frames=[{"filename": "app/orders.py", "lineno": 2}],
+                repo_url="acme/widgets",
+                base_commit="HEAD",
+                scrubbed_payload={},
+                status="escalated",
+            )
+        )
+        session.add(
+            RemediationRun(
+                run_id="run-retry",
+                incident_id="incident-retry",
+                thread_id="thread-prior",
+                status="escalated",
+                created_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+
+    service = RemediationService(
+        settings=phase3_settings(
+            tmp_path,
+            default_repo_url="acme/widgets",
+            github_pr_base_branch="main",
+        ),
+        session_factory=session_factory,
+        redis=None,
+        checkpointer=checkpointer,
+        sandbox_runner=cast(Any, sandbox),
+        llm_factory=lambda _settings, _config: cast(Any, llm),
+    )
+
+    result = await service.run("incident-retry", "run-retry", resume=True)
+
+    assert result.status == "awaiting_approval"
+    assert [call["response_model"] for call in llm.calls] == ["PatchPlan"]
+    assert len(sandbox.calls) == 1
+    assert len(_FakePRClient.contexts) == 1
+    assert (repo / "tests" / "test_repro.py").exists()
+    assert (repo / "app" / "orders.py").read_text(encoding="utf-8") == fixed_source
+    async with session_factory() as session:
+        runs = list((await session.execute(select(RemediationRun))).scalars())
+    assert len(runs) == 1
+    assert runs[0].run_id == "run-retry"
+    assert runs[0].status == "awaiting_approval"
+    assert runs[0].thread_id != "thread-prior"

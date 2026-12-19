@@ -10,6 +10,7 @@ interface StreamOptions {
   runId: string | null;
   enabled: boolean;
   lastEventId?: string | null;
+  restartKey?: number;
   onEvent: (event: TraceEvent) => void;
   onStatus: (run: RemediationRun) => void;
   onDone?: () => void;
@@ -20,6 +21,7 @@ export function useIncidentStream({
   runId,
   enabled,
   lastEventId,
+  restartKey,
   onEvent,
   onStatus,
   onDone,
@@ -108,7 +110,7 @@ export function useIncidentStream({
       disposed = true;
       source?.close();
     };
-  }, [enabled, incidentId, runId, lastEventId]);
+  }, [enabled, incidentId, runId, lastEventId, restartKey]);
 
   return state;
 }

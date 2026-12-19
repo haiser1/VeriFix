@@ -58,6 +58,7 @@ export default function ProjectCommandCenterPage() {
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [traceCursor, setTraceCursor] = useState<string | null>(null);
   const [traceReady, setTraceReady] = useState(false);
+  const [streamEpoch, setStreamEpoch] = useState(0);
   const [detailReady, setDetailReady] = useState(false);
   const [loadingIncidents, setLoadingIncidents] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -277,6 +278,7 @@ export default function ProjectCommandCenterPage() {
     runId: selectedRunId,
     enabled: traceReady && selectedRunId !== null,
     lastEventId: traceCursor,
+    restartKey: streamEpoch,
     onEvent: handleStreamEvent,
     onStatus: handleStreamStatus,
     onDone: () => {
@@ -285,18 +287,74 @@ export default function ProjectCommandCenterPage() {
     },
   });
 
-  const handleStart = async (retry = false) => {
+  const handleStart = async (retryMode?: "failed" | "full") => {
     if (!selectedId) return;
-    setBusy(retry ? "retry" : "start");
+    setBusy(retryMode ? `retry-${retryMode}` : "start");
     setError(null);
     try {
-      const response = retry
-        ? await verifixApi.retryRemediation(selectedId)
+      const response = retryMode
+        ? await verifixApi.retryRemediation(selectedId, retryMode)
         : await verifixApi.startRemediation(selectedId);
       if (selectedIdRef.current !== selectedId) return;
       if (response.run_id) {
         setSelectedRunId(response.run_id);
       }
+      if (retryMode === "failed") {
+        setStreamEpoch((current) => current + 1);
+      }
+      setIncident((current) =>
+        current ? { ...current, status: "queued" } : current,
+      );
+      setNotice(response.message);
+      await refreshDetail(true);
+      await loadIncidents(true);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!selectedId) return;
+    setBusy("stop");
+    setError(null);
+    try {
+      const response = await verifixApi.stopRemediation(
+        selectedId,
+        selectedRun?.run_id,
+      );
+      if (selectedIdRef.current !== selectedId) return;
+      setNotice(response.message);
+      if (response.status === "paused") {
+        setIncident((current) =>
+          current ? { ...current, status: "paused" } : current,
+        );
+        setRuns((current) =>
+          current.map((run) =>
+            run.run_id === response.run_id ? { ...run, status: "paused" } : run,
+          ),
+        );
+      }
+      await refreshDetail(true);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleResume = async () => {
+    if (!selectedId) return;
+    setBusy("resume");
+    setError(null);
+    try {
+      const response = await verifixApi.resumeRemediation(selectedId);
+      if (selectedIdRef.current !== selectedId) return;
+      if (response.run_id) {
+        setSelectedRunId(response.run_id);
+      }
+      setStreamEpoch((current) => current + 1);
       setIncident((current) =>
         current ? { ...current, status: "queued" } : current,
       );
@@ -488,8 +546,10 @@ export default function ProjectCommandCenterPage() {
                 runs={runs}
                 selectedRun={selectedRun}
                 onRunChange={selectRun}
-                onStart={() => void handleStart(false)}
-                onRetry={() => void handleStart(true)}
+                onStart={() => void handleStart()}
+                onRetry={(mode) => void handleStart(mode)}
+                onStop={() => void handleStop()}
+                onResume={() => void handleResume()}
                 onRefresh={() => {
                   void refreshDetail();
                   void syncTrace();

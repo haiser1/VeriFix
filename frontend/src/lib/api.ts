@@ -174,9 +174,30 @@ export const verifixApi = {
     );
   },
 
-  retryRemediation(incidentId: string): Promise<RemediationStartResponse> {
+  retryRemediation(
+    incidentId: string,
+    mode: "failed" | "full" = "failed",
+  ): Promise<RemediationStartResponse> {
     return request(
-      `/api/v1/incidents/${encodeURIComponent(incidentId)}/retry`,
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/retry?mode=${mode}`,
+      { method: "POST" },
+    );
+  },
+
+  stopRemediation(
+    incidentId: string,
+    runId?: string | null,
+  ): Promise<RemediationStartResponse> {
+    const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+    return request(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/stop${query}`,
+      { method: "POST" },
+    );
+  },
+
+  resumeRemediation(incidentId: string): Promise<RemediationStartResponse> {
+    return request(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/resume`,
       { method: "POST" },
     );
   },

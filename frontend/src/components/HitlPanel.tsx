@@ -112,6 +112,20 @@ export function HitlPanel({
     );
   }
 
+  if (run.status === "paused") {
+    return (
+      <section className="rounded-2xl border border-amber-500/30 bg-amber-500/[0.06] p-4">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-amber-100">
+          <Clock3 className="h-4 w-4 text-amber-300" />
+          Remediation paused
+        </h2>
+        <p className="mt-2 text-xs leading-5 text-amber-100/70">
+          {run.failure_reason || "Stopped safely. Resume from the header to continue from the saved checkpoint."}
+        </p>
+      </section>
+    );
+  }
+
   if (run.status === "escalated" || run.status === "failed") {
     return (
       <section className="rounded-2xl border border-rose-500/30 bg-rose-500/[0.06] p-4">
@@ -123,7 +137,7 @@ export function HitlPanel({
           {run.failure_reason || incident.failure_reason || "The run did not reach approval."}
         </p>
         <p className="mt-2 text-[10px] leading-4 text-rose-200/50">
-          Retry from the header to open a new remediation run.
+          Retry from the header to rerun the failed pipeline or the entire remediation.
         </p>
       </section>
     );
