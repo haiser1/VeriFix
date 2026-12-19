@@ -8,7 +8,13 @@ import pytest
 
 from app.agents.common import AgentError, AgentServices
 from app.agents.escalation import EscalationAgent
-from app.agents.models import PatchPlan, RegressionTestPlan, ReproPlan, RootCauseHypothesis
+from app.agents.models import (
+    PatchPlan,
+    RegressionTestPlan,
+    ReproPlan,
+    RootCauseHypothesis,
+    SearchReplaceEdit,
+)
 from app.agents.patcher import PatcherAgent
 from app.agents.pull_request import PullRequestAgent
 from app.agents.reproducer import ReproducerAgent, _looks_like_test_failure
@@ -1135,3 +1141,75 @@ async def test_escalation_agent_returns_human_review_reason(tmp_path: Path) -> N
     assert update["status"] == "escalated"
     assert update["failure_reason"] == "Unsafe patch"
     assert update["trace_events"][0].event_type == "node_end"
+
+
+@pytest.mark.asyncio
+async def test_patcher_applies_search_replace_edits(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                edits=[
+                    SearchReplaceEdit(
+                        path="app/orders.py",
+                        search='code = promo["code"]',
+                        replace='code = promo["code"] if promo else ""',
+                    )
+                ],
+                summary="default promo",
+                confidence=0.92,
+            )
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["files_changed"] == ["app/orders.py"]
+    assert update["patch_diff"] is not None
+    assert 'code = promo["code"] if promo else ""' in (
+        repo / "app" / "orders.py"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_patcher_rejects_unmatched_search_replace_edit(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                edits=[
+                    SearchReplaceEdit(
+                        path="app/orders.py",
+                        search="this line does not exist",
+                        replace="replacement",
+                    )
+                ],
+                summary="bad edit",
+                confidence=0.4,
+            )
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["patch_diff"] is None
+    assert "Search/replace patch rejected" in str(update["failure_reason"])
+    assert update["trace_events"][-1].event_type == "error"

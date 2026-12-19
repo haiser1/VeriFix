@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.core.security import decrypt_secret, encrypt_secret, make_secret_hint
+from app.db import SessionFactory
 from app.models import ObservabilityIntegration
 
 logger = logging.getLogger(__name__)
@@ -230,6 +233,48 @@ async def get_valid_sentry_token(
         integration.token_expires_at = parse_expires_at(expires_at)
         await db.commit()
         return access_token
+
+
+def sentry_token_provider(
+    session_factory: SessionFactory,
+    workspace_id: Any,
+    *,
+    installation_uuid: str | None = None,
+    org_slug: str | None = None,
+) -> Callable[[], Awaitable[str | None]]:
+    """Return an async callable that mints a fresh Sentry token per request.
+
+    ``ObservabilityTools`` holds only a resolved ``ResolvedProjectConfig``, so
+    the fresh token cannot come from there. This resolves the workspace's
+    Sentry Public Integration row in its own session, refreshing the stored
+    access/refresh pair under the existing per-integration lock. Any failure
+    yields ``None`` so the tool falls back to the run-start token.
+    """
+
+    async def _provider() -> str | None:
+        try:
+            async with session_factory() as session:
+                stmt = select(ObservabilityIntegration).where(
+                    ObservabilityIntegration.workspace_id == workspace_id,
+                    ObservabilityIntegration.auth_mode == "sentry_app",
+                )
+                if installation_uuid:
+                    stmt = stmt.where(
+                        ObservabilityIntegration.installation_uuid == installation_uuid
+                    )
+                if org_slug:
+                    stmt = stmt.where(ObservabilityIntegration.org_slug == org_slug)
+                integration = await session.scalar(
+                    stmt.order_by(ObservabilityIntegration.created_at.asc()).limit(1)
+                )
+                if integration is None:
+                    return None
+                return await get_valid_sentry_token(session, integration)
+        except Exception as exc:  # noqa: BLE001 - enrichment is best effort
+            logger.warning("sentry.token_refresh_failed", extra={"error": str(exc)})
+            return None
+
+    return _provider
 
 
 async def fetch_issue_latest_event(

@@ -140,6 +140,7 @@ class TriageAgent:
                 "error_summary": state.get("error_summary", ""),
                 "top_frames": frames,
             },
+            token_provider=services.observability_token_provider,
         )
         observability_evidence = "No observability backend configured."
         snapshot = state.get("sentry_snapshot") or {}
@@ -256,7 +257,11 @@ async def _enrich_sentry_snapshot(
     snapshot: dict[str, Any],
 ) -> dict[str, Any]:
     """Fill the gaps in a Sentry snapshot; failures keep the baseline."""
-    obs = ObservabilityTools(services.settings, services.config)
+    obs = ObservabilityTools(
+        services.settings,
+        services.config,
+        token_provider=services.observability_token_provider,
+    )
     try:
         return await obs.fetch_sentry_event(snapshot)
     except Exception as exc:  # noqa: BLE001 - enrichment is best effort

@@ -22,6 +22,7 @@ from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
 from app.sandbox.runner import SandboxResult
+from app.sandbox.search_replace import SearchReplaceError, search_replace_to_diff
 
 
 class PatcherAgent:
@@ -123,6 +124,36 @@ class PatcherAgent:
         new_test_diff = plan.test_diff or ""
         if not new_test_diff.strip():
             new_test_diff = ""
+        app_diff = plan.diff
+        if not app_diff.strip() and plan.edits:
+            try:
+                app_diff = search_replace_to_diff(repo, plan.edits)
+            except SearchReplaceError as exc:
+                events.append(
+                    await services.emit(
+                        state,
+                        node="patcher",
+                        event_type="error",
+                        message=f"Search/replace patch rejected: {exc}",
+                        attempt=attempt,
+                        duration_ms=elapsed_ms(started),
+                        data={"edits": [edit.path for edit in plan.edits]},
+                    )
+                )
+                return {
+                    **baseline_update,
+                    "attempt_count": attempt,
+                    "patch_diff": None,
+                    "test_diff": preserved_test_diff or None,
+                    "rejected_test_diff": "",
+                    "patch_summary": plan.summary,
+                    "files_changed": [],
+                    "last_stderr": str(exc),
+                    "failure_reason": f"Search/replace patch rejected: {exc}",
+                    "test_passed": False,
+                    "status": "patching",
+                    "trace_events": events,
+                }
         if repro_path and new_test_diff and _diff_touches_path(new_test_diff, str(repro_path)):
             new_test_diff = ""
         failing_tests = [
@@ -178,7 +209,7 @@ class PatcherAgent:
                 )
             )
         effective_test_diff = new_test_diff or preserved_test_diff
-        app_validation = guard.validate(repo, plan.diff)
+        app_validation = guard.validate(repo, app_diff)
         test_validation = guard.validate(repo, effective_test_diff) if effective_test_diff else None
         reanchored = app_validation.reanchored or (
             test_validation is not None and test_validation.reanchored
@@ -202,7 +233,7 @@ class PatcherAgent:
                     duration_ms=elapsed_ms(started),
                     data={
                         "errors": validation_error.split("; "),
-                        "diff": plan.diff[:4000],
+                        "diff": app_diff[:4000],
                         "test_diff": effective_test_diff[:4000],
                     },
                 )
@@ -230,7 +261,7 @@ class PatcherAgent:
             }
 
         try:
-            guard.apply(repo, plan.diff)
+            guard.apply(repo, app_diff)
             if effective_test_diff:
                 guard.apply(repo, effective_test_diff)
         except DiffGuardError as exc:
@@ -260,7 +291,7 @@ class PatcherAgent:
             }
 
         files_changed = _combined_files(app_validation, test_validation)
-        applied_app_diff = app_validation.applied_diff or plan.diff
+        applied_app_diff = app_validation.applied_diff or app_diff
         applied_test_diff = (
             (test_validation.applied_diff if test_validation is not None else "")
             or effective_test_diff

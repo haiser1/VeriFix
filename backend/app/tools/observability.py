@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -46,12 +47,17 @@ class ObservabilityTools:
         *,
         incident_payload: dict[str, Any] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        token_provider: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         self._settings = settings
         self._config = config
         self._payload = incident_payload or {}
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15.0))
+        # Optional hook that mints a fresh bearer token per request. Sentry app
+        # access tokens expire after 8 hours, so a long run must refresh rather
+        # than reuse the token resolved at run start.
+        self._token_provider = token_provider
         self._headers = {
             "Accept": "application/json",
             "User-Agent": "VeriFix-Agent",
@@ -183,7 +189,12 @@ class ObservabilityTools:
             for pair in query.split("&"):
                 key, _, value = pair.partition("=")
                 merged.setdefault(key, value)
-        response = await self._client.get(url, params=merged, headers=self._headers)
+        headers = self._headers
+        if self._token_provider is not None:
+            token = await self._token_provider()
+            if token:
+                headers = {**headers, "Authorization": f"Bearer {token}"}
+        response = await self._client.get(url, params=merged, headers=headers)
         if response.status_code in _RETRYABLE_STATUS:
             raise _TransientObservabilityError(f"HTTP {response.status_code}")
         if response.status_code >= 300:

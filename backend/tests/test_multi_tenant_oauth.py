@@ -38,7 +38,11 @@ from app.integrations.github_app import (
     get_installation_token,
     normalize_private_key,
 )
-from app.integrations.sentry_app import SentryAppService, get_valid_sentry_token
+from app.integrations.sentry_app import (
+    SentryAppService,
+    get_valid_sentry_token,
+    sentry_token_provider,
+)
 from app.models import (
     Incident,
     LlmIntegration,
@@ -861,6 +865,63 @@ async def test_sentry_token_refresh_persists_encrypted_pair(
         )
         assert calls == ["old-refresh-token-0000"]
         assert integration_id is not None
+
+
+@pytest.mark.asyncio
+async def test_sentry_token_provider_mints_fresh_token_for_workspace(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, _ = await _make_workspace(session_factory, "sentry-provider")
+    async with session_factory() as session:
+        session.add(
+            ObservabilityIntegration(
+                workspace_id=workspace.id,
+                name="Sentry provider",
+                provider="sentry",
+                auth_mode="sentry_app",
+                installation_uuid="provider-uuid",
+                org_slug="acme",
+                encrypted_api_token=encrypt_secret("expired-access-token-0000"),
+                encrypted_refresh_token=encrypt_secret("refresh-token-0000"),
+                token_expires_at=datetime.now(UTC) - timedelta(minutes=10),
+            )
+        )
+        await session.commit()
+
+    refreshed: list[str] = []
+
+    async def fake_refresh(
+        self: SentryAppService, installation_uuid: str, refresh_token: str
+    ) -> dict[str, Any]:
+        refreshed.append(installation_uuid)
+        return {
+            "access_token": "fresh-access-token-3333",
+            "refresh_token": "fresh-refresh-token-4444",
+            "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+        }
+
+    monkeypatch.setattr(SentryAppService, "refresh_access_token", fake_refresh)
+    provider = sentry_token_provider(
+        session_factory, workspace.id, installation_uuid="provider-uuid"
+    )
+
+    assert await provider() == "fresh-access-token-3333"
+    assert refreshed == ["provider-uuid"]
+
+    # A second request reuses the freshly stored token without refreshing again.
+    assert await provider() == "fresh-access-token-3333"
+    assert refreshed == ["provider-uuid"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_token_provider_returns_none_without_integration(
+    session_factory: SessionFactory,
+) -> None:
+    workspace, _ = await _make_workspace(session_factory, "sentry-no-provider")
+    provider = sentry_token_provider(session_factory, workspace.id)
+
+    assert await provider() is None
 
 
 @pytest.mark.asyncio

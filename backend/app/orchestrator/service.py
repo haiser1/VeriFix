@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -23,6 +23,7 @@ from app.config import LLMRuntime, Settings
 from app.core.config_resolver import ResolvedProjectConfig, resolve_project_config
 from app.core.logging_config import bind_log_context, safe_error, safe_repo_slug
 from app.db import SessionFactory
+from app.integrations.sentry_app import sentry_token_provider
 from app.models import Incident, Project, RemediationRun, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
@@ -474,6 +475,9 @@ class RemediationService:
                     publisher=self._publisher,
                     git=git,
                     sandbox=sandbox,
+                    observability_token_provider=_sentry_token_provider(
+                        self._session_factory, config
+                    ),
                 )
                 graph = build_graph(services, checkpointer=self._checkpointer)
                 retry_values: dict[str, Any] = {}
@@ -911,6 +915,21 @@ async def run_remediation(
     if restart and "restart" in parameters:
         kwargs["restart"] = True
     await run(incident_id, run_id, **kwargs)
+
+
+def _sentry_token_provider(
+    session_factory: SessionFactory,
+    config: ResolvedProjectConfig,
+) -> Callable[[], Awaitable[str | None]] | None:
+    """Build the per-request Sentry token refresher for a Sentry app project."""
+    if config.observability.auth_mode != "sentry_app" or config.workspace_id is None:
+        return None
+    return sentry_token_provider(
+        session_factory,
+        config.workspace_id,
+        installation_uuid=config.observability.installation_uuid,
+        org_slug=config.observability.org_slug,
+    )
 
 
 def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:

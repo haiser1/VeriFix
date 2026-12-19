@@ -478,3 +478,75 @@ async def test_sentry_enrichment_url_names_the_event_never_the_base() -> None:
         "https://sentry.io/api/0/organizations/acme/issues/123456/events/abc123/"
         "?collapse=adjacentEvents"
     ]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_uses_fresh_token_from_provider() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.headers.get("authorization", ""))
+        return httpx.Response(200, json={"event_id": "abc123"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(
+            observability_api_url="https://sentry.io/api/0",
+            observability_token="stale-run-start-token",
+        ),
+        http_client=http,
+        token_provider=lambda: _fresh("refreshed-token-9999"),
+    )
+    try:
+        await tools.fetch_sentry_event(
+            {
+                "org_slug": "acme",
+                "issue_id": "123456",
+                "event_id": "abc123",
+                "api_base": "https://sentry.io/api/0",
+            }
+        )
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert captured == ["Bearer refreshed-token-9999"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_falls_back_when_provider_returns_none() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.headers.get("authorization", ""))
+        return httpx.Response(200, json={"event_id": "abc123"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(
+            observability_api_url="https://sentry.io/api/0",
+            observability_token="stale-run-start-token",
+        ),
+        http_client=http,
+        token_provider=lambda: _fresh(None),
+    )
+    try:
+        await tools.fetch_sentry_event(
+            {
+                "org_slug": "acme",
+                "issue_id": "123456",
+                "event_id": "abc123",
+                "api_base": "https://sentry.io/api/0",
+            }
+        )
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert captured == ["Bearer stale-run-start-token"]
+
+
+async def _fresh(token: str | None) -> str | None:
+    return token
