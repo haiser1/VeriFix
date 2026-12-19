@@ -184,10 +184,12 @@ async def test_reproducer_avoids_overwriting_existing_test_path(tmp_path: Path) 
     update = await agent(state)
 
     assert update["repro_verified"] is True
-    assert update["repro_script_path"] == "tests/test_repro_2.py"
+    assert update["repro_script_path"] == "tests/test_verifix_repro_incident_1.py"
     assert existing.read_text(encoding="utf-8") == "# existing regression test\n"
-    assert (repo / "tests" / "test_repro_2.py").exists()
-    assert sandbox.calls[0]["command"][-1].endswith("tests/test_repro_2.py")
+    assert (repo / "tests" / "test_verifix_repro_incident_1.py").exists()
+    assert sandbox.calls[0]["command"][-1].endswith(
+        "tests/test_verifix_repro_incident_1.py"
+    )
 
 
 @pytest.mark.asyncio

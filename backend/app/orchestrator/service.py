@@ -1011,6 +1011,7 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "trace_events": [],
         "stack_trace": incident.stack_trace,
         "top_frames": frames,
+        "sentry_snapshot": incident.sentry_snapshot,
         "repo_path": repo_path,
         "branch_name": "",
         "files_changed": [],

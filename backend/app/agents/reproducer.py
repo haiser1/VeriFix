@@ -118,7 +118,7 @@ class ReproducerAgent:
             )
             raise AgentError("Reproducer LLM failed") from exc
 
-        test_path = _safe_test_path(repo, plan.test_path, profile)
+        test_path = _safe_test_path(repo, plan.test_path, profile, incident_id)
         if test_path is None:
             events.append(
                 await services.emit(
@@ -288,6 +288,7 @@ def _safe_test_path(
     repo: Path,
     value: str,
     profile: ProjectRuntimeProfile,
+    incident_id: str = "",
 ) -> str | None:
     path = PurePosixPath(value.replace("\\", "/"))
     if path.is_absolute() or ".." in path.parts or not path.parts:
@@ -303,16 +304,25 @@ def _safe_test_path(
             if path.parts[0] != prefix:
                 return None
     root = repo.resolve()
-    for attempt in range(1, 1000):
-        candidate = path if attempt == 1 else path.with_name(f"{path.stem}_{attempt}{path.suffix}")
+
+    def available(candidate: PurePosixPath) -> bool:
         target = root / candidate
         try:
             resolved = target.resolve()
         except OSError:
-            return None
-        if not resolved.is_relative_to(root):
-            return None
-        if not resolved.exists() and not target.is_symlink():
+            return False
+        return resolved.is_relative_to(root) and not resolved.exists() and not target.is_symlink()
+
+    if available(path):
+        return path.as_posix()
+
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", incident_id.strip()).strip("_")[:12] or "unknown"
+    scoped = path.with_name(f"test_verifix_repro_{slug}{path.suffix}")
+    if available(scoped):
+        return scoped.as_posix()
+    for attempt in range(2, 100):
+        candidate = scoped.with_name(f"{scoped.stem}_{attempt}{scoped.suffix}")
+        if available(candidate):
             return candidate.as_posix()
     return None
 

@@ -4,7 +4,9 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -32,7 +34,6 @@ from app.core.logging_config import request_log_fields, safe_error, safe_repo_sl
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
-from app.integrations.sentry_app import SentryAppError, fetch_issue_latest_event
 from app.models import ObservabilityIntegration, Project
 from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import IngestResponse
@@ -94,17 +95,349 @@ def _extract_installation_uuid(payload: dict[str, Any]) -> str | None:
 
 
 def _extract_sentry_project_slug(payload: dict[str, Any]) -> str | None:
-    """Read the Sentry project slug from the payload."""
+    """Read the Sentry project slug from issue, event or error payloads."""
     data = payload.get("data")
-    if isinstance(data, dict):
-        issue = data.get("issue")
-        if isinstance(issue, dict):
-            project = issue.get("project")
-            if isinstance(project, dict):
-                slug = project.get("slug")
-                if isinstance(slug, str) and slug.strip():
-                    return slug.strip()
+    data_dict = data if isinstance(data, dict) else {}
+    for key in ("issue", "event", "error"):
+        source = data_dict.get(key)
+        if not isinstance(source, dict):
+            continue
+        project = source.get("project")
+        if isinstance(project, dict):
+            slug = _as_text(project.get("slug"))
+            if slug:
+                return slug
+        elif isinstance(project, str) and project.strip().isdigit() is False:
+            slug = _as_text(project)
+            if slug:
+                return slug
+        for key in ("project_slug", "project_name"):
+            slug = _as_text(source.get(key))
+            if slug:
+                return slug
     return None
+
+
+_DEFAULT_SENTRY_API_BASE = "https://sentry.io/api/0"
+_SENTRY_REGION_HOSTS = frozenset({"sentry.io", "us.sentry.io", "de.sentry.io"})
+_ISSUE_URL_RE = re.compile(r"/issues/([^/?#]+)")
+_EVENT_URL_RE = re.compile(r"/events/([^/?#]+)")
+_ORG_URL_RE = re.compile(r"/organizations/([^/?#]+)")
+_PROJECT_URL_RE = re.compile(r"/projects/([^/?#]+)/")
+
+
+def _as_text(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)):
+        text = str(value).strip()
+        return text or None
+    return None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _sentry_urls(payload: dict[str, Any]) -> list[str]:
+    data = _as_dict(payload.get("data"))
+    urls: list[str] = []
+    for key in ("issue", "event", "error"):
+        source = _as_dict(data.get(key))
+        for url_key in ("url", "issue_url", "issueUrl", "permalink", "event_url"):
+            url = _as_text(source.get(url_key))
+            if url:
+                urls.append(url)
+    return urls
+
+
+def _sentry_api_base_from_url(value: str) -> str | None:
+    parsed = urlsplit(value if "://" in value else f"https://{value}")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or host not in _SENTRY_REGION_HOSTS:
+        return None
+    return f"https://{host}/api/0"
+
+
+def _normalize_sentry_api_base(value: str | None) -> str | None:
+    raw = _as_text(value)
+    if not raw:
+        return None
+    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/api/0"):
+        path = "/api/0"
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def _sentry_api_base(
+    payload: dict[str, Any],
+    integration: ObservabilityIntegration,
+) -> str:
+    for url in _sentry_urls(payload):
+        base = _sentry_api_base_from_url(url)
+        if base:
+            return base
+    return (
+        _normalize_sentry_api_base(getattr(integration, "api_url", None))
+        or _DEFAULT_SENTRY_API_BASE
+    )
+
+
+def _sentry_org_slug(
+    payload: dict[str, Any],
+    integration: ObservabilityIntegration,
+) -> str | None:
+    candidates: list[Any] = [getattr(integration, "org_slug", None)]
+    data = _as_dict(payload.get("data"))
+    for container in (data.get("installation"), payload.get("installation")):
+        organization = _as_dict(_as_dict(container).get("organization"))
+        candidates.append(organization.get("slug"))
+    for key in ("issue", "event", "error"):
+        source = _as_dict(data.get(key))
+        project = _as_dict(source.get("project"))
+        candidates.append(_as_dict(project.get("organization")).get("slug"))
+    for candidate in candidates:
+        slug = _as_text(candidate)
+        if slug:
+            return slug
+    for url in _sentry_urls(payload):
+        path = urlsplit(url).path
+        match = _ORG_URL_RE.search(path) or _PROJECT_URL_RE.search(path)
+        if match:
+            slug = _as_text(match.group(1))
+            if slug:
+                return slug
+    return None
+
+
+def _sentry_resource(payload: dict[str, Any], resource: str | None) -> str | None:
+    normalized = (resource or "").strip().lower()
+    if normalized in {"issue", "event_alert", "error"}:
+        return normalized
+    data = _as_dict(payload.get("data"))
+    if isinstance(data.get("event"), dict):
+        return "event_alert"
+    if isinstance(data.get("error"), dict):
+        return "error"
+    if isinstance(data.get("issue"), dict):
+        return "issue"
+    return None
+
+
+def _sentry_ids(payload: dict[str, Any], resource: str | None) -> tuple[str | None, str | None]:
+    data = _as_dict(payload.get("data"))
+    issue = _as_dict(data.get("issue"))
+    source = _as_dict(data.get("error")) if resource == "error" else _as_dict(data.get("event"))
+    if not source:
+        source = _as_dict(data.get("event")) or _as_dict(data.get("error"))
+
+    issue_id = (
+        _as_text(issue.get("id"))
+        or _as_text(source.get("issue_id"))
+        or _as_text(source.get("issueId"))
+        or _as_text(_as_dict(source.get("issue")).get("id"))
+    )
+    event_id = (
+        _as_text(source.get("event_id"))
+        or _as_text(source.get("eventID"))
+        or _as_text(source.get("eventId"))
+    )
+    for url in _sentry_urls(payload):
+        if issue_id is None:
+            match = _ISSUE_URL_RE.search(url)
+            if match:
+                issue_id = match.group(1)
+        if event_id is None:
+            match = _EVENT_URL_RE.search(url)
+            if match:
+                event_id = match.group(1)
+    return issue_id, event_id
+
+
+def _sentry_context_frames(
+    event: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    exception = _as_dict(event.get("exception"))
+    values = _as_list(exception.get("values"))
+    if not values:
+        for entry in _as_list(event.get("entries")):
+            entry_dict = _as_dict(entry)
+            if entry_dict.get("type") != "exception":
+                continue
+            values = _as_list(_as_dict(entry_dict.get("data")).get("values"))
+            if values:
+                exception = {"values": values}
+            break
+
+    raw_frames: list[dict[str, Any]] = []
+    for value in reversed(values):
+        stacktrace = _as_dict(_as_dict(value).get("stacktrace"))
+        candidate = _as_list(stacktrace.get("frames"))
+        if candidate:
+            raw_frames = [frame for frame in candidate if isinstance(frame, dict)]
+            break
+    if not raw_frames:
+        raw_frames = [
+            frame
+            for frame in _as_list(_as_dict(event.get("stacktrace")).get("frames"))
+            if isinstance(frame, dict)
+        ]
+
+    frames: list[dict[str, Any]] = []
+    for raw in raw_frames:
+        filename = (
+            _as_text(raw.get("filename"))
+            or _as_text(raw.get("abs_path"))
+            or _as_text(raw.get("absPath"))
+            or _as_text(raw.get("module"))
+            or "<unknown>"
+        )
+        lineno_raw = raw.get("lineno") if raw.get("lineno") is not None else raw.get("lineNo")
+        lineno = lineno_raw if isinstance(lineno_raw, int) else None
+        in_app_raw = raw.get("in_app") if raw.get("in_app") is not None else raw.get("inApp")
+        context_line = _as_text(raw.get("context_line")) or _as_text(raw.get("contextLine"))
+        if not context_line:
+            for entry in _as_list(raw.get("context")):
+                if (
+                    isinstance(entry, (list, tuple))
+                    and len(entry) >= 2
+                    and (lineno is None or entry[0] == lineno)
+                ):
+                    context_line = _as_text(entry[1])
+                    break
+        frames.append(
+            {
+                "filename": filename,
+                "function": _as_text(raw.get("function")) or "<module>",
+                "lineno": lineno,
+                "in_app": bool(in_app_raw) if in_app_raw is not None else True,
+                "context_line": context_line,
+            }
+        )
+    return (exception or None), frames
+
+
+def _sentry_request(event: dict[str, Any]) -> dict[str, Any] | None:
+    request = _as_dict(event.get("request"))
+    if request:
+        return request
+    for entry in _as_list(event.get("entries")):
+        entry_dict = _as_dict(entry)
+        if entry_dict.get("type") == "request":
+            data = _as_dict(entry_dict.get("data"))
+            if data:
+                return data
+    return None
+
+
+def _sentry_breadcrumbs(event: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = event.get("breadcrumbs")
+    values = _as_list(_as_dict(raw).get("values")) if isinstance(raw, dict) else _as_list(raw)
+    if values:
+        return [item for item in values if isinstance(item, dict)]
+    for entry in _as_list(event.get("entries")):
+        entry_dict = _as_dict(entry)
+        if entry_dict.get("type") != "breadcrumbs":
+            continue
+        data = entry_dict.get("data")
+        values = (
+            _as_list(_as_dict(data).get("values"))
+            if isinstance(data, dict)
+            else _as_list(data)
+        )
+        if values:
+            return [item for item in values if isinstance(item, dict)]
+    return []
+
+
+def _sentry_snapshot(
+    payload: dict[str, Any],
+    resource: str | None,
+    integration: ObservabilityIntegration,
+) -> dict[str, Any]:
+    data = _as_dict(payload.get("data"))
+    source = _as_dict(data.get("error")) if resource == "error" else _as_dict(data.get("event"))
+    if not source:
+        source = _as_dict(data.get("event")) or _as_dict(data.get("error"))
+    issue = _as_dict(data.get("issue"))
+    exception, frames = _sentry_context_frames(source)
+    issue_id, event_id = _sentry_ids(payload, resource)
+    api_base = _sentry_api_base(payload, integration)
+    api_host = (urlsplit(api_base).hostname or "").lower()
+    region = api_host.split(".")[0] if api_host.endswith(".sentry.io") else api_host
+
+    snapshot: dict[str, Any] = {
+        "resource": resource,
+        "installation_uuid": _extract_installation_uuid(payload),
+        "org_slug": _sentry_org_slug(payload, integration),
+        "issue_id": issue_id,
+        "event_id": event_id,
+        "api_base": api_base,
+        "api_host": api_host,
+        "region": region,
+        "enrichment_required": resource == "issue",
+        "frames": frames,
+    }
+    optional = {
+        "exception": exception,
+        "request": _sentry_request(source),
+        "tags": source.get("tags") or issue.get("tags"),
+        "title": _as_text(source.get("title"))
+        or _as_text(source.get("message"))
+        or _as_text(issue.get("title")),
+        "culprit": _as_text(source.get("culprit")) or _as_text(issue.get("culprit")),
+        "release": source.get("release") or issue.get("release"),
+        "breadcrumbs": _sentry_breadcrumbs(source),
+    }
+    for key, value in optional.items():
+        if value not in (None, "", [], {}):
+            snapshot[key] = value
+    return snapshot
+
+
+def _sentry_issue_event(issue: dict[str, Any], issue_id: str) -> dict[str, Any]:
+    title = _as_text(issue.get("title")) or ""
+    metadata = _as_dict(issue.get("metadata"))
+    exception_type = _as_text(metadata.get("type")) or _as_text(issue.get("type")) or ""
+    exception_value = _as_text(metadata.get("value")) or ""
+    if not exception_type and ":" in title:
+        prefix, _, suffix = title.partition(":")
+        if prefix.strip():
+            exception_type = prefix.strip()
+            exception_value = exception_value or suffix.strip()
+    if not exception_type and title and " " not in title:
+        exception_type = title
+    if not exception_type:
+        exception_type = "Error"
+    summary = title or exception_value or f"Sentry issue {issue_id}"
+    event: dict[str, Any] = {
+        "message": summary,
+        "metadata": {"type": exception_type, "value": exception_value or summary},
+    }
+    for key in (
+        "culprit",
+        "platform",
+        "level",
+        "environment",
+        "release",
+        "tags",
+        "logger",
+        "transaction",
+        "timestamp",
+    ):
+        if issue.get(key) not in (None, "", [], {}):
+            event[key] = issue[key]
+    occurred_at = issue.get("lastSeen") or issue.get("firstSeen")
+    if "timestamp" not in event and occurred_at:
+        event["dateCreated"] = occurred_at
+    return event
 
 
 def verify_sentry_app_signature(
@@ -235,26 +568,31 @@ async def _prepare_tenant_payload(
 ) -> dict[str, Any] | None:
     """Return the Sentry event payload to ingest, or None for non-error hooks.
 
-    Public Integration issue webhooks only carry issue metadata, so the full
-    event is fetched from the Sentry API before parsing.
+    The handler only normalizes the webhook body. Sentry REST enrichment is
+    performed later by the remediation worker so the webhook responds quickly.
     """
+    del session
     data = payload.get("data")
     data_dict = data if isinstance(data, dict) else {}
+    normalized_resource = _sentry_resource(payload, resource)
+    snapshot = _sentry_snapshot(payload, normalized_resource, integration)
     if isinstance(data_dict.get("event"), dict):
-        return payload
+        return {**payload, "sentry_snapshot": snapshot}
     error = data_dict.get("error")
     if isinstance(error, dict):
-        return {"data": {"event": error}}
+        return {"data": {"event": error}, "sentry_snapshot": snapshot}
     issue = data_dict.get("issue")
     if isinstance(issue, dict):
         if str(payload.get("action") or "created") != "created":
             return None
-        issue_id = issue.get("id")
-        if not isinstance(issue_id, (str, int)) or not str(issue_id).strip():
+        issue_id = _as_text(issue.get("id"))
+        if not issue_id:
             raise PayloadParseError("Sentry issue webhook is missing the issue id")
-        event = await fetch_issue_latest_event(session, integration, str(issue_id).strip())
-        return {"data": {"event": event}}
-    if resource == "event_alert":
+        return {
+            "data": {"event": _sentry_issue_event(issue, issue_id)},
+            "sentry_snapshot": snapshot,
+        }
+    if normalized_resource == "event_alert":
         raise PayloadParseError("Sentry event alert webhook is missing the event payload")
     return None
 
@@ -321,19 +659,6 @@ async def ingest_webhook(
             tenant_payload = await _prepare_tenant_payload(
                 session, payload, sentry_hook_resource, integration
             )
-        except SentryAppError as exc:
-            logger.warning(
-                "webhook.sentry_event_fetch_failed",
-                extra={
-                    "event": "webhook.sentry_event_fetch_failed",
-                    **webhook_fields,
-                    "error": safe_error(exc),
-                },
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=str(exc),
-            ) from exc
         except PayloadParseError as exc:
             logger.warning(
                 "webhook.payload_invalid",
@@ -369,6 +694,7 @@ async def ingest_webhook(
                 settings,
                 db=session,
                 redis=request.app.state.redis,
+                refresh_sentry_tokens=False,
             )
         except ConfigResolutionError as exc:
             logger.warning(
@@ -391,6 +717,7 @@ async def ingest_webhook(
                 settings=settings,
                 service_name=resolved_service,
                 redis=request.app.state.redis,
+                refresh_sentry_tokens=False,
             )
         except ConfigResolutionError as exc:
             logger.warning(

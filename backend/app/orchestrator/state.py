@@ -96,6 +96,7 @@ class IncidentState(TypedDict, total=False):
     # Internal fields used by tools; never contain credentials.
     stack_trace: str
     top_frames: list[dict[str, Any]]
+    sentry_snapshot: dict[str, Any]
     repo_path: str
     branch_name: str
     files_changed: list[str]

@@ -309,6 +309,8 @@ async def _resolve_observability_with_tokens(
     settings: Settings,
     sources: dict[str, ConfigSource],
     db: AsyncSession | None = None,
+    *,
+    refresh_sentry_tokens: bool = True,
 ) -> ResolvedObservabilityConfig:
     """Resolve the observability domain, refreshing the Sentry token when needed."""
     if record is None:
@@ -317,15 +319,18 @@ async def _resolve_observability_with_tokens(
     sources["observability"] = "database"
     api_token: str | None = None
     if record.auth_mode == "sentry_app":
-        if db is None:
-            raise ConfigResolutionError(
-                "observability.api_token: a database session is required "
-                "to refresh the Sentry token"
-            )
-        try:
-            api_token = await get_valid_sentry_token(db, record)
-        except SentryAppError as exc:
-            raise ConfigResolutionError(f"observability.api_token: {exc}") from exc
+        if not refresh_sentry_tokens:
+            api_token = None
+        else:
+            if db is None:
+                raise ConfigResolutionError(
+                    "observability.api_token: a database session is required "
+                    "to refresh the Sentry token"
+                )
+            try:
+                api_token = await get_valid_sentry_token(db, record)
+            except SentryAppError as exc:
+                raise ConfigResolutionError(f"observability.api_token: {exc}") from exc
     else:
         api_token = _decrypt("observability.api_token", record.encrypted_api_token)
 
@@ -427,6 +432,7 @@ async def resolve_project_record(
     *,
     db: AsyncSession | None = None,
     redis: Any | None = None,
+    refresh_sentry_tokens: bool = True,
 ) -> ResolvedProjectConfig:
     """Resolve one loaded Project hub record, filling unset spokes from .env."""
     effective = settings or get_settings()
@@ -452,6 +458,7 @@ async def resolve_project_record(
             effective,
             sources,
             db,
+            refresh_sentry_tokens=refresh_sentry_tokens,
         ),
         llm=_resolve_llm(project.llm_integration, effective, sources),
         notification=_resolve_notification(project.notification_integration, effective, sources),
@@ -496,6 +503,7 @@ async def resolve_project_config(
     service_name: str | None = None,
     workspace_id: UUID | None = None,
     redis: Any | None = None,
+    refresh_sentry_tokens: bool = True,
 ) -> ResolvedProjectConfig:
     """Load an active Project hub and resolve all 4 integration domains."""
     effective = settings or get_settings()
@@ -541,4 +549,10 @@ async def resolve_project_config(
             service_name=service_name,
         )
 
-    return await resolve_project_record(project, effective, db=db, redis=redis)
+    return await resolve_project_record(
+        project,
+        effective,
+        db=db,
+        redis=redis,
+        refresh_sentry_tokens=refresh_sentry_tokens,
+    )

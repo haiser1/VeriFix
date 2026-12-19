@@ -958,7 +958,7 @@ async def test_sentry_public_webhook_routes_to_installation_workspace(
 
 
 @pytest.mark.asyncio
-async def test_sentry_public_issue_webhook_fetches_latest_event(
+async def test_sentry_public_issue_webhook_persists_baseline_without_fetch(
     client: httpx.AsyncClient,
     test_app: FastAPI,
     session_factory: SessionFactory,
@@ -967,6 +967,13 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
     settings = test_app.state.settings
     settings.sentry_client_secret = "sentry-webhook-client-secret"
     workspace, _ = await _make_workspace(session_factory, "issue-hook")
+
+    async def fail_refresh(
+        self: SentryAppService, installation_uuid: str, refresh_token: str
+    ) -> dict[str, Any]:
+        raise AssertionError("webhook handler must not refresh Sentry tokens")
+
+    monkeypatch.setattr(SentryAppService, "refresh_access_token", fail_refresh)
 
     async with session_factory() as session:
         integration = ObservabilityIntegration(
@@ -978,7 +985,7 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
             installation_uuid="issue-install",
             org_slug="acme",
             encrypted_api_token=encrypt_secret("token-1234"),
-            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+            token_expires_at=datetime.now(UTC) - timedelta(minutes=10),
         )
         session.add(integration)
         await session.flush()
@@ -993,56 +1000,6 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
             )
         )
         await session.commit()
-
-    fetched: list[str] = []
-
-    async def _fake_fetch(
-        db: AsyncSession,
-        integration: ObservabilityIntegration,
-        issue_id: str,
-        **kwargs: object,
-    ) -> dict[str, Any]:
-        fetched.append(issue_id)
-        return {
-            "eventID": "abc123",
-            "culprit": "app/orders.py in create_order",
-            "dateCreated": "2026-12-07T10:15:30Z",
-            "platform": "python",
-            "metadata": {"type": "TypeError", "value": "not subscriptable"},
-            "tags": [
-                {"key": "service", "value": "orders-api"},
-                {"key": "environment", "value": "production"},
-            ],
-            "entries": [
-                {
-                    "type": "exception",
-                    "data": {
-                        "values": [
-                            {
-                                "type": "TypeError",
-                                "value": "'NoneType' object is not subscriptable",
-                                "stacktrace": {
-                                    "frames": [
-                                        {
-                                            "filename": "app/orders.py",
-                                            "function": "create_order",
-                                            "lineNo": 42,
-                                            "inApp": True,
-                                            "context": [
-                                                [41, "def create_order():"],
-                                                [42, "promo = request.promo['code']"],
-                                            ],
-                                        }
-                                    ]
-                                },
-                            }
-                        ]
-                    },
-                }
-            ],
-        }
-
-    monkeypatch.setattr("app.api.webhooks.fetch_issue_latest_event", _fake_fetch)
 
     payload = {
         "action": "created",
@@ -1067,7 +1024,6 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
         },
     )
     assert response.status_code == 202
-    assert fetched == ["123456"]
 
     async with session_factory() as session:
         incident = await session.get(Incident, response.json()["incident_id"])
@@ -1075,11 +1031,14 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
         assert incident.workspace_id == workspace.id
         assert incident.exception_type == "TypeError"
         assert incident.service_name == "orders-api"
-        assert incident.environment == "production"
-        assert incident.top_frames[0]["filename"] == "app/orders.py"
-        assert incident.top_frames[0]["lineno"] == 42
-        assert incident.top_frames[0]["context_line"] == "promo = request.promo['code']"
-
+        assert incident.top_frames == []
+        snapshot = incident.sentry_snapshot
+        assert snapshot["resource"] == "issue"
+        assert snapshot["org_slug"] == "acme"
+        assert snapshot["issue_id"] == "123456"
+        assert snapshot["api_base"] == "https://sentry.io/api/0"
+        assert snapshot["enrichment_required"] is True
+        assert snapshot["title"] == "TypeError"
 
 @pytest.mark.asyncio
 async def test_sentry_public_non_error_webhooks_are_ignored(

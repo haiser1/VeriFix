@@ -45,3 +45,11 @@ class Incident(TenantScopedMixin, Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    @property
+    def sentry_snapshot(self) -> dict[str, Any]:
+        payload = self.scrubbed_payload
+        if not isinstance(payload, dict):
+            return {}
+        snapshot = payload.get("sentry_snapshot")
+        return snapshot if isinstance(snapshot, dict) else {}
