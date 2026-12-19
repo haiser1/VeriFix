@@ -64,7 +64,7 @@ def hydrate_retry_repo(
         if not isinstance(patch_diff, str) or not patch_diff.strip():
             return "patch"
         try:
-            DiffGuard(settings).apply(repo_path, patch_diff)
+            DiffGuard(settings, protected_paths=[repro_path]).apply(repo_path, patch_diff)
         except DiffGuardError:
             return "patch"
 
