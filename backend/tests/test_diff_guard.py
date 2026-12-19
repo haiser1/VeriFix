@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.config import Settings
+from app.orchestrator.resume import hydrate_retry_repo
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError, touches_sensitive_files
 
 NEW_FILE_PATCH = """diff --git a/tests/test_smoke.py b/tests/test_smoke.py
@@ -465,3 +466,33 @@ def test_reanchor_refuses_generic_single_context_match(repo: Path, guard: DiffGu
 
     assert validation.reanchored is False
     assert "return 1" not in (repo / "app" / "generic.py").read_text(encoding="utf-8")
+
+
+def test_resume_rejects_patch_touching_repro_path(repo: Path) -> None:
+    repro = "tests/test_verifix_repro_incident1.py"
+    (repo / repro).parent.mkdir(parents=True, exist_ok=True)
+    (repo / repro).write_text("def test_repro():\n    assert False\n", encoding="utf-8")
+    patch = (
+        f"--- a/{repro}\n"
+        f"+++ b/{repro}\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-def test_repro():\n"
+        "-    assert False\n"
+        "+def test_repro():\n"
+        "+    assert True\n"
+    )
+
+    stage = hydrate_retry_repo(
+        str(repo),
+        {
+            "repro_script_path": repro,
+            "repro_code": "def test_repro():\n    assert False\n",
+            "patch_diff": patch,
+        },
+        "verify",
+        Settings(workspace_root="/tmp/verifix-tests"),
+    )
+
+    assert stage == "patch"
+    assert "assert False" in (repo / repro).read_text(encoding="utf-8")
+    assert "assert True" not in (repo / repro).read_text(encoding="utf-8")
