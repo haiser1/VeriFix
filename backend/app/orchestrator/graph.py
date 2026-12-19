@@ -77,7 +77,11 @@ def build_graph(
         route_after_reproduce,
         {"patch": "patch", "escalate": "escalate"},
     )
-    builder.add_edge("patch", "verify")
+    builder.add_conditional_edges(
+        "patch",
+        route_after_patch,
+        {"patch": "patch", "verify": "verify", "escalate": "escalate"},
+    )
     builder.add_conditional_edges(
         "verify",
         route_after_verify,
@@ -99,6 +103,16 @@ def route_after_triage(state: IncidentState) -> str:
 
 def route_after_reproduce(state: IncidentState) -> str:
     return "patch" if state.get("repro_verified") else "escalate"
+
+
+def route_after_patch(state: IncidentState) -> str:
+    if state.get("status") == "escalated":
+        return "escalate"
+    if state.get("patch_diff"):
+        return "verify"
+    if int(state.get("attempt_count", 0)) >= int(state.get("max_attempts", 3)):
+        return "escalate"
+    return "patch"
 
 
 def route_after_verify(state: IncidentState) -> str:

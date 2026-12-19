@@ -19,8 +19,9 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from app.config import Settings
 
@@ -51,6 +52,16 @@ class DiffValidation:
     additions: int = 0
     deletions: int = 0
     errors: tuple[str, ...] = ()
+    reanchored: bool = False
+    reanchor_metadata: tuple[dict[str, Any], ...] = ()
+    canonical_diff: str = ""
+
+
+@dataclass(frozen=True)
+class _PreparedPatch:
+    text: str
+    reanchored: bool = False
+    reanchor_metadata: tuple[dict[str, Any], ...] = ()
 
 
 def touches_sensitive_files(files_changed: Sequence[str]) -> bool:
@@ -63,8 +74,17 @@ def touches_sensitive_files(files_changed: Sequence[str]) -> bool:
 
 
 class DiffGuard:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        protected_paths: Sequence[str] = (),
+    ) -> None:
         self._settings = settings
+        self._protected_paths = frozenset(
+            normalized
+            for path in protected_paths
+            if (normalized := _normalize_repo_path(path)) is not None
+        )
 
     def validate(self, repo_dir: str | Path, patch_diff: str) -> DiffValidation:
         repo = Path(repo_dir).resolve()
@@ -80,15 +100,32 @@ class DiffGuard:
                 passed=False,
                 errors=(f"Repository directory is not a git checkout: {repo}",),
             )
-        patch_diff = self._prepare_patch(repo, patch_diff)
+        violation = self._protected_path_violation(patch_diff)
+        if violation is not None:
+            return DiffValidation(
+                passed=False,
+                files_changed=tuple(sorted(_patch_target_paths(patch_diff))),
+                errors=(violation,),
+            )
+        prepared = self._prepare_patch(repo, patch_diff)
         try:
-            return self._validate(repo, patch_diff)
+            validation = self._validate(repo, prepared.text)
         except DiffGuardError as exc:
-            return DiffValidation(passed=False, errors=(str(exc),))
+            validation = DiffValidation(passed=False, errors=(str(exc),))
+        return replace(
+            validation,
+            reanchored=prepared.reanchored,
+            reanchor_metadata=prepared.reanchor_metadata,
+            canonical_diff=prepared.text if validation.passed else "",
+        )
 
-    def apply(self, repo_dir: str | Path, patch_diff: str) -> None:
+    def apply(self, repo_dir: str | Path, patch_diff: str) -> str:
         repo = Path(repo_dir).resolve()
-        patch_diff = self._prepare_patch(repo, patch_diff)
+        violation = self._protected_path_violation(patch_diff)
+        if violation is not None:
+            raise DiffGuardError(violation)
+        prepared = self._prepare_patch(repo, patch_diff)
+        patch_diff = prepared.text
         check = self._git(
             [
                 "apply",
@@ -110,8 +147,9 @@ class DiffGuard:
         )
         if applied.returncode != 0:
             raise DiffGuardError(f"git apply failed: {applied.stderr.strip()}")
+        return patch_diff
 
-    def _prepare_patch(self, repo: Path, patch_diff: str) -> str:
+    def _prepare_patch(self, repo: Path, patch_diff: str) -> _PreparedPatch:
         prepared = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
         check = self._git(
             ["apply", "--check", "--recount", "--unidiff-zero", "--whitespace=nowarn", "-"],
@@ -119,8 +157,16 @@ class DiffGuard:
             prepared,
         )
         if check.returncode == 0:
-            return prepared
+            return _PreparedPatch(text=prepared)
         return _reanchor_patch(repo, prepared)
+
+    def _protected_path_violation(self, patch_diff: str) -> str | None:
+        if not self._protected_paths:
+            return None
+        for path in sorted(_patch_target_paths(patch_diff)):
+            if path in self._protected_paths:
+                return f"Protected path cannot be modified: {path}"
+        return None
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
         check = self._git(
@@ -215,6 +261,10 @@ class DiffGuard:
             files_changed = tuple(path for path in staged.stdout.split("\0") if path)
 
             errors = _path_errors(files_changed)
+            for filename in files_changed:
+                normalized = _normalize_repo_path(filename)
+                if normalized is not None and normalized in self._protected_paths:
+                    errors.append(f"Protected path cannot be modified: {normalized}")
             if len(files_changed) > self._settings.diff_max_files:
                 errors.append(
                     f"Patch changes {len(files_changed)} files; limit is "
@@ -274,6 +324,11 @@ class DiffGuard:
 
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
+# Reanchoring is a last-resort repair for stale LLM hunk coordinates. Require
+# strong nearby context and limit line jumps to avoid silently moving edits.
+_MIN_REANCHOR_CONTEXT_LINES = 3
+_MIN_REANCHOR_SUBSTANTIVE_CONTEXT = 2
+_MAX_REANCHOR_LINE_DELTA = 25
 
 
 @dataclass(frozen=True)
@@ -283,6 +338,17 @@ class _HunkBlock:
     removed: tuple[str, ...]
     added: tuple[str, ...]
     trailing: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ContextMatch:
+    before: int
+    after: int
+    substantive: int
+
+    @property
+    def total(self) -> int:
+        return self.before + self.after
 
 
 @dataclass(frozen=True)
@@ -296,37 +362,58 @@ class _FilePatch:
     hunks: tuple[_FileHunk, ...]
 
 
-def _reanchor_patch(repo: Path, patch_diff: str) -> str:
+def _reanchor_patch(repo: Path, patch_diff: str) -> _PreparedPatch:
     files = _parse_patch_files(patch_diff)
     if files is None:
-        return patch_diff
+        return _PreparedPatch(text=patch_diff)
     sections: list[str] = []
+    metadata: list[dict[str, Any]] = []
     for file_patch in files:
         target = _existing_repo_file(repo, file_patch.path)
         if target is None:
-            return patch_diff
+            return _PreparedPatch(text=patch_diff)
         try:
             old_text = target.read_text(encoding="utf-8")
         except OSError:
-            return patch_diff
+            return _PreparedPatch(text=patch_diff)
         if not old_text.endswith("\n"):
-            return patch_diff
+            return _PreparedPatch(text=patch_diff)
         current = old_text.splitlines()
         delta = 0
-        for hunk in file_patch.hunks:
-            for block in hunk.blocks:
+        for hunk_index, hunk in enumerate(file_patch.hunks):
+            for block_index, block in enumerate(hunk.blocks):
                 expected = max(0, block.old_line - 1 + delta)
                 if block.removed:
-                    position = _locate_removed(current, block, expected)
-                    if position is None:
-                        return patch_diff
+                    located = _locate_removed(current, block, expected)
+                    if located is None:
+                        return _PreparedPatch(text=patch_diff)
+                    position, match = located
                     current[position : position + len(block.removed)] = list(block.added)
+                    matched_end = position + len(block.removed)
                 else:
-                    position = _locate_insertion(current, block, expected)
-                    if position is None:
-                        return patch_diff
+                    located = _locate_insertion(current, block, expected)
+                    if located is None:
+                        return _PreparedPatch(text=patch_diff)
+                    position, match = located
                     current[position:position] = list(block.added)
+                    matched_end = position + 1
                 delta += len(block.added) - len(block.removed)
+                metadata.append(
+                    {
+                        "file": file_patch.path,
+                        "hunk": hunk_index,
+                        "block": block_index,
+                        "old_line": block.old_line,
+                        "expected_line": expected + 1,
+                        "matched_start_line": position + 1,
+                        "matched_end_line": matched_end,
+                        "matched_range": [position + 1, matched_end],
+                        "line_delta": position - expected,
+                        "context_before": match.before,
+                        "context_after": match.after,
+                        "substantive_context": match.substantive,
+                    }
+                )
         new_text = "\n".join(current) + "\n"
         if new_text == old_text:
             continue
@@ -337,7 +424,13 @@ def _reanchor_patch(repo: Path, patch_diff: str) -> str:
             tofile=f"b/{file_patch.path}",
         )
         sections.append(f"diff --git a/{file_patch.path} b/{file_patch.path}\n{''.join(diff)}")
-    return "".join(sections) if sections else patch_diff
+    if not sections or not metadata:
+        return _PreparedPatch(text=patch_diff)
+    return _PreparedPatch(
+        text="".join(sections),
+        reanchored=True,
+        reanchor_metadata=tuple(metadata),
+    )
 
 
 def _parse_patch_files(patch_diff: str) -> list[_FilePatch] | None:
@@ -477,17 +570,19 @@ def _existing_repo_file(repo: Path, path: str) -> Path | None:
     return resolved
 
 
-def _context_scores(
+def _context_match(
     current: list[str],
     position: int,
     leading: tuple[str, ...],
     trailing: tuple[str, ...],
     removed_count: int,
-) -> tuple[int, int]:
+) -> _ContextMatch:
+    matched: list[str] = []
     before = 0
     index = position - 1
     context_index = len(leading) - 1
     while index >= 0 and context_index >= 0 and current[index] == leading[context_index]:
+        matched.append(current[index])
         before += 1
         index -= 1
         context_index -= 1
@@ -499,59 +594,132 @@ def _context_scores(
         and context_index < len(trailing)
         and current[index] == trailing[context_index]
     ):
+        matched.append(current[index])
         after += 1
         index += 1
         context_index += 1
-    return before, after
+    substantive = sum(1 for line in matched if _substantive_context(line))
+    return _ContextMatch(before=before, after=after, substantive=substantive)
 
 
-def _locate_removed(current: list[str], block: _HunkBlock, expected: int) -> int | None:
+def _substantive_context(line: str) -> bool:
+    stripped = line.strip()
+    return len(stripped) >= 4 and any(character.isalnum() for character in stripped)
+
+
+def _context_is_strong(match: _ContextMatch) -> bool:
+    return (
+        match.total >= _MIN_REANCHOR_CONTEXT_LINES
+        and match.substantive >= _MIN_REANCHOR_SUBSTANTIVE_CONTEXT
+    )
+
+
+def _locate_removed(
+    current: list[str],
+    block: _HunkBlock,
+    expected: int,
+) -> tuple[int, _ContextMatch] | None:
     removed = list(block.removed)
     count = len(removed)
-    candidates = [
-        position
-        for position in range(len(current) - count + 1)
-        if current[position : position + count] == removed
-    ]
-    if not candidates:
+    if count > len(current):
         return None
-
-    def score(position: int) -> tuple[int, int]:
-        before, after = _context_scores(
+    low = max(0, expected - _MAX_REANCHOR_LINE_DELTA)
+    high = min(len(current) - count, expected + _MAX_REANCHOR_LINE_DELTA)
+    if high < low:
+        return None
+    best: tuple[tuple[int, int, int], int, _ContextMatch] | None = None
+    for position in range(low, high + 1):
+        if current[position : position + count] != removed:
+            continue
+        match = _context_match(
             current,
             position,
             block.leading,
             block.trailing,
             count,
         )
-        return before + after, -abs(position - expected)
-
-    best = max(candidates, key=score)
-    if len(candidates) > 1 and score(best)[0] == 0:
+        if not _context_is_strong(match):
+            continue
+        score = (match.total, match.substantive, -abs(position - expected))
+        if best is None or score > best[0]:
+            best = (score, position, match)
+    if best is None:
         return None
-    return best
+    return best[1], best[2]
 
 
-def _locate_insertion(current: list[str], block: _HunkBlock, expected: int) -> int | None:
+def _locate_insertion(
+    current: list[str],
+    block: _HunkBlock,
+    expected: int,
+) -> tuple[int, _ContextMatch] | None:
     if not block.leading and not block.trailing:
         return None
+    low = max(0, expected - _MAX_REANCHOR_LINE_DELTA)
+    high = min(len(current), expected + _MAX_REANCHOR_LINE_DELTA)
     best_position: int | None = None
-    best_score: tuple[int, int, int] | None = None
-    for position in range(len(current) + 1):
-        before, after = _context_scores(
+    best_match: _ContextMatch | None = None
+    best_score: tuple[int, int, int, int] | None = None
+    for position in range(low, high + 1):
+        match = _context_match(
             current,
             position,
             block.leading,
             block.trailing,
             0,
         )
-        if before == 0 and after == 0:
+        if not _context_is_strong(match):
             continue
-        score = (before + after, -abs(position - expected), -position)
+        score = (match.total, match.substantive, -abs(position - expected), -position)
         if best_score is None or score > best_score:
             best_position = position
+            best_match = match
             best_score = score
-    return best_position
+    if best_position is None or best_match is None:
+        return None
+    return best_position, best_match
+
+
+def _normalize_repo_path(value: str) -> str | None:
+    cleaned = value.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    path = PurePosixPath(cleaned)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        return None
+    return path.as_posix()
+
+
+def _normalize_header_path(value: str) -> str | None:
+    cleaned = value.strip().strip('"')
+    if not cleaned or cleaned == "/dev/null":
+        return None
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    return _normalize_repo_path(cleaned)
+
+
+def _patch_target_paths(patch_diff: str) -> set[str]:
+    paths: set[str] = set()
+    for line in patch_diff.splitlines():
+        if line.startswith(("--- ", "+++ ")):
+            raw = line[4:].split("\t", 1)[0].strip()
+            normalized = _normalize_header_path(raw)
+            if normalized is not None:
+                paths.add(normalized)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            _, _, raw = line.partition(" ")
+            normalized = _normalize_repo_path(raw)
+            if normalized is not None:
+                paths.add(normalized)
+        elif line.startswith("diff --git "):
+            tokens = line[len("diff --git ") :].strip().split()
+            if len(tokens) >= 2:
+                for token in (tokens[0], tokens[-1]):
+                    normalized = _normalize_header_path(token)
+                    if normalized is not None:
+                        paths.add(normalized)
+    return paths
 
 
 _REDACTION = re.compile(r"\[REDACTED(?:_[A-Z0-9_]+)?\]")
