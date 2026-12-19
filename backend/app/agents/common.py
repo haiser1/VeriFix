@@ -79,7 +79,7 @@ class AgentServices:
 
 
 def elapsed_ms(started: float) -> int:
-    return int((time.monotonic() - started) * 1000)
+    return max(0, int((time.monotonic() - started) * 1000))
 
 
 def safe_relative_file(repo: str, value: str) -> str | None:

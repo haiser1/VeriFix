@@ -29,6 +29,16 @@ class PullRequestAgent:
         repo = state.get("repo_path", "")
         incident_id = str(state.get("incident_id", ""))
         if not repo or not incident_id:
+            events.append(
+                await services.emit(
+                    state,
+                    node="open_pr",
+                    event_type="error",
+                    message="Missing repository or incident id before PR creation",
+                    attempt=int(state.get("attempt_count", 0)),
+                    duration_ms=elapsed_ms(started),
+                )
+            )
             return _escalated(events, "Missing repository or incident id before PR creation")
 
         hypothesis = state.get("root_cause_hypothesis") or {}

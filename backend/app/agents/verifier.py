@@ -40,8 +40,9 @@ class VerifierAgent:
                     state,
                     node="verifier",
                     event_type="error",
-                    message="Skipped sandbox execution because no patch was applied",
+                    message="Verification skipped: no patch was applied (defensive guard)",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                 )
             )
             return await _failure_update(
@@ -54,6 +55,7 @@ class VerifierAgent:
                 stderr="",
                 failed_tests=extract_failed_tests(failure),
                 events=events,
+                duration_ms=elapsed_ms(started),
             )
 
         repo = state.get("repo_path", "")
@@ -166,6 +168,7 @@ class VerifierAgent:
             stderr=result.stderr,
             failed_tests=current_failed,
             events=events,
+            duration_ms=elapsed_ms(started),
         )
 
 
@@ -180,6 +183,7 @@ async def _failure_update(
     stderr: str,
     failed_tests: list[str],
     events: list[TraceEvent],
+    duration_ms: int | None = None,
 ) -> dict[str, Any]:
     if not failure.strip():
         failure = "Verification failed without output"
@@ -203,6 +207,7 @@ async def _failure_update(
             event_type="error" if escalated else "retry",
             message=reason,
             attempt=attempt,
+            duration_ms=duration_ms,
             data={"stagnated": stagnated, "exhausted": exhausted},
         )
     )

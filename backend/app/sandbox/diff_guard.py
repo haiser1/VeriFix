@@ -5,6 +5,7 @@ A patch is only accepted when:
 - it changes at most 5 files
 - every changed ``.py`` file parses with Python's ``ast.parse``
 - no path escapes the repository, touches ``.git``, or introduces symlinks
+- it does not touch a protected path (the active reproduction test)
 """
 
 from __future__ import annotations
@@ -21,10 +22,20 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
+
+# A reanchored hunk may only move this far from the line the patch claimed.
+_MAX_REANCHOR_LINE_DELTA = 100
+# A hunk must keep this many surrounding context lines matching at its new
+# position. One line is too generic (it matches almost anywhere), so the
+# default is two; a hunk that removes two or more lines is anchored by the
+# removed lines themselves and needs only one context line.
+_MIN_REANCHOR_CONTEXT_LINES = 2
+_MIN_REANCHOR_CONTEXT_LINES_WITH_REMOVAL = 1
 
 _SENSITIVE_PATH_TOKENS = (
     "auth",
@@ -51,6 +62,9 @@ class DiffValidation:
     additions: int = 0
     deletions: int = 0
     errors: tuple[str, ...] = ()
+    reanchored: bool = False
+    reanchor_details: tuple[dict[str, Any], ...] = ()
+    applied_diff: str = ""
 
 
 def touches_sensitive_files(files_changed: Sequence[str]) -> bool:
@@ -63,8 +77,11 @@ def touches_sensitive_files(files_changed: Sequence[str]) -> bool:
 
 
 class DiffGuard:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, protected_paths: Sequence[str] = ()) -> None:
         self._settings = settings
+        self._protected_paths = frozenset(
+            _normalize_repo_path(path) for path in protected_paths if path
+        )
 
     def validate(self, repo_dir: str | Path, patch_diff: str) -> DiffValidation:
         repo = Path(repo_dir).resolve()
@@ -80,15 +97,33 @@ class DiffGuard:
                 passed=False,
                 errors=(f"Repository directory is not a git checkout: {repo}",),
             )
-        patch_diff = self._prepare_patch(repo, patch_diff)
+        protected_error = self._protected_path_error(patch_diff)
+        if protected_error is not None:
+            return DiffValidation(passed=False, errors=(protected_error,))
+        prepared, reanchor = self._prepare_patch(repo, patch_diff)
         try:
-            return self._validate(repo, patch_diff)
+            validation = self._validate(repo, prepared)
         except DiffGuardError as exc:
             return DiffValidation(passed=False, errors=(str(exc),))
+        if not validation.passed:
+            return validation
+        return DiffValidation(
+            passed=True,
+            files_changed=validation.files_changed,
+            additions=validation.additions,
+            deletions=validation.deletions,
+            errors=(),
+            reanchored=reanchor["reanchored"],
+            reanchor_details=reanchor["hunks"],
+            applied_diff=prepared,
+        )
 
     def apply(self, repo_dir: str | Path, patch_diff: str) -> None:
         repo = Path(repo_dir).resolve()
-        patch_diff = self._prepare_patch(repo, patch_diff)
+        protected_error = self._protected_path_error(patch_diff)
+        if protected_error is not None:
+            raise DiffGuardError(protected_error)
+        prepared, _ = self._prepare_patch(repo, patch_diff)
         check = self._git(
             [
                 "apply",
@@ -99,19 +134,27 @@ class DiffGuard:
                 "-",
             ],
             repo,
-            patch_diff,
+            prepared,
         )
         if check.returncode != 0:
             raise DiffGuardError(f"git apply --check failed: {check.stderr.strip()}")
         applied = self._git(
             ["apply", "--recount", "--unidiff-zero", "--whitespace=nowarn", "-"],
             repo,
-            patch_diff,
+            prepared,
         )
         if applied.returncode != 0:
             raise DiffGuardError(f"git apply failed: {applied.stderr.strip()}")
 
-    def _prepare_patch(self, repo: Path, patch_diff: str) -> str:
+    def _protected_path_error(self, patch_diff: str) -> str | None:
+        if not self._protected_paths:
+            return None
+        touched = sorted(_patch_target_paths(patch_diff) & self._protected_paths)
+        if touched:
+            return "Patch must not modify the protected path(s): " + ", ".join(touched)
+        return None
+
+    def _prepare_patch(self, repo: Path, patch_diff: str) -> tuple[str, dict[str, Any]]:
         prepared = _repair_scrubbed_context(repo, _normalize_patch(patch_diff))
         check = self._git(
             ["apply", "--check", "--recount", "--unidiff-zero", "--whitespace=nowarn", "-"],
@@ -119,8 +162,9 @@ class DiffGuard:
             prepared,
         )
         if check.returncode == 0:
-            return prepared
-        return _reanchor_patch(repo, prepared)
+            return prepared, {"reanchored": False, "hunks": ()}
+        reanchored, details = _reanchor_patch(repo, prepared)
+        return reanchored, {"reanchored": bool(details), "hunks": tuple(details)}
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
         check = self._git(
@@ -296,21 +340,28 @@ class _FilePatch:
     hunks: tuple[_FileHunk, ...]
 
 
-def _reanchor_patch(repo: Path, patch_diff: str) -> str:
+def _reanchor_patch(repo: Path, patch_diff: str) -> tuple[str, list[dict[str, Any]]]:
+    """Re-anchor hunks whose context drifted, all-or-nothing.
+
+    Returns the re-anchored patch and per-hunk audit metadata. When any hunk
+    cannot be anchored safely the original patch is returned unchanged with no
+    metadata, so a weak or distant match never silently relocates a change.
+    """
     files = _parse_patch_files(patch_diff)
     if files is None:
-        return patch_diff
+        return patch_diff, []
     sections: list[str] = []
+    details: list[dict[str, Any]] = []
     for file_patch in files:
         target = _existing_repo_file(repo, file_patch.path)
         if target is None:
-            return patch_diff
+            return patch_diff, []
         try:
             old_text = target.read_text(encoding="utf-8")
         except OSError:
-            return patch_diff
+            return patch_diff, []
         if not old_text.endswith("\n"):
-            return patch_diff
+            return patch_diff, []
         current = old_text.splitlines()
         delta = 0
         for hunk in file_patch.hunks:
@@ -318,13 +369,33 @@ def _reanchor_patch(repo: Path, patch_diff: str) -> str:
                 expected = max(0, block.old_line - 1 + delta)
                 if block.removed:
                     position = _locate_removed(current, block, expected)
-                    if position is None:
-                        return patch_diff
-                    current[position : position + len(block.removed)] = list(block.added)
                 else:
                     position = _locate_insertion(current, block, expected)
-                    if position is None:
-                        return patch_diff
+                if position is None:
+                    return patch_diff, []
+                context_matched = _matched_context_lines(current, block, position)
+                minimum_context = (
+                    _MIN_REANCHOR_CONTEXT_LINES_WITH_REMOVAL
+                    if block.removed
+                    else _MIN_REANCHOR_CONTEXT_LINES
+                )
+                line_delta = position - expected
+                if abs(line_delta) > _MAX_REANCHOR_LINE_DELTA:
+                    return patch_diff, []
+                if context_matched < minimum_context:
+                    return patch_diff, []
+                details.append(
+                    {
+                        "path": file_patch.path,
+                        "expected_line": expected + 1,
+                        "anchored_line": position + 1,
+                        "line_delta": line_delta,
+                        "context_lines_matched": context_matched,
+                    }
+                )
+                if block.removed:
+                    current[position : position + len(block.removed)] = list(block.added)
+                else:
                     current[position:position] = list(block.added)
                 delta += len(block.added) - len(block.removed)
         new_text = "\n".join(current) + "\n"
@@ -337,7 +408,41 @@ def _reanchor_patch(repo: Path, patch_diff: str) -> str:
             tofile=f"b/{file_patch.path}",
         )
         sections.append(f"diff --git a/{file_patch.path} b/{file_patch.path}\n{''.join(diff)}")
-    return "".join(sections) if sections else patch_diff
+    if not sections:
+        return patch_diff, []
+    return "".join(sections), details
+
+
+def _matched_context_lines(current: list[str], block: _HunkBlock, position: int) -> int:
+    before, after = _context_scores(
+        current,
+        position,
+        block.leading,
+        block.trailing,
+        len(block.removed),
+    )
+    return before + after
+
+
+def _normalize_repo_path(path: str) -> str:
+    posix = PurePosixPath(path.replace("\\", "/"))
+    parts = [part for part in posix.parts if part not in (".",)]
+    return PurePosixPath(*parts).as_posix() if parts else ""
+
+
+def _patch_target_paths(patch_diff: str) -> set[str]:
+    """Paths a patch touches, taken from the ``+++``/``---`` headers."""
+    paths: set[str] = set()
+    for line in patch_diff.splitlines():
+        if not line.startswith(("--- ", "+++ ")):
+            continue
+        raw = line[4:].split("\t", 1)[0]
+        if raw == "/dev/null":
+            continue
+        if raw.startswith(("a/", "b/")):
+            raw = raw[2:]
+        paths.add(_normalize_repo_path(raw))
+    return paths
 
 
 def _parse_patch_files(patch_diff: str) -> list[_FilePatch] | None:

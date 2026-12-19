@@ -43,6 +43,16 @@ class PatcherAgent:
             )
         ]
         if attempt > max_attempts:
+            events.append(
+                await services.emit(
+                    state,
+                    node="patcher",
+                    event_type="error",
+                    message="Maximum patch attempts reached",
+                    attempt=attempt,
+                    duration_ms=elapsed_ms(started),
+                )
+            )
             return {
                 "attempt_count": attempt - 1,
                 "status": "escalated",
@@ -53,9 +63,9 @@ class PatcherAgent:
         repo = state.get("repo_path", "")
         if not repo:
             raise AgentError("Patcher requires a hydrated repository path")
-        guard = DiffGuard(services.settings)
         repro_path = state.get("repro_script_path")
         keep_paths = [repro_path] if repro_path else []
+        guard = DiffGuard(services.settings, protected_paths=keep_paths)
         await services.git.reset_tracked(repo, keep_paths=keep_paths)
         runtime_profile = detect_project_runtime(repo, services.config.test_command_override)
 
@@ -105,6 +115,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patcher LLM failed: {exc}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                 )
             )
             raise AgentError("Patcher LLM failed") from exc
@@ -147,6 +158,7 @@ class PatcherAgent:
                         event_type="error",
                         message=f"Test repair LLM failed: {exc}",
                         attempt=attempt,
+                        duration_ms=elapsed_ms(started),
                     )
                 )
                 raise AgentError("Test repair LLM failed") from exc
@@ -168,6 +180,12 @@ class PatcherAgent:
         effective_test_diff = new_test_diff or preserved_test_diff
         app_validation = guard.validate(repo, plan.diff)
         test_validation = guard.validate(repo, effective_test_diff) if effective_test_diff else None
+        reanchored = app_validation.reanchored or (
+            test_validation is not None and test_validation.reanchored
+        )
+        reanchor_details = list(app_validation.reanchor_details) + list(
+            test_validation.reanchor_details if test_validation is not None else ()
+        )
         validation_error = _validation_error(
             app_validation,
             test_validation,
@@ -181,6 +199,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch rejected by DiffGuard: {validation_error}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                     data={
                         "errors": validation_error.split("; "),
                         "diff": plan.diff[:4000],
@@ -204,6 +223,7 @@ class PatcherAgent:
                 "patch_summary": plan.summary,
                 "files_changed": [],
                 "last_stderr": validation_error,
+                "failure_reason": f"Patch rejected by DiffGuard: {validation_error}",
                 "test_passed": False,
                 "status": "patching",
                 "trace_events": events,
@@ -221,6 +241,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch could not be applied: {exc}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                 )
             )
             return {
@@ -232,15 +253,21 @@ class PatcherAgent:
                 "patch_summary": plan.summary,
                 "files_changed": [],
                 "last_stderr": str(exc),
+                "failure_reason": f"Patch could not be applied: {exc}",
                 "test_passed": False,
                 "status": "patching",
                 "trace_events": events,
             }
 
         files_changed = _combined_files(app_validation, test_validation)
-        combined_diff = plan.diff
-        if effective_test_diff:
-            combined_diff = f"{combined_diff.rstrip()}\n{effective_test_diff}\n"
+        applied_app_diff = app_validation.applied_diff or plan.diff
+        applied_test_diff = (
+            (test_validation.applied_diff if test_validation is not None else "")
+            or effective_test_diff
+        )
+        combined_diff = applied_app_diff
+        if applied_test_diff:
+            combined_diff = f"{combined_diff.rstrip()}\n{applied_test_diff}\n"
         test_files = list(test_validation.files_changed) if test_validation is not None else []
         test_note = ""
         if test_files:
@@ -261,6 +288,8 @@ class PatcherAgent:
                     "patch_diff": combined_diff,
                     "patch_summary": plan.summary,
                     "confidence": plan.confidence,
+                    "reanchored": reanchored,
+                    "reanchor_details": reanchor_details,
                 },
             )
         )

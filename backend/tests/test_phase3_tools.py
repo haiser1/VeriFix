@@ -222,3 +222,259 @@ async def test_observability_non_json_and_non_retryable_errors() -> None:
         await http.aclose()
 
     assert [item["path"] for item in captured] == ["/api/events", "/api/events"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_uses_the_stored_event_id() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "event_id": "abc123",
+                "title": "TypeError",
+                "release": "orders-api@1.4.3",
+                "tags": {"environment": "production"},
+                "entries": [
+                    {
+                        "type": "exception",
+                        "data": {
+                            "values": [
+                                {
+                                    "type": "TypeError",
+                                    "stacktrace": {
+                                        "frames": [
+                                            {
+                                                "filename": "app/orders.py",
+                                                "function": "create_order",
+                                                "lineno": 42,
+                                                "in_app": True,
+                                                "context_line": (
+                                                    "promo_code = request.promo['code']"
+                                                ),
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    snapshot = {
+        "org_slug": "acme",
+        "issue_id": "123456",
+        "event_id": "abc123",
+        "api_base": "https://sentry.io/api/0",
+        "frames": [],
+        "tags": {},
+    }
+    try:
+        enriched = await tools.fetch_sentry_event(snapshot)
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert captured == [
+        "https://sentry.io/api/0/organizations/acme/issues/123456/events/abc123/"
+        "?collapse=adjacentEvents"
+    ]
+    assert enriched["frames"][0]["filename"] == "app/orders.py"
+    assert enriched["release"] == "orders-api@1.4.3"
+    assert enriched["tags"]["environment"] == "production"
+    assert enriched["enrichment_required"] is False
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_falls_back_to_latest_event() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(str(request.url))
+        return httpx.Response(200, json={"event_id": "zzz"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    snapshot = {
+        "org_slug": "acme",
+        "issue_id": "123456",
+        "event_id": "",
+        "api_base": "https://sentry.io/api/0",
+        "frames": [],
+    }
+    try:
+        await tools.fetch_sentry_event(snapshot)
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert captured == [
+        "https://sentry.io/api/0/organizations/acme/issues/123456/events/latest/"
+        "?collapse=adjacentEvents"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_keeps_snapshot_on_api_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"detail": "forbidden"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    snapshot = {
+        "org_slug": "acme",
+        "issue_id": "123456",
+        "event_id": "abc123",
+        "api_base": "https://sentry.io/api/0",
+        "frames": [{"filename": "app/orders.py", "context_line": "promo = request.promo"}],
+    }
+    try:
+        enriched = await tools.fetch_sentry_event(snapshot)
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert enriched["frames"] == snapshot["frames"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_replaces_truncated_frames() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "entries": [
+                    {
+                        "type": "exception",
+                        "data": {
+                            "values": [
+                                {
+                                    "type": "TypeError",
+                                    "stacktrace": {
+                                        "frames": [
+                                            {
+                                                "filename": "app/orders.py",
+                                                "function": "create_order",
+                                                "lineno": 42,
+                                                "in_app": True,
+                                                "context_line": (
+                                                    "promo_code = request.promo['code']"
+                                                ),
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                    {"type": "breadcrumbs", "data": {"values": [{"message": "hit checkout"}]}},
+                ]
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    snapshot = {
+        "org_slug": "acme",
+        "issue_id": "123456",
+        "event_id": "abc123",
+        "api_base": "https://sentry.io/api/0",
+        "frames": [
+            {
+                "filename": "app/orders.py",
+                "function": "create_order",
+                "lineno": 42,
+                "context_line": "promo = request.promo['co{snip}",
+            }
+        ],
+    }
+    try:
+        enriched = await tools.fetch_sentry_event(snapshot)
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert enriched["frames"][0]["context_line"] == "promo_code = request.promo['code']"
+    assert enriched["breadcrumbs"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_never_calls_the_bare_api_base() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    try:
+        # No organization or issue: the base URL alone is not a valid target.
+        enriched = await tools.fetch_sentry_event(
+            {"api_base": "https://sentry.io/api/0", "issue_id": "", "org_slug": ""}
+        )
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert calls == []
+    assert enriched["api_base"] == "https://sentry.io/api/0"
+
+
+@pytest.mark.asyncio
+async def test_sentry_enrichment_url_names_the_event_never_the_base() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tools = ObservabilityTools(
+        phase3_settings(Path("/tmp")),
+        fake_config(observability_api_url="https://sentry.io/api/0"),
+        http_client=http,
+    )
+    try:
+        await tools.fetch_sentry_event(
+            {
+                "org_slug": "acme",
+                "issue_id": "123456",
+                "event_id": "abc123",
+                "api_base": "https://sentry.io/api/0",
+            }
+        )
+    finally:
+        await tools.aclose()
+        await http.aclose()
+
+    assert calls == [
+        "https://sentry.io/api/0/organizations/acme/issues/123456/events/abc123/"
+        "?collapse=adjacentEvents"
+    ]

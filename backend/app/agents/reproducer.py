@@ -64,6 +64,12 @@ _ALLOWED_TEST_DIRS = frozenset(
 _EXCLUDED_TEST_DIRS = frozenset(
     {".git", ".venv", "venv", "node_modules", "dist", "build", "target", "vendor"}
 )
+# Only these extensions may carry an incident-scoped name. Elsewhere the file
+# name is part of the contract (a Java class, a C# type, a Go test package),
+# so the model-provided name is kept.
+_SCOPED_TEST_EXTENSIONS = frozenset(
+    {".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
+)
 
 
 class ReproducerAgent:
@@ -114,11 +120,12 @@ class ReproducerAgent:
                     node="reproducer",
                     event_type="error",
                     message=f"Reproducer LLM failed: {exc}",
+                    duration_ms=elapsed_ms(started),
                 )
             )
             raise AgentError("Reproducer LLM failed") from exc
 
-        test_path = _safe_test_path(repo, plan.test_path, profile)
+        test_path = _safe_test_path(repo, plan.test_path, profile, incident_id)
         if test_path is None:
             events.append(
                 await services.emit(
@@ -126,6 +133,7 @@ class ReproducerAgent:
                     node="reproducer",
                     event_type="error",
                     message="Reproducer generated an unsafe test path",
+                    duration_ms=elapsed_ms(started),
                     data={"test_path": plan.test_path},
                 )
             )
@@ -170,6 +178,7 @@ class ReproducerAgent:
                             node="reproducer",
                             event_type="error",
                             message=f"Reproducer repair LLM failed: {exc}",
+                            duration_ms=elapsed_ms(started),
                         )
                     )
                     break
@@ -241,6 +250,7 @@ class ReproducerAgent:
                     node="reproducer",
                     event_type="error",
                     message=f"Could not verify a failing reproduction: {mismatch}",
+                    duration_ms=elapsed_ms(started),
                     data={"expected_failure": expected_failure[:500]},
                 )
             )
@@ -288,7 +298,15 @@ def _safe_test_path(
     repo: Path,
     value: str,
     profile: ProjectRuntimeProfile,
+    incident_id: str = "",
 ) -> str | None:
+    """Resolve a deterministic, incident-scoped path for the repro test.
+
+    The filename is derived from the incident id so a rerun reuses the same
+    path instead of leaving stale ``test_repro_2.py`` files behind. A
+    pre-existing repo file is never overwritten: an existing incident-scoped
+    path gets a numeric suffix.
+    """
     path = PurePosixPath(value.replace("\\", "/"))
     if path.is_absolute() or ".." in path.parts or not path.parts:
         return None
@@ -303,8 +321,29 @@ def _safe_test_path(
             if path.parts[0] != prefix:
                 return None
     root = repo.resolve()
-    for attempt in range(1, 1000):
-        candidate = path if attempt == 1 else path.with_name(f"{path.stem}_{attempt}{path.suffix}")
+    scoped = path.with_name(_incident_scoped_test_name(path, incident_id))
+    if scoped != path:
+        # The incident-scoped name belongs to this incident, so a rerun reuses
+        # (and rewrites) the same file instead of leaving ``_2``, ``_3`` copies
+        # of it behind. A pre-existing repo file is never touched: the scoped
+        # name is derived from the incident id.
+        candidate = scoped
+        target = root / candidate
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root):
+            return None
+        if target.is_symlink():
+            return None
+        return candidate.as_posix()
+    for attempt in range(1, 100):
+        candidate = (
+            scoped
+            if attempt == 1
+            else scoped.with_name(f"{scoped.stem}_{attempt}{scoped.suffix}")
+        )
         target = root / candidate
         try:
             resolved = target.resolve()
@@ -315,6 +354,20 @@ def _safe_test_path(
         if not resolved.exists() and not target.is_symlink():
             return candidate.as_posix()
     return None
+
+
+def _incident_scoped_test_name(path: PurePosixPath, incident_id: str) -> str:
+    """Filename for the repro test, scoped to the incident when we can."""
+    if path.suffix.lower() not in _SCOPED_TEST_EXTENSIONS:
+        return path.name
+    suffix = path.suffix or ".py"
+    short_id = re.sub(r"[^0-9a-zA-Z]", "", incident_id)[:12].lower()
+    if not short_id:
+        return path.name
+    stem = re.sub(r"^test[_-]?repro", "", path.stem, flags=re.IGNORECASE).strip("_")
+    if stem and stem.lower() != "verifix_repro":
+        return f"test_verifix_repro_{short_id}_{stem}{suffix}"
+    return f"test_verifix_repro_{short_id}{suffix}"
 
 
 _INFRASTRUCTURE_FAILURE_MARKERS = (

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
-from app.agents.common import AgentServices
+from app.agents.common import AgentServices, elapsed_ms
 from app.orchestrator.state import IncidentState, TraceEvent
 
 
@@ -13,6 +14,7 @@ class EscalationAgent:
         self._services = services
 
     async def __call__(self, state: IncidentState) -> dict[str, Any]:
+        started = time.monotonic()
         reason = (
             state.get("failure_reason")
             or state.get("last_stderr")
@@ -24,6 +26,7 @@ class EscalationAgent:
             event_type="node_end",
             message=f"Escalated for human review: {reason}",
             attempt=int(state.get("attempt_count", 0)),
+            duration_ms=elapsed_ms(started),
         )
         return {
             "status": "escalated",

@@ -71,6 +71,7 @@ class IncidentState(TypedDict, total=False):
     repro_code: str | None
     repro_expected_failure: str
     repro_verified: bool
+    sentry_snapshot: dict[str, Any]
     patch_diff: str | None
     attempt_count: int
     max_attempts: int

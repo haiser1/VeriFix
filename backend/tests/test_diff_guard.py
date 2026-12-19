@@ -358,3 +358,110 @@ def test_sensitive_file_detection() -> None:
     assert touches_sensitive_files(["app/session_store.py"])
     assert touches_sensitive_files(["src/Auth/Login.py"])
     assert not touches_sensitive_files(["app/billing.py", "tests/test_billing.py"])
+
+
+def test_patch_touching_protected_repro_path_is_rejected(repo: Path) -> None:
+    guard = DiffGuard(
+        Settings(workspace_root="/tmp/verifix-tests"),
+        protected_paths=["tests/test_verifix_repro_abc.py"],
+    )
+    patch = (
+        "--- a/tests/test_verifix_repro_abc.py\n"
+        "+++ b/tests/test_verifix_repro_abc.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-def test_repro():\n"
+        "+def test_repro_fixed():\n"
+    )
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is False
+    assert any("protected path" in error for error in validation.errors)
+    with pytest.raises(DiffGuardError, match="protected path"):
+        guard.apply(repo, patch)
+
+
+def test_patch_touching_other_paths_is_allowed_with_protected_paths(repo: Path) -> None:
+    guard = DiffGuard(
+        Settings(workspace_root="/tmp/verifix-tests"),
+        protected_paths=["tests/test_verifix_repro_abc.py"],
+    )
+    patch = _diff_for(repo, {"app/main.py": "def add(a, b):\n    return a + b + 1\n"})
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+
+
+def test_reanchor_metadata_is_returned(repo: Path, guard: DiffGuard) -> None:
+    orders = repo / "app" / "orders.py"
+    original = orders.read_text(encoding="utf-8")
+    # The leading context drifted, so git apply fails; the removed line and
+    # its trailing context still anchor the hunk nearby.
+    patch = (
+        "--- a/app/orders.py\n"
+        "+++ b/app/orders.py\n"
+        "@@ -40,4 +40,4 @@\n"
+        " def drifted_context():\n"
+        "-    a = 1\n"
+        "+    a = 2\n"
+        "     b = 2\n"
+    )
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+    assert validation.reanchored is True
+    assert validation.reanchor_details
+    detail = validation.reanchor_details[0]
+    assert detail["path"] == "app/orders.py"
+    assert abs(detail["line_delta"]) > 0
+    assert detail["context_lines_matched"] >= 1
+    assert validation.applied_diff
+    guard.apply(repo, patch)
+    assert "a = 2" in orders.read_text(encoding="utf-8")
+    assert original != orders.read_text(encoding="utf-8")
+
+def test_reanchor_refuses_distant_match(repo: Path, guard: DiffGuard) -> None:
+    long_file = "\n".join(f"line_{index} = {index}" for index in range(1, 400)) + "\n"
+    (repo / "app" / "long.py").write_text(long_file, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "long fixture")
+    patch = (
+        "--- a/app/long.py\n"
+        "+++ b/app/long.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " line_1 = 1\n"
+        "-line_2 = 2\n"
+        "+line_2 = 20\n"
+        " line_3 = 3\n"
+    )
+
+    validation = guard.validate(repo, patch)
+
+    # The hunk cannot be anchored near the claimed line, so nothing is moved.
+    assert validation.reanchored is False
+    assert validation.reanchor_details == ()
+    assert "line_2 = 20" not in (repo / "app" / "long.py").read_text(encoding="utf-8")
+
+
+def test_reanchor_refuses_generic_single_context_match(repo: Path, guard: DiffGuard) -> None:
+    (repo / "app" / "generic.py").write_text(
+        "def handler():\n    pass\n\n\ndef handler():\n    pass\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "generic fixture")
+    patch = (
+        "--- a/app/generic.py\n"
+        "+++ b/app/generic.py\n"
+        "@@ -50,2 +50,2 @@\n"
+        " def handler():\n"
+        "-    pass\n"
+        "+    return 1\n"
+    )
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.reanchored is False
+    assert "return 1" not in (repo / "app" / "generic.py").read_text(encoding="utf-8")

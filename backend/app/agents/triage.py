@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import time
 from typing import Any
 
@@ -14,10 +16,14 @@ from app.agents.common import (
 from app.agents.models import RootCauseHypothesis
 from app.agents.prompts import TRIAGE_SYSTEM, runtime_profile_prompt, triage_prompt
 from app.agents.test_results import extract_failed_tests
+from app.core.logging_config import safe_error
+from app.ingestion.scrubber import scrub_text
 from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.project_detector import detect_project_runtime
 from app.tools.code_tools import CodeToolError, CodeTools
 from app.tools.observability import ObservabilityError, ObservabilityTools
+
+logger = logging.getLogger(__name__)
 
 
 class TriageAgent:
@@ -136,6 +142,7 @@ class TriageAgent:
             },
         )
         observability_evidence = "No observability backend configured."
+        snapshot = state.get("sentry_snapshot") or {}
         try:
             trace_id = state.get("trace_id")
             spans = await obs.fetch_otel_spans(trace_id)
@@ -162,6 +169,23 @@ class TriageAgent:
         finally:
             await obs.aclose()
 
+        if snapshot:
+            enriched = await _enrich_sentry_snapshot(services, snapshot)
+            observability_evidence += "\n\nSentry event:\n" + _snapshot_text(enriched)
+            events.append(
+                await services.emit(
+                    state,
+                    node="triage",
+                    event_type="tool_result",
+                    message="Enriched the Sentry event snapshot",
+                    data={
+                        "issue_id": str(enriched.get("issue_id") or ""),
+                        "event_id": str(enriched.get("event_id") or ""),
+                        "frames": len(enriched.get("frames") or []),
+                    },
+                )
+            )
+
         try:
             hypothesis = await services.llm.complete_json(
                 system_prompt=TRIAGE_SYSTEM,
@@ -182,6 +206,7 @@ class TriageAgent:
                     node="triage",
                     event_type="error",
                     message=f"Triage LLM failed: {exc}",
+                    duration_ms=elapsed_ms(started),
                 )
             )
             raise AgentError("Triage LLM failed") from exc
@@ -224,6 +249,44 @@ class TriageAgent:
             "status": "triaging",
             "trace_events": events,
         }
+
+
+async def _enrich_sentry_snapshot(
+    services: AgentServices,
+    snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Fill the gaps in a Sentry snapshot; failures keep the baseline."""
+    obs = ObservabilityTools(services.settings, services.config)
+    try:
+        return await obs.fetch_sentry_event(snapshot)
+    except Exception as exc:  # noqa: BLE001 - enrichment is best effort
+        logger.warning("sentry.enrichment_failed", extra={"error": safe_error(exc)})
+        return dict(snapshot)
+    finally:
+        await obs.aclose()
+
+
+def _snapshot_text(snapshot: dict[str, Any]) -> str:
+    """Bounded text form of a Sentry snapshot for the LLM prompt."""
+    frames = snapshot.get("frames") or []
+    lines = [
+        f"Issue: {snapshot.get('issue_id') or 'unknown'}",
+        f"Event: {snapshot.get('event_id') or 'latest'}",
+        f"Title: {snapshot.get('title') or ''}",
+        f"Culprit: {snapshot.get('culprit') or ''}",
+        f"Release: {snapshot.get('release') or ''}",
+    ]
+    for frame in frames[:20]:
+        if not isinstance(frame, dict):
+            continue
+        lines.append(
+            f"- {frame.get('filename')}:{frame.get('lineno')} in {frame.get('function')}"
+            f" {frame.get('context_line') or ''}".rstrip()
+        )
+    tags = snapshot.get("tags") or {}
+    if isinstance(tags, dict):
+        lines.append(f"Tags: {json.dumps(tags, sort_keys=True, default=str)[:2000]}")
+    return scrub_text("\n".join(lines))[:8000]
 
 
 def failing_test_files(state: IncidentState) -> list[str]:

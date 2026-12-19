@@ -991,6 +991,7 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "repro_code": None,
         "repro_expected_failure": "",
         "repro_verified": False,
+        "sentry_snapshot": _incident_sentry_snapshot(incident),
         "patch_diff": None,
         "attempt_count": 0,
         "max_attempts": 3,
@@ -1022,3 +1023,12 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "verification_stdout": "",
         "verification_stderr": "",
     }
+
+
+def _incident_sentry_snapshot(incident: Incident) -> dict[str, Any]:
+    """The Sentry baseline snapshot stored with the incident, if any."""
+    payload = incident.scrubbed_payload
+    if not isinstance(payload, dict):
+        return {}
+    snapshot = payload.get("sentry_snapshot")
+    return snapshot if isinstance(snapshot, dict) else {}

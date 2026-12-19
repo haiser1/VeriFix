@@ -21,6 +21,7 @@ from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.graph import (
     AgentNodes,
     build_graph,
+    route_after_patch,
     route_after_reproduce,
     route_after_triage,
     route_after_verify,
@@ -181,6 +182,133 @@ def test_graph_routes() -> None:
     assert route_after_verify({"test_passed": True}) == "open_pr"
     assert route_after_verify({"test_passed": False, "status": "escalated"}) == "escalate"
     assert route_after_verify({"test_passed": False, "status": "patching"}) == "patch"
+    assert route_after_patch({"patch_diff": "diff"}) == "verify"
+    assert route_after_patch({"patch_diff": None, "status": "escalated"}) == "escalate"
+    assert route_after_patch({"patch_diff": None, "status": "patching"}) == "patch"
+
+
+@pytest.mark.asyncio
+async def test_graph_retries_rejected_patch_without_verifying() -> None:
+    calls: list[str] = []
+
+    async def patch(state: IncidentState) -> dict[str, Any]:
+        calls.append("patch")
+        attempt = int(state.get("attempt_count", 0)) + 1
+        if attempt == 1:
+            return {
+                "attempt_count": attempt,
+                "patch_diff": None,
+                "status": "patching",
+                "failure_reason": "Patch rejected by DiffGuard: syntax error",
+                "trace_events": [_event("patch")],
+            }
+        return {
+            "attempt_count": attempt,
+            "patch_diff": f"diff-{attempt}",
+            "status": "patching",
+            "trace_events": [_event("patch")],
+        }
+
+    async def verify(state: IncidentState) -> dict[str, Any]:
+        calls.append("verify")
+        return {"test_passed": True, "status": "verifying", "confidence_score": 1.0}
+
+    async def open_pr(state: IncidentState) -> dict[str, Any]:
+        calls.append("open_pr")
+        return {"status": "awaiting_approval", "pr_url": "https://example.test/pr/2"}
+
+    async def unused(state: IncidentState) -> dict[str, Any]:
+        calls.append("unused")
+        return {}
+
+    graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        nodes=AgentNodes(
+            triage=unused,
+            reproduce=unused,
+            patch=patch,
+            verify=verify,
+            open_pr=open_pr,
+            escalate=unused,
+        ),
+    )
+    final = await graph.ainvoke(
+        {
+            "incident_id": "incident-1",
+            "resume_from": "patch",
+            "repro_verified": True,
+            "max_attempts": 3,
+        },
+        config={"configurable": {"thread_id": "incident-rejected-patch"}},
+    )
+
+    # The rejected patch retries the patcher; verify only sees the accepted one.
+    assert calls == ["patch", "patch", "verify", "open_pr"]
+    assert final["attempt_count"] == 2
+    assert final["pr_url"] == "https://example.test/pr/2"
+
+
+@pytest.mark.asyncio
+async def test_graph_escalates_when_patch_attempts_are_exhausted() -> None:
+    calls: list[str] = []
+
+    async def patch(state: IncidentState) -> dict[str, Any]:
+        calls.append("patch")
+        attempt = int(state.get("attempt_count", 0)) + 1
+        max_attempts = int(state.get("max_attempts", 3))
+        if attempt > max_attempts:
+            return {
+                "attempt_count": attempt - 1,
+                "status": "escalated",
+                "failure_reason": "Maximum patch attempts reached",
+                "trace_events": [_event("patch")],
+            }
+        return {
+            "attempt_count": attempt,
+            "patch_diff": None,
+            "status": "patching",
+            "failure_reason": "Patch rejected by DiffGuard: syntax error",
+            "trace_events": [_event("patch")],
+        }
+
+    async def verify(state: IncidentState) -> dict[str, Any]:
+        calls.append("verify")
+        return {}
+
+    async def escalate(state: IncidentState) -> dict[str, Any]:
+        calls.append("escalate")
+        return {"status": "escalated"}
+
+    async def unused(state: IncidentState) -> dict[str, Any]:
+        calls.append("unused")
+        return {}
+
+    graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        nodes=AgentNodes(
+            triage=unused,
+            reproduce=unused,
+            patch=patch,
+            verify=verify,
+            open_pr=unused,
+            escalate=escalate,
+        ),
+    )
+    final = await graph.ainvoke(
+        {
+            "incident_id": "incident-1",
+            "resume_from": "patch",
+            "repro_verified": True,
+            "max_attempts": 2,
+        },
+        config={"configurable": {"thread_id": "incident-exhausted-patch"}},
+    )
+
+    assert calls == ["patch", "patch", "patch", "escalate"]
+    assert "verify" not in calls
+    assert final["status"] == "escalated"
 
 
 @pytest.mark.asyncio
@@ -293,7 +421,10 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
             ),
             sandbox_result(
                 1,
-                stdout=("FAILED tests/test_repro.py::test_repro - AssertionError"),
+                stdout=(
+                    "FAILED tests/test_verifix_repro_incidentsvc.py::test_repro "
+                    "- AssertionError"
+                ),
             ),
             sandbox_result(0, stdout="5 passed"),
         ]
@@ -370,7 +501,7 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
     assert len(llm.calls) == 4
     assert len(sandbox.calls) == 4
     assert (repo / "app" / "orders.py").read_text(encoding="utf-8") == fixed_source
-    assert (repo / "tests" / "test_repro.py").exists()
+    assert (repo / "tests" / "test_verifix_repro_incidentsvc.py").exists()
     assert _FakePRClient.contexts[0].exception_type == "TypeError"
 
     async with session_factory() as session:
@@ -540,7 +671,10 @@ async def test_stop_pauses_run_and_resume_reuses_same_run(
             ),
             sandbox_result(
                 1,
-                stdout="FAILED tests/test_repro.py::test_repro - AssertionError",
+                stdout=(
+                    "FAILED tests/test_verifix_repro_incidentstop.py::test_repro "
+                    "- AssertionError"
+                ),
             ),
             sandbox_result(0, stdout="5 passed"),
         ]
