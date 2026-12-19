@@ -89,6 +89,7 @@ class IncidentState(TypedDict, total=False):
     test_diff: str | None
     rejected_test_diff: str
     pr_url: str | None
+    resume_from: str
     status: AgentStatus
     trace_events: Annotated[list[TraceEvent], operator.add]
 

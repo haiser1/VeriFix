@@ -8,6 +8,7 @@ export type IncidentStatus =
   | "escalated"
   | "failed"
   | "interrupted"
+  | "paused"
   | string;
 
 export interface Incident {
@@ -81,7 +82,7 @@ export interface IncidentTraceResponse {
 export interface RemediationStartResponse {
   incident_id: string;
   run_id: string | null;
-  status: "queued";
+  status: "queued" | "pausing" | "paused";
   message: string;
 }
 

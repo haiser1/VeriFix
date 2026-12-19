@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ChevronDown,
   ExternalLink,
   GitBranch,
   GitPullRequest,
@@ -8,7 +9,9 @@ import {
   RefreshCw,
   RotateCcw,
   Radio,
+  Square,
 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import type { Incident, RemediationRun, StreamState } from "@/lib/types";
 import {
@@ -37,6 +40,8 @@ export function IncidentHeader({
   onRunChange,
   onStart,
   onRetry,
+  onStop,
+  onResume,
   onRefresh,
   busy,
   streamState,
@@ -47,12 +52,16 @@ export function IncidentHeader({
   selectedRun: RemediationRun | null;
   onRunChange: (runId: string) => void;
   onStart: () => void;
-  onRetry: () => void;
+  onRetry: (mode: "failed" | "full") => void;
+  onStop: () => void;
+  onResume: () => void;
   onRefresh: () => void;
   busy: boolean;
   streamState: StreamState;
   detailReady: boolean;
 }) {
+  const [retryOpen, setRetryOpen] = useState(false);
+  const retryMenuRef = useRef<HTMLDivElement>(null);
   const status = selectedRun?.status ?? incident.status;
   const hasBlockingRun = runs.some(
     (run) =>
@@ -66,6 +75,13 @@ export function IncidentHeader({
     !hasBlockingRun &&
     selectedRun !== null &&
     ["escalated", "failed", "interrupted"].includes(selectedRun.status);
+  const canStop =
+    detailReady &&
+    selectedRun !== null &&
+    ACTIVE_STATUSES.has(selectedRun.status) &&
+    selectedRun.status !== "paused";
+  const canResume =
+    detailReady && selectedRun !== null && selectedRun.status === "paused";
   const canStart =
     detailReady &&
     selectedRun === null &&
@@ -77,8 +93,26 @@ export function IncidentHeader({
       ).getTime() - new Date(selectedRun.started_at).getTime()
     : null;
 
+  useEffect(() => {
+    if (!retryOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!retryMenuRef.current?.contains(event.target as Node)) {
+        setRetryOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setRetryOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [retryOpen]);
+
   return (
-    <section className="overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-950/70">
+    <section className="rounded-2xl border border-slate-800/80 bg-slate-950/70">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 px-5 py-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -150,16 +184,86 @@ export function IncidentHeader({
               Run remediation
             </button>
           ) : null}
-          {canRetry ? (
+          {canStop ? (
             <button
               type="button"
-              onClick={onRetry}
+              onClick={onStop}
+              disabled={busy}
+              className="inline-flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop remediation
+            </button>
+          ) : null}
+          {canResume ? (
+            <button
+              type="button"
+              onClick={onResume}
               disabled={busy}
               className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Retry
+              <Play className="h-3.5 w-3.5" />
+              Resume remediation
             </button>
+          ) : null}
+          {canRetry ? (
+            <div ref={retryMenuRef} className="relative">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={retryOpen}
+                onClick={() => setRetryOpen((open) => !open)}
+                disabled={busy}
+                className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Retry
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition ${retryOpen ? "rotate-180" : ""}`}
+                />
+              </button>
+              {retryOpen ? (
+                <div
+                  role="menu"
+                  className="absolute right-0 z-50 mt-2 w-64 rounded-xl border border-slate-700 bg-slate-950 p-1.5 shadow-2xl shadow-black/50"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setRetryOpen(false);
+                      onRetry("failed");
+                    }}
+                    disabled={busy}
+                    className="w-full rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-slate-900 disabled:opacity-50"
+                  >
+                    <span className="block font-semibold">
+                      Retry failed pipeline
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-slate-500">
+                      Resume from the last failed stage
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setRetryOpen(false);
+                      onRetry("full");
+                    }}
+                    disabled={busy}
+                    className="w-full rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-slate-900 disabled:opacity-50"
+                  >
+                    <span className="block font-semibold">
+                      Retry entire pipeline
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-slate-500">
+                      Restart from triage in a new run
+                    </span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </div>
@@ -255,6 +359,11 @@ export function IncidentHeader({
       {status === "awaiting_approval" ? (
         <div className="border-t border-amber-500/20 bg-amber-500/[0.06] px-5 py-3 text-sm text-amber-200">
           Verification passed. A human reviewer must approve or reject the proposed patch.
+        </div>
+      ) : null}
+      {status === "paused" ? (
+        <div className="border-t border-amber-500/20 bg-amber-500/[0.06] px-5 py-3 text-sm text-amber-200">
+          Remediation is paused. Resume to continue from the saved checkpoint.
         </div>
       ) : null}
     </section>

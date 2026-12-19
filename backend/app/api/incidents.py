@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import (
@@ -19,7 +19,12 @@ from app.core.auth import get_current_tenant
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import Incident, Project, RemediationEvent, RemediationRun
-from app.orchestrator.service import enqueue_remediation_run
+from app.orchestrator.service import (
+    enqueue_remediation_run,
+    prepare_resume_run,
+    prepare_retry_run,
+    run_remediation,
+)
 from app.schemas import (
     IncidentListResponse,
     IncidentRead,
@@ -161,22 +166,167 @@ async def retry_remediation(
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
+    mode: Annotated[Literal["failed", "full"], Query()] = "failed",
 ) -> RemediationStartResponse:
     await _incident_or_404(session, incident_id, tenant)
-    return await _queue_remediation(incident_id, request, background_tasks)
+    service = _remediation_service(request)
+    run_id, outcome = await prepare_retry_run(service, incident_id, mode=mode)
+    if outcome in {"not_found", "invalid"}:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No remediation run found to retry",
+        )
+    if outcome == "not_retryable":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No failed remediation run is available to retry",
+        )
+    if outcome == "busy" or run_id is None:
+        return RemediationStartResponse(
+            incident_id=incident_id,
+            run_id=run_id,
+            status="queued",
+            message=(
+                "Another remediation run is active for this incident; following the existing run."
+            ),
+        )
+    background_tasks.add_task(
+        run_remediation,
+        service,
+        incident_id,
+        run_id,
+        resume=mode == "failed",
+    )
+    return RemediationStartResponse(
+        incident_id=incident_id,
+        run_id=run_id,
+        status="queued",
+        message=(
+            "Retrying the failed pipeline from its checkpoint."
+            if mode == "failed"
+            else "Retrying the entire pipeline in a new remediation run."
+        ),
+    )
 
 
-async def _queue_remediation(
+@router.post(
+    "/{incident_id}/stop",
+    response_model=RemediationStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def stop_remediation(
+    incident_id: str,
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
+    run_id: Annotated[str | None, Query(max_length=32)] = None,
+) -> RemediationStartResponse:
+    await _incident_or_404(session, incident_id, tenant)
+    service = _remediation_service(request)
+    request_stop = getattr(service, "request_stop", None)
+    if not callable(request_stop):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Remediation engine does not support stopping",
+        )
+    target_run_id, outcome = await request_stop(incident_id, run_id)
+    if outcome == "not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Remediation run not found",
+        )
+    if outcome == "not_active":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No active remediation run to stop",
+        )
+    if outcome == "paused":
+        return RemediationStartResponse(
+            incident_id=incident_id,
+            run_id=target_run_id,
+            status="paused",
+            message="Remediation is already paused.",
+        )
+    return RemediationStartResponse(
+        incident_id=incident_id,
+        run_id=target_run_id,
+        status="pausing",
+        message="Stop requested; remediation will pause at the next safe checkpoint.",
+    )
+
+
+@router.post(
+    "/{incident_id}/resume",
+    response_model=RemediationStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def resume_remediation(
     incident_id: str,
     request: Request,
     background_tasks: BackgroundTasks,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    tenant: TenantDep,
 ) -> RemediationStartResponse:
+    await _incident_or_404(session, incident_id, tenant)
+    service = _remediation_service(request)
+    run_id, outcome = await prepare_resume_run(service, incident_id)
+    if outcome == "not_supported":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Remediation engine does not support resume",
+        )
+    if outcome == "not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No remediation run found to resume",
+        )
+    if outcome == "not_paused":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No paused remediation run to resume",
+        )
+    if outcome == "busy" or run_id is None:
+        return RemediationStartResponse(
+            incident_id=incident_id,
+            run_id=run_id,
+            status="queued",
+            message=(
+                "Another remediation run is active for this incident; following the existing run."
+            ),
+        )
+    background_tasks.add_task(
+        run_remediation,
+        service,
+        incident_id,
+        run_id,
+        resume=True,
+    )
+    return RemediationStartResponse(
+        incident_id=incident_id,
+        run_id=run_id,
+        status="queued",
+        message="Resuming the paused remediation from its saved checkpoint.",
+    )
+
+
+def _remediation_service(request: Request) -> Any:
     service = getattr(request.app.state, "remediation_service", None)
     if service is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Remediation engine is not initialized",
         )
+    return service
+
+
+async def _queue_remediation(
+    incident_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    *,
+    resume: bool = False,
+) -> RemediationStartResponse:
+    service = _remediation_service(request)
     run_id, created = await enqueue_remediation_run(service, incident_id)
     if run_id is None:
         raise HTTPException(
@@ -184,7 +334,13 @@ async def _queue_remediation(
             detail="Incident not found",
         )
     if created:
-        background_tasks.add_task(service.run, incident_id, run_id)
+        background_tasks.add_task(
+            run_remediation,
+            service,
+            incident_id,
+            run_id,
+            resume=resume,
+        )
     return RemediationStartResponse(
         incident_id=incident_id,
         run_id=run_id,

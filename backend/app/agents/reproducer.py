@@ -126,6 +126,7 @@ class ReproducerAgent:
                     node="reproducer",
                     event_type="error",
                     message="Reproducer generated an unsafe test path",
+                    data={"test_path": plan.test_path},
                 )
             )
             return {
@@ -302,14 +303,18 @@ def _safe_test_path(
             if path.parts[0] != prefix:
                 return None
     root = repo.resolve()
-    target = root / path
-    try:
-        resolved = target.resolve()
-    except OSError:
-        return None
-    if not resolved.is_relative_to(root) or resolved.exists() or target.is_symlink():
-        return None
-    return path.as_posix()
+    for attempt in range(1, 1000):
+        candidate = path if attempt == 1 else path.with_name(f"{path.stem}_{attempt}{path.suffix}")
+        target = root / candidate
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root):
+            return None
+        if not resolved.exists() and not target.is_symlink():
+            return candidate.as_posix()
+    return None
 
 
 _INFRASTRUCTURE_FAILURE_MARKERS = (

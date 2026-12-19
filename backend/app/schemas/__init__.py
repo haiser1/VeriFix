@@ -76,7 +76,7 @@ class IncidentListResponse(BaseModel):
 class RemediationStartResponse(BaseModel):
     incident_id: str
     run_id: str | None = None
-    status: Literal["queued"]
+    status: Literal["queued", "pausing", "paused"]
     message: str
 
 

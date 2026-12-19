@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import httpx
 from tenacity import (
@@ -101,7 +102,7 @@ class ObservabilityTools:
 
     async def _fetch(self, params: dict[str, Any]) -> object | None:
         url = (self._config.observability.api_url or "").strip()
-        if not url:
+        if not url or urlparse(url).path.rstrip("/") == "/api/0":
             return None
         try:
             response = await self._request(url, params)
@@ -128,6 +129,6 @@ class ObservabilityTools:
         response = await self._client.get(url, params=params, headers=self._headers)
         if response.status_code in _RETRYABLE_STATUS:
             raise _TransientObservabilityError(f"HTTP {response.status_code}")
-        if response.status_code >= 400:
+        if response.status_code >= 300:
             raise ObservabilityError(f"Observability returned HTTP {response.status_code}")
         return response

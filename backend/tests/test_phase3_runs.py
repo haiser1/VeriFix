@@ -301,6 +301,106 @@ async def test_retry_endpoint_queues_new_run(
 
 
 @pytest.mark.asyncio
+async def test_retry_endpoint_requests_resume_and_remediate_does_not(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-resume")
+
+    class _ResumeService:
+        def __init__(self) -> None:
+            self.runs: list[tuple[str, str, bool]] = []
+
+        async def enqueue_run(self, incident_id: str) -> tuple[str, bool]:
+            return f"run-{incident_id}", True
+
+        async def run(
+            self,
+            incident_id: str,
+            run_id: str | None = None,
+            *,
+            resume: bool = False,
+        ) -> None:
+            self.runs.append((incident_id, run_id or "", resume))
+
+    service = _ResumeService()
+    test_app.state.remediation_service = service
+
+    retry_response = await client.post("/api/v1/incidents/incident-resume/retry")
+    remediate_response = await client.post("/api/v1/incidents/incident-resume/remediate")
+
+    assert retry_response.status_code == 202
+    assert remediate_response.status_code == 202
+    assert service.runs == [
+        ("incident-resume", "run-incident-resume", True),
+        ("incident-resume", "run-incident-resume", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retry_full_stop_and_resume_endpoints(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-controls")
+
+    class _ControlService:
+        def __init__(self) -> None:
+            self.runs: list[tuple[str, str, bool, bool]] = []
+            self.stops: list[tuple[str, str | None]] = []
+            self.retry_modes: list[str] = []
+
+        async def prepare_retry(
+            self, incident_id: str, *, mode: str = "failed"
+        ) -> tuple[str, str]:
+            self.retry_modes.append(mode)
+            return "run-controls", "queued"
+
+        async def prepare_resume(self, incident_id: str) -> tuple[str, str]:
+            return "run-controls", "queued"
+
+        async def request_stop(
+            self, incident_id: str, run_id: str | None = None
+        ) -> tuple[str, str]:
+            self.stops.append((incident_id, run_id))
+            return "run-controls", "stopping"
+
+        async def run(
+            self,
+            incident_id: str,
+            run_id: str | None = None,
+            *,
+            resume: bool = False,
+            restart: bool = False,
+        ) -> None:
+            self.runs.append((incident_id, run_id or "", resume, restart))
+
+    service = _ControlService()
+    test_app.state.remediation_service = service
+
+    retry_response = await client.post("/api/v1/incidents/incident-controls/retry?mode=full")
+    stop_response = await client.post(
+        "/api/v1/incidents/incident-controls/stop?run_id=run-controls"
+    )
+    resume_response = await client.post("/api/v1/incidents/incident-controls/resume")
+
+    assert retry_response.status_code == 202
+    assert retry_response.json()["run_id"] == "run-controls"
+    assert stop_response.status_code == 202
+    assert stop_response.json()["status"] == "pausing"
+    assert resume_response.status_code == 202
+    assert resume_response.json()["run_id"] == "run-controls"
+    assert service.runs == [
+        ("incident-controls", "run-controls", False, False),
+        ("incident-controls", "run-controls", True, False),
+    ]
+    assert service.retry_modes == ["full"]
+    assert service.stops == [("incident-controls", "run-controls")]
+
+
+@pytest.mark.asyncio
 async def test_trace_without_runs_returns_empty_history(
     client: httpx.AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],

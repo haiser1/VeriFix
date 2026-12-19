@@ -10,7 +10,7 @@ import {
   type NodeProps,
   type OnNodesChange,
 } from "@xyflow/react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Check, Circle, Hand, Info, X } from "lucide-react";
 
@@ -239,6 +239,37 @@ function phaseSubtitle(
   return PHASES.find((phase) => phase.id === phaseId)?.subtitle ?? "";
 }
 
+function phaseTotalMs(
+  events: TraceEvent[],
+  state: PhaseState,
+  nowMs: number,
+): number | null {
+  if (events.length === 0) return null;
+  const byAttempt = new Map<number, number[]>();
+  for (const event of events) {
+    const timestamp = Date.parse(event.timestamp);
+    if (!Number.isFinite(timestamp)) continue;
+    const list = byAttempt.get(event.attempt);
+    if (list) {
+      list.push(timestamp);
+    } else {
+      byAttempt.set(event.attempt, [timestamp]);
+    }
+  }
+  if (byAttempt.size === 0) return null;
+  const latestAttempt = events[events.length - 1]?.attempt ?? 0;
+  let total = 0;
+  for (const [attempt, timestamps] of byAttempt) {
+    const start = Math.min(...timestamps);
+    let end = Math.max(...timestamps);
+    if (attempt === latestAttempt && state === "active") {
+      end = Math.max(end, nowMs);
+    }
+    total += Math.max(0, end - start);
+  }
+  return total;
+}
+
 export function AgentGraph({
   run,
   status,
@@ -367,9 +398,17 @@ function AgentNode({ data }: NodeProps<AgentFlowNode>) {
     y: number;
     side: "left" | "right";
   } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const iconRef = useRef<HTMLButtonElement | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const events = data.events;
+
+  useEffect(() => {
+    if (!tooltip || data.state !== "active") return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [tooltip, data.state]);
 
   const openTooltip = () => {
     if (closeTimer.current) {
@@ -392,6 +431,8 @@ function AgentNode({ data }: NodeProps<AgentFlowNode>) {
     if (closeTimer.current) clearTimeout(closeTimer.current);
     closeTimer.current = setTimeout(() => setTooltip(null), 250);
   };
+
+  const totalMs = phaseTotalMs(events, data.state, nowMs);
 
   return (
     <>
@@ -418,6 +459,14 @@ function AgentNode({ data }: NodeProps<AgentFlowNode>) {
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
                 {data.description}
               </p>
+              <div className="mt-2 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5 text-[10px]">
+                <span className="uppercase tracking-wider text-slate-500">
+                  Total execution
+                </span>
+                <span className="font-mono font-semibold text-cyan-200">
+                  {totalMs === null ? "—" : formatDuration(totalMs)}
+                </span>
+              </div>
               {events.length === 0 ? (
                 <p className="mt-2 text-[10px] italic text-sky-300/80">
                   No trace events yet — this phase has not run in the current pipeline.

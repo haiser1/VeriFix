@@ -4,6 +4,7 @@ export const ACTIVE_STATUSES = new Set([
   "reproducing",
   "patching",
   "verifying",
+  "paused",
 ]);
 
 export const TERMINAL_STATUSES = new Set([
@@ -29,6 +30,7 @@ export function statusClasses(status: string): string {
     case "active":
       return "border-emerald-400/30 bg-emerald-400/10 text-emerald-300";
     case "awaiting_approval":
+    case "paused":
       return "border-amber-400/30 bg-amber-400/10 text-amber-300";
     case "escalated":
     case "failed":
