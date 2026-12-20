@@ -29,6 +29,7 @@ import type {
 import {
   Banner,
   Field,
+  InfoTip,
   LoadingCard,
   dangerButtonClass,
   inputClass,
@@ -316,6 +317,34 @@ export function ProjectManager() {
   const nameFor = (list: Array<{ id: string; name: string }>, id: string | null) =>
     id ? (list.find((item) => item.id === id)?.name ?? "missing") : null;
 
+  const connect = async (kind: "github" | "sentry") => {
+    setBusy(`connect:${kind}`);
+    setError(null);
+    try {
+      const { install_url } =
+        kind === "github"
+          ? await verifixApi.githubInstallUrl("/manage?tab=projects")
+          : await verifixApi.sentryInstallUrl("/manage?tab=projects");
+      window.location.assign(install_url);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
+      setBusy(null);
+    }
+  };
+
+  const selectIntegration = (
+    field: "vcs_integration_id" | "observability_integration_id" | "llm_integration_id",
+    value: string,
+  ) => {
+    if (value === "__connect_github__") return void connect("github");
+    if (value === "__connect_sentry__") return void connect("sentry");
+    if (value === "__new_llm__") {
+      window.open("/manage?tab=integrations", "_blank", "noopener");
+      return;
+    }
+    update(field, value);
+  };
+
   return (
     <section className="rounded-2xl border border-slate-800/80 bg-slate-950/60">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-3">
@@ -382,33 +411,46 @@ export function ProjectManager() {
                   className={inputClass}
                 />
               </Field>
-              {githubRepos.length > 0 ? (
-                <Field label="Repositories" hint="From the linked GitHub App install.">
-                  <select
-                    value={form.repo_url}
-                    onChange={(event) => {
-                      const repo = githubRepos.find(
-                        (item) => item.html_url === event.target.value,
-                      );
-                      update("repo_url", event.target.value);
-                      if (repo) {
-                        update("default_branch", repo.default_branch);
-                        if (!form.name) {
-                          update("name", repo.full_name.split("/").pop() ?? "");
-                        }
+              <Field label="Repositories" hint="From the linked GitHub App install.">
+                <select
+                  value={
+                    githubRepos.some((item) => item.html_url === form.repo_url)
+                      ? form.repo_url
+                      : ""
+                  }
+                  onChange={(event) => {
+                    if (event.target.value === "__connect_github__") {
+                      void connect("github");
+                      return;
+                    }
+                    const repo = githubRepos.find(
+                      (item) => item.html_url === event.target.value,
+                    );
+                    update("repo_url", event.target.value);
+                    if (repo) {
+                      update("default_branch", repo.default_branch);
+                      if (!form.name) {
+                        update("name", repo.full_name.split("/").pop() ?? "");
                       }
-                    }}
-                    className={inputClass}
-                  >
-                    <option value="">Select a repository…</option>
-                    {githubRepos.map((repo) => (
-                      <option key={repo.id} value={repo.html_url}>
-                        {repo.full_name} ({repo.default_branch})
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              ) : null}
+                    }
+                  }}
+                  className={inputClass}
+                >
+                  <option value="">
+                    {githubRepos.length > 0
+                      ? "Select a repository…"
+                      : "No repositories connected yet"}
+                  </option>
+                  {githubRepos.map((repo) => (
+                    <option key={repo.id} value={repo.html_url}>
+                      {repo.full_name} ({repo.default_branch})
+                    </option>
+                  ))}
+                  <option value="__connect_github__">
+                    + Connect a new GitHub repository…
+                  </option>
+                </select>
+              </Field>
               <Field label="Default branch">
                 <input
                   value={form.default_branch}
@@ -465,7 +507,7 @@ export function ProjectManager() {
               <Field label="VCS integration">
                 <select
                   value={form.vcs_integration_id}
-                  onChange={(event) => update("vcs_integration_id", event.target.value)}
+                  onChange={(event) => selectIntegration("vcs_integration_id", event.target.value)}
                   className={inputClass}
                 >
                   <option value="">Use environment fallback</option>
@@ -474,13 +516,14 @@ export function ProjectManager() {
                       {item.name} ({item.provider})
                     </option>
                   ))}
+                  <option value="__connect_github__">+ Connect a new GitHub integration…</option>
                 </select>
               </Field>
               <Field label="Observability integration">
                 <select
                   value={form.observability_integration_id}
                   onChange={(event) =>
-                    update("observability_integration_id", event.target.value)
+                    selectIntegration("observability_integration_id", event.target.value)
                   }
                   className={inputClass}
                 >
@@ -490,12 +533,13 @@ export function ProjectManager() {
                       {item.name} ({item.provider})
                     </option>
                   ))}
+                  <option value="__connect_sentry__">+ Connect a new Sentry integration…</option>
                 </select>
               </Field>
               <Field label="LLM integration">
                 <select
                   value={form.llm_integration_id}
-                  onChange={(event) => update("llm_integration_id", event.target.value)}
+                  onChange={(event) => selectIntegration("llm_integration_id", event.target.value)}
                   className={inputClass}
                 >
                   <option value="">Use environment fallback</option>
@@ -504,6 +548,7 @@ export function ProjectManager() {
                       {item.name} ({item.provider})
                     </option>
                   ))}
+                  <option value="__new_llm__">+ Add a new LLM integration…</option>
                 </select>
               </Field>
               <Field label="Notification integration">
@@ -572,6 +617,7 @@ export function ProjectManager() {
                   className="h-4 w-4 accent-cyan-400"
                 />
                 Auto-remediate new incidents
+                <InfoTip text="When on, incidents this project accepts are sent straight into the remediation pipeline without waiting for a manual start. The human approval gate before opening a PR still applies." />
               </label>
               <label className="flex items-center gap-2 self-end rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2.5 text-xs text-slate-300">
                 <input
@@ -581,6 +627,7 @@ export function ProjectManager() {
                   className="h-4 w-4 accent-cyan-400"
                 />
                 Active for routing and webhooks
+                <InfoTip text="Only active projects are matched when an incoming webhook or demo incident is routed to a service. Turn off to pause a project without deleting its configuration." />
               </label>
             </div>
 

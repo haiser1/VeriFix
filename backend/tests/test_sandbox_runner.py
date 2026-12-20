@@ -238,3 +238,51 @@ def test_runner_does_not_close_injected_client(workspace: Path) -> None:
     runner = _runner(client)
     runner.close()
     assert client.closed is False
+
+
+class ArtifactContainer(FakeContainer):
+    def __init__(self, files: dict[str, bytes]) -> None:
+        super().__init__()
+        self.files = files
+
+    def get_archive(self, path: str) -> tuple[list[bytes], dict[str, Any]]:
+        relative = path.removeprefix("/workspace/")
+        if relative not in self.files:
+            raise FileNotFoundError(relative)
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            info = tarfile.TarInfo(name=relative)
+            payload = self.files[relative]
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        return [buffer.getvalue()], {"name": relative}
+
+
+def test_runner_returns_requested_artifacts(workspace: Path) -> None:
+    report = b"<testsuite><testcase name='t'/></testsuite>"
+    container = ArtifactContainer({".verifix/reports/run-1-baseline.xml": report})
+    client = FakeDockerClient(container=container)
+    runner = _runner(client)
+
+    result = runner.run(
+        workspace,
+        ["python", "-m", "pytest"],
+        artifact_paths=[".verifix/reports/run-1-baseline.xml", ".verifix/reports/missing.xml"],
+    )
+
+    assert result.artifacts == {".verifix/reports/run-1-baseline.xml": report.decode()}
+    assert container.removed and container.remove_force is True
+
+
+def test_runner_tolerates_a_missing_artifact(workspace: Path) -> None:
+    client = FakeDockerClient(container=ArtifactContainer({}))
+    runner = _runner(client)
+
+    result = runner.run(
+        workspace,
+        ["python", "-m", "pytest"],
+        artifact_paths=[".verifix/reports/run-1-baseline.xml"],
+    )
+
+    assert result.artifacts == {}
+    assert result.exit_code == 0

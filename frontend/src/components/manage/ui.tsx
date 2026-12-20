@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ApiError } from "@/lib/api";
@@ -47,6 +47,25 @@ export function Field({
         </span>
       ) : null}
     </label>
+  );
+}
+
+export function InfoTip({ text }: { text: string }) {
+  return (
+    <span
+      className="group relative inline-flex"
+      onClick={(event) => event.preventDefault()}
+      title={text}
+    >
+      <Info
+        tabIndex={0}
+        aria-label={text}
+        className="h-3.5 w-3.5 shrink-0 text-slate-500 outline-none transition hover:text-slate-300 focus:text-slate-300"
+      />
+      <span className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 w-56 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-[10px] font-normal normal-case leading-4 tracking-normal text-slate-300 opacity-0 shadow-xl transition group-hover:opacity-100 group-focus-within:opacity-100">
+        {text}
+      </span>
+    </span>
   );
 }
 

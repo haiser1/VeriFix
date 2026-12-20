@@ -16,12 +16,12 @@ from app.agents.prompts import (
     runtime_profile_prompt,
     test_repair_prompt,
 )
+from app.agents.test_outcomes import baseline_is_current, baseline_key, run_suite
 from app.agents.test_results import extract_failed_tests, normalized_output_hash
 from app.agents.triage import code_evidence_for_state, failing_test_files
 from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
-from app.sandbox.runner import SandboxResult
 from app.sandbox.search_replace import SearchReplaceError, search_replace_to_diff
 
 
@@ -75,7 +75,7 @@ class PatcherAgent:
         runtime_profile = detect_project_runtime(repo, services.config.test_command_override)
 
         baseline_update: dict[str, Any] = {}
-        if not state.get("baseline_captured"):
+        if not baseline_is_current(state, runtime_profile):
             baseline_update = await _capture_baseline(
                 services=services,
                 state=state,
@@ -373,12 +373,14 @@ async def _capture_baseline(
     events: list[TraceEvent],
 ) -> dict[str, Any]:
     incident_id = str(state.get("incident_id", ""))
-    result = await _run_suite(
-        services=services,
-        repo=repo,
-        profile=profile,
-        incident_id=incident_id,
+    result, suite = await run_suite(
+        services.sandbox,
+        workspace=str(repo),
+        command=services.effective_verify_command(profile.verify_command),
+        run_id=str(state.get("run_id", "")) or incident_id,
         phase="baseline",
+        labels={"incident": incident_id, "phase": "baseline"},
+        include_node_modules=profile.include_node_modules,
     )
     combined = f"{result.stdout}\n{result.stderr}"
     failed_tests = extract_failed_tests(combined)
@@ -396,6 +398,9 @@ async def _capture_baseline(
                 "exit_code": result.exit_code,
                 "timed_out": result.timed_out,
                 "failed_tests": failed_tests[:50],
+                "baseline_available": suite.available,
+                "baseline_reason": suite.reason,
+                "baseline_cases": len(suite.cases),
                 "stdout": result.stdout[:2000],
                 "stderr": result.stderr[:2000],
             },
@@ -408,24 +413,9 @@ async def _capture_baseline(
         "baseline_output_hash": normalized_output_hash(combined),
         "baseline_stdout": result.stdout[: services.settings.agent_max_tool_chars],
         "baseline_stderr": result.stderr[: services.settings.agent_max_tool_chars],
+        "baseline_suite": suite.to_state(),
+        "baseline_key": baseline_key(state, profile),
     }
-
-
-async def _run_suite(
-    *,
-    services: AgentServices,
-    repo: str,
-    profile: ProjectRuntimeProfile,
-    incident_id: str,
-    phase: str,
-) -> SandboxResult:
-    return await services.sandbox.run(
-        str(repo),
-        services.effective_verify_command(profile.verify_command),
-        28,
-        {"incident": incident_id, "phase": phase},
-        profile.include_node_modules,
-    )
 
 
 def _diff_from_full_files(repo: str, files: dict[str, str]) -> str:

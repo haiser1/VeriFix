@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import shlex
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 Ecosystem = Literal[
@@ -52,6 +52,12 @@ TestRunner = Literal[
     "dart_test",
     "custom",
 ]
+
+# Generated pytest reproductions live outside the repo's own test tree so a
+# `tests/conftest.py` (DB setup, autouse fixtures) can never break them, and
+# pytest's default `norecursedirs` keeps them out of the repo's full suite.
+ARTIFACT_DIR = ".verifix"
+REPRO_ISOLATION_DIR = f"{ARTIFACT_DIR}/repro"
 
 _FORBIDDEN_SHELL_TOKENS = frozenset({"&&", "||", ";", "|", ">", ">>", "<", "$(", "`"})
 _EXCLUDED_SCAN_PARTS = frozenset(
@@ -103,7 +109,12 @@ class ProjectRuntimeProfile:
         if self.test_runner == "custom":
             return list(self.verify_command)
         if self.ecosystem == "python" or suffix == ".py":
-            return ["python", "-m", "pytest", "-q", "--tb=short", test_path]
+            command = ["python", "-m", "pytest", "-q", "--tb=short"]
+            if _is_isolated_repro_path(test_path):
+                # Load only the isolation directory's conftests: a repo
+                # tests/conftest.py must not gate the reproduction.
+                command.append(f"--confcutdir={REPRO_ISOLATION_DIR}")
+            return [*command, test_path]
         if self.test_runner == "vitest":
             return ["npx", "--no-install", "vitest", "run", test_path]
         if self.test_runner == "jest":
@@ -141,6 +152,12 @@ class ProjectRuntimeProfile:
             executable = "flutter" if self.framework == "flutter" else "dart"
             return [executable, "test", test_path]
         return list(self.verify_command)
+
+
+def _is_isolated_repro_path(test_path: str) -> bool:
+    return PurePosixPath(test_path.replace("\\", "/")).parts[:2] == tuple(
+        REPRO_ISOLATION_DIR.split("/")
+    )
 
 
 def _parse_override_command(raw: str | None) -> list[str] | None:

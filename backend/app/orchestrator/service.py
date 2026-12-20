@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -81,6 +81,7 @@ class _AsyncSandboxAdapter:
         timeout_seconds: int | None = None,
         labels: dict[str, str] | None = None,
         include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
     ) -> SandboxResult:
         return await asyncio.to_thread(
             self._runner.run,
@@ -89,6 +90,7 @@ class _AsyncSandboxAdapter:
             timeout_seconds,
             labels,
             include_node_modules,
+            artifact_paths,
         )
 
 
@@ -1007,6 +1009,7 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "suspected_files": suspected[:5],
         "root_cause_hypothesis": {},
         "repro_script_path": None,
+        "repro_isolated": False,
         "repro_code": None,
         "repro_expected_failure": "",
         "repro_verified": False,
@@ -1022,6 +1025,10 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "baseline_output_hash": "",
         "baseline_stdout": "",
         "baseline_stderr": "",
+        "baseline_suite": {},
+        "baseline_key": "",
+        "suite_diff": {},
+        "verification_verified": False,
         "test_passed": False,
         "confidence_score": 0.0,
         "confidence_components": {},

@@ -65,6 +65,10 @@ class IncidentPRContext:
     confidence_score: float
     verification_summary: str
     tests_passed: bool
+    tests_verified: bool = False
+    pre_existing_failures: int = 0
+    pre_existing_env_errors: int = 0
+    new_regressions: int = 0
     trace_id: str | None = None
 
 
@@ -136,6 +140,10 @@ def build_pr_body(
         f"{_text(context.error_summary, 200)} |\n"
         f"| Repro verified | {'yes' if context.repro_verified else 'no'} |\n"
         f"| Tests passed | {'yes' if context.tests_passed else 'no'} |\n"
+        f"| Suite verified | {'yes' if context.tests_verified else 'no'} |\n"
+        f"| New regressions | {context.new_regressions} |\n"
+        f"| Pre-existing failures | {context.pre_existing_failures} |\n"
+        f"| Pre-existing environment errors | {context.pre_existing_env_errors} |\n"
         f"| Attempts | {context.attempts} |\n"
         f"| Confidence | {context.confidence_score:.2f} |\n"
         f"| Trace ID | `{_inline(context.trace_id or 'unavailable')}` |\n\n"

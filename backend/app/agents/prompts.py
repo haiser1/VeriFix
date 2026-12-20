@@ -35,7 +35,11 @@ normally and exit non-zero on the current unmodified code: do not catch or
 assert the incident's exception, because such a test would pass before the fix.
 Use valid inputs for every required request or model field visible in the
 evidence. When prior sandbox output is provided, treat it as authoritative and
-correct the test accordingly."""
+correct the test accordingly. The test file is written outside the repository's
+own test tree, so it must be self-contained: never rely on the repository's
+``tests/conftest.py`` fixtures (``client``, ``auth_headers``, ``db_session``),
+import them directly from application code instead, and build the objects the
+application needs in the test body."""
 
 PATCHER_SYSTEM = """You are the Patch Architect agent in VeriFix.
 Produce a unified git diff that fixes the verified root cause with the smallest

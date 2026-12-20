@@ -43,6 +43,7 @@ class PullRequestAgent:
 
         hypothesis = state.get("root_cause_hypothesis") or {}
         repro_path = state.get("repro_script_path")
+        diff = state.get("suite_diff") or {}
         files_changed = sorted(
             {
                 *(state.get("files_changed") or []),
@@ -66,6 +67,10 @@ class PullRequestAgent:
             confidence_score=float(state.get("confidence_score", 0.0)),
             verification_summary=str(state.get("verification_summary", "")),
             tests_passed=bool(state.get("test_passed", False)),
+            tests_verified=bool(state.get("verification_verified", False)),
+            pre_existing_failures=int(diff.get("pre_existing_failure_count", 0) or 0),
+            pre_existing_env_errors=int(diff.get("pre_existing_env_error_count", 0) or 0),
+            new_regressions=int(diff.get("new_regression_count", 0) or 0),
             trace_id=state.get("trace_id"),
         )
 
