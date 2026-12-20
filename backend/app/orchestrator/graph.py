@@ -80,7 +80,7 @@ def build_graph(
     builder.add_conditional_edges(
         "patch",
         route_after_patch,
-        {"verify": "verify", "patch": "patch", "escalate": "escalate"},
+        {"patch": "patch", "verify": "verify", "escalate": "escalate"},
     )
     builder.add_conditional_edges(
         "verify",
@@ -106,12 +106,12 @@ def route_after_reproduce(state: IncidentState) -> str:
 
 
 def route_after_patch(state: IncidentState) -> str:
-    if state.get("patch_diff"):
-        return "verify"
     if state.get("status") == "escalated":
         return "escalate"
-    # Rejected diff: retry the patcher with the rejection reason as feedback.
-    # The patcher escalates itself once the attempt budget is spent.
+    if state.get("patch_diff"):
+        return "verify"
+    if int(state.get("attempt_count", 0)) >= int(state.get("max_attempts", 3)):
+        return "escalate"
     return "patch"
 
 

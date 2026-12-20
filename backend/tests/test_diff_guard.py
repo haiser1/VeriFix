@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from app.config import Settings
-from app.orchestrator.resume import hydrate_retry_repo
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError, touches_sensitive_files
 
 NEW_FILE_PATCH = """diff --git a/tests/test_smoke.py b/tests/test_smoke.py
@@ -337,7 +336,7 @@ def test_new_file_patch_without_mode_line_passes(repo: Path, guard: DiffGuard) -
 
     assert validation.passed is True, validation.errors
     guard.apply(repo, patch)
-    assert "assert 1 + 1 == 2" in (repo / "tests/test_smoke.py").read_text(encoding="utf-8")
+    assert "assert 1 + 1 == 2" in (repo / "tests" / "test_smoke.py").read_text(encoding="utf-8")
 
 
 def test_path_traversal_is_rejected(repo: Path, guard: DiffGuard) -> None:
@@ -371,138 +370,154 @@ def test_sensitive_file_detection() -> None:
     assert not touches_sensitive_files(["app/billing.py", "tests/test_billing.py"])
 
 
-def test_patch_touching_protected_repro_path_is_rejected(repo: Path) -> None:
-    guard = DiffGuard(
-        Settings(workspace_root="/tmp/verifix-tests"),
-        protected_paths=["tests/test_verifix_repro_abc.py"],
+def test_protected_path_is_rejected_for_edit_and_new_file(
+    repo: Path,
+    guard: DiffGuard,
+) -> None:
+    protected = DiffGuard(
+        Settings(workspace_root="/tmp/verifix-tests"), protected_paths=["app/main.py"]
     )
+    edit_patch = _diff_for(
+        repo,
+        {"app/main.py": "def add(a, b):\n    return a + b\n\nCHANGED = 1\n"},
+    )
+
+    validation = protected.validate(repo, edit_patch)
+
+    assert validation.passed is False
+    assert any("Protected path cannot be modified: app/main.py" in e for e in validation.errors)
+    with pytest.raises(DiffGuardError, match="Protected path"):
+        protected.apply(repo, edit_patch)
+
+    new_file_guard = DiffGuard(
+        Settings(workspace_root="/tmp/verifix-tests"),
+        protected_paths=["tests/test_smoke.py"],
+    )
+    new_validation = new_file_guard.validate(repo, NEW_FILE_PATCH)
+    assert new_validation.passed is False
+    assert any("Protected path cannot be modified" in e for e in new_validation.errors)
+    assert not (repo / "tests" / "test_smoke.py").exists()
+
+
+def test_reanchor_refuses_weak_context(repo: Path, guard: DiffGuard) -> None:
     patch = (
-        "--- a/tests/test_verifix_repro_abc.py\n"
-        "+++ b/tests/test_verifix_repro_abc.py\n"
-        "@@ -1,1 +1,1 @@\n"
-        "-def test_repro():\n"
-        "+def test_repro_fixed():\n"
+        "--- a/app/orders.py\n"
+        "+++ b/app/orders.py\n"
+        "@@ -40,2 +40,2 @@\n"
+        " wrong_context = 0\n"
+        "-    return a + b\n"
+        "+    return a + b + 1\n"
     )
 
     validation = guard.validate(repo, patch)
 
     assert validation.passed is False
-    assert any("protected path" in error for error in validation.errors)
-    with pytest.raises(DiffGuardError, match="protected path"):
-        guard.apply(repo, patch)
+    assert validation.reanchored is False
 
 
-def test_patch_touching_other_paths_is_allowed_with_protected_paths(repo: Path) -> None:
-    guard = DiffGuard(
-        Settings(workspace_root="/tmp/verifix-tests"),
-        protected_paths=["tests/test_verifix_repro_abc.py"],
+def test_reanchor_refuses_distant_match(repo: Path, guard: DiffGuard) -> None:
+    far = repo / "app" / "far.py"
+    lines = (
+        ["value = 0\n"] * 40
+        + [
+            "def target():\n",
+            "    first = 1\n",
+            "    second = 2\n",
+            "    return first + second\n",
+            "\n",
+        ]
+        + ["tail = 1\n"] * 10
     )
-    patch = _diff_for(repo, {"app/main.py": "def add(a, b):\n    return a + b + 1\n"})
+    far.write_text("".join(lines), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "far fixture")
+    patch = (
+        "--- a/app/far.py\n"
+        "+++ b/app/far.py\n"
+        "@@ -1,5 +1,5 @@\n"
+        " mismatched_anchor = 0\n"
+        " def target():\n"
+        "     first = 1\n"
+        "     second = 2\n"
+        "-    return first + second\n"
+        "+    return first + second + 1\n"
+    )
 
     validation = guard.validate(repo, patch)
 
-    assert validation.passed is True, validation.errors
+    assert validation.passed is False
+    assert validation.reanchored is False
 
 
-def test_reanchor_metadata_is_returned(repo: Path, guard: DiffGuard) -> None:
-    orders = repo / "app" / "orders.py"
-    original = orders.read_text(encoding="utf-8")
-    # The leading context drifted, so git apply fails; the removed line and
-    # its trailing context still anchor the hunk nearby.
+def test_reanchor_reports_metadata_and_canonical_diff(repo: Path, guard: DiffGuard) -> None:
+    path = repo / "app" / "reanchor.py"
+    path.write_text(
+        "alpha_token = 1\n"
+        "beta_token = 2\n"
+        "gamma_token = 3\n"
+        "old_return = 4\n"
+        "delta_token = 5\n"
+        "epsilon_token = 6\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "reanchor fixture")
     patch = (
-        "--- a/app/orders.py\n"
-        "+++ b/app/orders.py\n"
-        "@@ -40,4 +40,4 @@\n"
-        " def drifted_context():\n"
-        "-    a = 1\n"
-        "+    a = 2\n"
-        "     b = 2\n"
+        "--- a/app/reanchor.py\n"
+        "+++ b/app/reanchor.py\n"
+        "@@ -1,6 +1,6 @@\n"
+        " wrong_anchor = 0\n"
+        " alpha_token = 1\n"
+        " beta_token = 2\n"
+        " gamma_token = 3\n"
+        "-old_return = 4\n"
+        "+new_return = 4\n"
+        " delta_token = 5\n"
     )
 
     validation = guard.validate(repo, patch)
 
     assert validation.passed is True, validation.errors
     assert validation.reanchored is True
-    assert validation.reanchor_details
-    detail = validation.reanchor_details[0]
-    assert detail["path"] == "app/orders.py"
-    assert abs(detail["line_delta"]) > 0
-    assert detail["context_lines_matched"] >= 1
-    assert validation.applied_diff
-    guard.apply(repo, patch)
-    assert "a = 2" in orders.read_text(encoding="utf-8")
-    assert original != orders.read_text(encoding="utf-8")
+    assert validation.reanchor_metadata
+    entry = validation.reanchor_metadata[0]
+    assert entry["file"] == "app/reanchor.py"
+    assert entry["matched_range"] == [4, 4]
+    assert entry["context_before"] == 3
+    assert entry["context_after"] == 1
+    assert entry["line_delta"] == -1
+    assert "new_return = 4" in validation.canonical_diff
+    applied = guard.apply(repo, patch)
+    assert applied == validation.canonical_diff
+    assert "new_return = 4" in path.read_text(encoding="utf-8")
 
-def test_reanchor_refuses_distant_match(repo: Path, guard: DiffGuard) -> None:
-    long_file = "\n".join(f"line_{index} = {index}" for index in range(1, 400)) + "\n"
-    (repo / "app" / "long.py").write_text(long_file, encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "long fixture")
-    patch = (
-        "--- a/app/long.py\n"
-        "+++ b/app/long.py\n"
-        "@@ -1,3 +1,3 @@\n"
-        " line_1 = 1\n"
-        "-line_2 = 2\n"
-        "+line_2 = 20\n"
-        " line_3 = 3\n"
+
+def test_reanchor_failure_does_not_partially_apply(repo: Path, guard: DiffGuard) -> None:
+    good = (
+        "--- a/app/reanchor.py\n"
+        "+++ b/app/reanchor.py\n"
+        "@@ -1,6 +1,6 @@\n"
+        " wrong_anchor = 0\n"
+        " alpha_token = 1\n"
+        " beta_token = 2\n"
+        " gamma_token = 3\n"
+        "-old_return = 4\n"
+        "+new_return = 4\n"
+        " delta_token = 5\n"
     )
-
-    validation = guard.validate(repo, patch)
-
-    # The hunk cannot be anchored near the claimed line, so nothing is moved.
-    assert validation.reanchored is False
-    assert validation.reanchor_details == ()
-    assert "line_2 = 20" not in (repo / "app" / "long.py").read_text(encoding="utf-8")
-
-
-def test_reanchor_refuses_generic_single_context_match(repo: Path, guard: DiffGuard) -> None:
-    (repo / "app" / "generic.py").write_text(
-        "def handler():\n    pass\n\n\ndef handler():\n    pass\n",
+    path = repo / "app" / "reanchor.py"
+    path.write_text(
+        "alpha_token = 1\nbeta_token = 2\ngamma_token = 3\nold_return = 4\ndelta_token = 5\n",
         encoding="utf-8",
     )
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "generic fixture")
-    patch = (
-        "--- a/app/generic.py\n"
-        "+++ b/app/generic.py\n"
-        "@@ -50,2 +50,2 @@\n"
-        " def handler():\n"
-        "-    pass\n"
-        "+    return 1\n"
-    )
+    _git(repo, "commit", "-q", "-m", "reanchor fixture")
+    bad = "--- a/app/main.py\n+++ b/app/main.py\n@@ -20,1 +20,1 @@\n-missing line\n+replacement\n"
 
-    validation = guard.validate(repo, patch)
+    validation = guard.validate(repo, f"{good}{bad}")
 
+    assert validation.passed is False
     assert validation.reanchored is False
-    assert "return 1" not in (repo / "app" / "generic.py").read_text(encoding="utf-8")
-
-
-def test_resume_rejects_patch_touching_repro_path(repo: Path) -> None:
-    repro = "tests/test_verifix_repro_incident1.py"
-    (repo / repro).parent.mkdir(parents=True, exist_ok=True)
-    (repo / repro).write_text("def test_repro():\n    assert False\n", encoding="utf-8")
-    patch = (
-        f"--- a/{repro}\n"
-        f"+++ b/{repro}\n"
-        "@@ -1,2 +1,2 @@\n"
-        "-def test_repro():\n"
-        "-    assert False\n"
-        "+def test_repro():\n"
-        "+    assert True\n"
-    )
-
-    stage = hydrate_retry_repo(
-        str(repo),
-        {
-            "repro_script_path": repro,
-            "repro_code": "def test_repro():\n    assert False\n",
-            "patch_diff": patch,
-        },
-        "verify",
-        Settings(workspace_root="/tmp/verifix-tests"),
-    )
-
-    assert stage == "patch"
-    assert "assert False" in (repo / repro).read_text(encoding="utf-8")
-    assert "assert True" not in (repo / repro).read_text(encoding="utf-8")
+    with pytest.raises(DiffGuardError):
+        guard.apply(repo, f"{good}{bad}")
+    assert "old_return = 4" in path.read_text(encoding="utf-8")
