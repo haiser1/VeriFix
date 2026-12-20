@@ -45,6 +45,7 @@ class PatcherAgent:
         if attempt > max_attempts:
             return {
                 "attempt_count": attempt - 1,
+                "patch_diff": None,
                 "status": "escalated",
                 "failure_reason": "Maximum patch attempts reached",
                 "trace_events": events,
@@ -53,8 +54,11 @@ class PatcherAgent:
         repo = state.get("repo_path", "")
         if not repo:
             raise AgentError("Patcher requires a hydrated repository path")
-        guard = DiffGuard(services.settings)
         repro_path = state.get("repro_script_path")
+        guard = DiffGuard(
+            services.settings,
+            protected_paths=[str(repro_path)] if repro_path else (),
+        )
         keep_paths = [repro_path] if repro_path else []
         await services.git.reset_tracked(repo, keep_paths=keep_paths)
         runtime_profile = detect_project_runtime(repo, services.config.test_command_override)
@@ -174,6 +178,26 @@ class PatcherAgent:
             max_files=services.settings.diff_max_files,
         )
         if validation_error is not None:
+            exhausted = attempt >= max_attempts
+            reanchor_data = _reanchor_trace_data(app_validation, test_validation)
+            failed_files = sorted(
+                {
+                    *getattr(app_validation, "files_changed", ()),
+                    *getattr(test_validation, "files_changed", ()),
+                }
+            )
+            error_data: dict[str, Any] = {
+                "reason": (
+                    "protected_path"
+                    if "Protected path cannot be modified" in validation_error
+                    else "validation"
+                ),
+                "errors": validation_error.split("; "),
+                "failed_files": failed_files,
+                "diff": plan.diff[:4000],
+                "test_diff": effective_test_diff[:4000],
+                **reanchor_data,
+            }
             events.append(
                 await services.emit(
                     state,
@@ -181,11 +205,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch rejected by DiffGuard: {validation_error}",
                     attempt=attempt,
-                    data={
-                        "errors": validation_error.split("; "),
-                        "diff": plan.diff[:4000],
-                        "test_diff": effective_test_diff[:4000],
-                    },
+                    data=error_data,
                 )
             )
             rejected = (
@@ -193,7 +213,7 @@ class PatcherAgent:
                 if test_validation is not None and not test_validation.passed
                 else ""
             )
-            return {
+            rejected_update: dict[str, Any] = {
                 **baseline_update,
                 "attempt_count": attempt,
                 "patch_diff": None,
@@ -205,15 +225,23 @@ class PatcherAgent:
                 "files_changed": [],
                 "last_stderr": validation_error,
                 "test_passed": False,
-                "status": "patching",
+                "status": "escalated" if exhausted else "patching",
                 "trace_events": events,
             }
+            if exhausted:
+                rejected_update["failure_reason"] = (
+                    f"Maximum patch attempts reached: {validation_error}"
+                )
+            return rejected_update
 
         try:
-            guard.apply(repo, plan.diff)
-            if effective_test_diff:
-                guard.apply(repo, effective_test_diff)
+            canonical_app_diff = guard.apply(repo, plan.diff)
+            canonical_test_diff = (
+                guard.apply(repo, effective_test_diff) if effective_test_diff else ""
+            )
         except DiffGuardError as exc:
+            exhausted = attempt >= max_attempts
+            reanchor_data = _reanchor_trace_data(app_validation, test_validation)
             events.append(
                 await services.emit(
                     state,
@@ -221,9 +249,14 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch could not be applied: {exc}",
                     attempt=attempt,
+                    data={
+                        "reason": "apply_failed",
+                        "errors": [str(exc)],
+                        **reanchor_data,
+                    },
                 )
             )
-            return {
+            failed_update: dict[str, Any] = {
                 **baseline_update,
                 "attempt_count": attempt,
                 "patch_diff": None,
@@ -233,14 +266,18 @@ class PatcherAgent:
                 "files_changed": [],
                 "last_stderr": str(exc),
                 "test_passed": False,
-                "status": "patching",
+                "status": "escalated" if exhausted else "patching",
                 "trace_events": events,
             }
+            if exhausted:
+                failed_update["failure_reason"] = f"Maximum patch attempts reached: {exc}"
+            return failed_update
 
         files_changed = _combined_files(app_validation, test_validation)
-        combined_diff = plan.diff
-        if effective_test_diff:
-            combined_diff = f"{combined_diff.rstrip()}\n{effective_test_diff}\n"
+        combined_diff = canonical_app_diff.rstrip() + "\n"
+        if canonical_test_diff:
+            combined_diff = f"{combined_diff}{canonical_test_diff.rstrip()}\n"
+        reanchor_data = _reanchor_trace_data(app_validation, test_validation)
         test_files = list(test_validation.files_changed) if test_validation is not None else []
         test_note = ""
         if test_files:
@@ -259,8 +296,10 @@ class PatcherAgent:
                     "test_files": test_files,
                     "test_diff_preserved": bool(effective_test_diff),
                     "patch_diff": combined_diff,
+                    "canonical_diff": combined_diff,
                     "patch_summary": plan.summary,
                     "confidence": plan.confidence,
+                    **reanchor_data,
                 },
             )
         )
@@ -386,6 +425,25 @@ def _validation_error(
     if len(combined) > max_files:
         errors.append(f"Patch changes {len(combined)} files; limit is {max_files}")
     return "; ".join(errors) if errors else None
+
+
+def _reanchor_trace_data(
+    app_validation: Any,
+    test_validation: Any,
+) -> dict[str, Any]:
+    metadata: list[dict[str, Any]] = []
+    reanchored = False
+    for scope, validation in (("app", app_validation), ("test", test_validation)):
+        if validation is None:
+            continue
+        if getattr(validation, "reanchored", False):
+            reanchored = True
+        for entry in getattr(validation, "reanchor_metadata", ()):
+            metadata.append({"scope": scope, **entry})
+    return {
+        "reanchored": reanchored,
+        "reanchor_metadata": metadata,
+    }
 
 
 def _diff_touches_path(patch_diff: str, path: str) -> bool:

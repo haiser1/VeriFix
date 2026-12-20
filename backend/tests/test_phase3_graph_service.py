@@ -21,10 +21,12 @@ from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.graph import (
     AgentNodes,
     build_graph,
+    route_after_patch,
     route_after_reproduce,
     route_after_triage,
     route_after_verify,
 )
+from app.orchestrator.resume import hydrate_retry_repo
 from app.orchestrator.service import RemediationService
 from app.orchestrator.state import IncidentState, make_event
 from app.tools.git_ops import RepositoryInfo
@@ -178,9 +180,153 @@ def test_graph_routes() -> None:
     assert route_after_triage({}) == "escalate"
     assert route_after_reproduce({"repro_verified": True}) == "patch"
     assert route_after_reproduce({}) == "escalate"
+    assert route_after_patch({"patch_diff": "diff"}) == "verify"
+    assert route_after_patch({"patch_diff": "diff", "status": "escalated"}) == "escalate"
+    assert route_after_patch({"patch_diff": None, "attempt_count": 1, "max_attempts": 3}) == "patch"
+    assert route_after_patch({"patch_diff": None, "attempt_count": 3, "max_attempts": 3}) == (
+        "escalate"
+    )
     assert route_after_verify({"test_passed": True}) == "open_pr"
     assert route_after_verify({"test_passed": False, "status": "escalated"}) == "escalate"
     assert route_after_verify({"test_passed": False, "status": "patching"}) == "patch"
+
+
+@pytest.mark.asyncio
+async def test_graph_retries_rejected_patch_then_verifies() -> None:
+    calls: list[str] = []
+
+    async def unused(state: IncidentState) -> dict[str, Any]:
+        calls.append("unused")
+        return {}
+
+    async def patch(state: IncidentState) -> dict[str, Any]:
+        attempt = int(state.get("attempt_count", 0)) + 1
+        calls.append(f"patch-{attempt}")
+        if attempt == 1:
+            return {
+                "attempt_count": attempt,
+                "patch_diff": None,
+                "status": "patching",
+                "last_stderr": "rejected by DiffGuard",
+            }
+        return {
+            "attempt_count": attempt,
+            "patch_diff": "diff-2",
+            "status": "patching",
+            "last_stderr": "",
+        }
+
+    async def verify(state: IncidentState) -> dict[str, Any]:
+        calls.append("verify")
+        return {"test_passed": True, "status": "verifying", "confidence_score": 1.0}
+
+    async def open_pr(state: IncidentState) -> dict[str, Any]:
+        calls.append("open_pr")
+        return {"status": "awaiting_approval", "pr_url": "https://example.test/pr/2"}
+
+    graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        nodes=AgentNodes(
+            triage=unused,
+            reproduce=unused,
+            patch=patch,
+            verify=verify,
+            open_pr=open_pr,
+            escalate=unused,
+        ),
+    )
+    final = await graph.ainvoke(
+        {
+            "incident_id": "incident-1",
+            "resume_from": "patch",
+            "max_attempts": 3,
+            "trace_events": [],
+        },
+        config={"configurable": {"thread_id": "incident-patch-retry"}},
+    )
+
+    assert calls == ["patch-1", "patch-2", "verify", "open_pr"]
+    assert final["attempt_count"] == 2
+    assert final["status"] == "awaiting_approval"
+
+
+@pytest.mark.asyncio
+async def test_graph_stops_after_patch_attempts_without_verify() -> None:
+    calls: list[str] = []
+
+    async def unused(state: IncidentState) -> dict[str, Any]:
+        calls.append("unused")
+        return {}
+
+    async def patch(state: IncidentState) -> dict[str, Any]:
+        attempt = int(state.get("attempt_count", 0)) + 1
+        calls.append(f"patch-{attempt}")
+        return {
+            "attempt_count": attempt,
+            "patch_diff": None,
+            "status": "patching",
+            "last_stderr": "patch never validated",
+        }
+
+    async def verify(state: IncidentState) -> dict[str, Any]:
+        calls.append("verify")
+        return {"test_passed": True}
+
+    async def escalate(state: IncidentState) -> dict[str, Any]:
+        calls.append("escalate")
+        return {
+            "status": "escalated",
+            "failure_reason": state.get("last_stderr") or "",
+        }
+
+    graph = build_graph(
+        cast(AgentServices, None),
+        checkpointer=InMemorySaver(serde=incident_state_serde()),
+        nodes=AgentNodes(
+            triage=unused,
+            reproduce=unused,
+            patch=patch,
+            verify=verify,
+            open_pr=unused,
+            escalate=escalate,
+        ),
+    )
+    final = await graph.ainvoke(
+        {
+            "incident_id": "incident-1",
+            "resume_from": "patch",
+            "max_attempts": 2,
+            "trace_events": [],
+        },
+        config={"configurable": {"thread_id": "incident-patch-exhausted"}},
+    )
+
+    assert calls == ["patch-1", "patch-2", "escalate"]
+    assert "verify" not in calls
+    assert final["status"] == "escalated"
+    assert final["failure_reason"] == "patch never validated"
+
+
+def test_resume_rejects_patch_touching_repro_script(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    repro_path = "tests/test_orders.py"
+    repro_code = (repo / repro_path).read_text(encoding="utf-8")
+    patch = diff_for(repo, {repro_path: repro_code + "\n# tampered\n"})
+
+    stage = hydrate_retry_repo(
+        str(repo),
+        {
+            "repro_script_path": repro_path,
+            "repro_code": repro_code,
+            "patch_diff": patch,
+        },
+        "verify",
+        phase3_settings(tmp_path),
+    )
+
+    assert stage == "patch"
+    assert (repo / repro_path).read_text(encoding="utf-8") == repro_code
 
 
 @pytest.mark.asyncio
@@ -469,9 +615,7 @@ async def test_prepare_retry_full_creates_new_run(
     assert run_id != "run-full"
     async with session_factory() as session:
         incident = await session.get(Incident, "incident-full")
-        runs = list(
-            (await session.execute(select(RemediationRun))).scalars()
-        )
+        runs = list((await session.execute(select(RemediationRun))).scalars())
     assert incident is not None
     assert incident.status == "queued"
     assert incident.failure_reason == ""

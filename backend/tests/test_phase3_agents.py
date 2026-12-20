@@ -23,6 +23,7 @@ from tests.helpers_phase3 import (
     RecordingPublisher,
     diff_for,
     fake_config,
+    git,
     make_repo,
     phase3_settings,
     sandbox_result,
@@ -697,6 +698,103 @@ async def test_patcher_ignores_test_diff_for_untracked_repro(tmp_path: Path) -> 
         encoding="utf-8"
     )
     assert not any(event.event_type == "error" for event in update["trace_events"])
+
+
+@pytest.mark.asyncio
+async def test_patcher_rejects_protected_repro_path_until_escalation(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    repro_path = "tests/test_repro.py"
+    repro = repo / repro_path
+    repro.write_text("def test_repro():\n    assert True\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "add repro")
+    repro_patch = diff_for(repo, {repro_path: "def test_repro():\n    assert False\n"})
+    llm = FakeLLM(
+        [
+            PatchPlan(diff=repro_patch, summary="edit repro", confidence=0.9),
+            PatchPlan(diff=repro_patch, summary="edit repro again", confidence=0.9),
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "repro_script_path": repro_path,
+        "repro_code": repro.read_text(encoding="utf-8"),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 2,
+        "baseline_captured": True,
+    }
+
+    first = await agent(state)
+
+    assert first["status"] == "patching"
+    assert first["patch_diff"] is None
+    assert "Protected path cannot be modified: tests/test_repro.py" in str(first["last_stderr"])
+    error = next(event for event in first["trace_events"] if event.event_type == "error")
+    assert error.data["reason"] == "protected_path"
+    assert error.data["failed_files"] == [repro_path]
+    assert repro.read_text(encoding="utf-8") == "def test_repro():\n    assert True\n"
+
+    second = await agent(cast(IncidentState, {**state, **first, "attempt_count": 1}))
+
+    assert second["status"] == "escalated"
+    assert "Maximum patch attempts reached" in str(second["failure_reason"])
+    assert "Protected path cannot be modified" in str(second["failure_reason"])
+    assert repro.read_text(encoding="utf-8") == "def test_repro():\n    assert True\n"
+
+
+@pytest.mark.asyncio
+async def test_patcher_records_reanchored_trace_metadata(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    orders = repo / "app" / "orders.py"
+    orders.write_text(
+        "def create_order(promo):\n"
+        "    if not promo:\n"
+        '        return {"promo_code": ""}\n'
+        '    code = promo["code"]\n'
+        '    return {"promo_code": code}\n',
+        encoding="utf-8",
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "expand orders fixture")
+    stale_patch = (
+        "--- a/app/orders.py\n"
+        "+++ b/app/orders.py\n"
+        "@@ -1,6 +1,6 @@\n"
+        " wrong_anchor = 0\n"
+        " def create_order(promo):\n"
+        "     if not promo:\n"
+        '         return {"promo_code": ""}\n'
+        '-    code = promo["code"]\n'
+        '+    code = promo.get("code", "")\n'
+        '     return {"promo_code": code}\n'
+    )
+    llm = FakeLLM([PatchPlan(diff=stale_patch, summary="safe promo", confidence=0.9)])
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["status"] == "patching"
+    assert "promo.get" in (repo / "app" / "orders.py").read_text(encoding="utf-8")
+    result_event = next(
+        event for event in update["trace_events"] if event.event_type == "tool_result"
+    )
+    data = result_event.data
+    assert data["reanchored"] is True
+    assert data["canonical_diff"] == update["patch_diff"]
+    assert data["reanchor_metadata"][0]["scope"] == "app"
+    assert data["reanchor_metadata"][0]["matched_range"] == [4, 4]
+    assert data["reanchor_metadata"][0]["line_delta"] == -1
 
 
 @pytest.mark.asyncio
