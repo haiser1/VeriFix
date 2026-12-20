@@ -64,8 +64,10 @@ Phase 3 (cyclic LangGraph engine):
   injects the language, framework, test runner, and verification command into
   every agent prompt. Reproduction tests use ecosystem-specific paths and
   commands; per-project `test_command_override` remains authoritative.
-- `PullRequestAgent` commits the verified patch plus reproduction test and opens
-  the audited GitHub PR; `EscalationAgent` terminates unsafe/unreproducible runs.
+- `PullRequestAgent` commits the verified patch and opens the audited GitHub PR;
+  `EscalationAgent` terminates unsafe/unreproducible runs. The generated
+  reproduction test lives in `.verifix/repro/` and is excluded from every
+  commit, diff, and PR: it is a VeriFix artifact, not a repository test.
 - Bounded tools: OTLP/Sentry-compatible span/log enrichment, repository-confined
   code slices, `git blame`, symbol search, and stack-frame evidence.
 - Every node transition, tool call, retry, sandbox result, and error emits a
@@ -90,6 +92,12 @@ Phase 3 (cyclic LangGraph engine):
 - Confidence is documented as a deterministic heuristic policy, not a calibrated
   probability. Components are emitted in trace events and the PR body states
   that human approval remains authoritative.
+- Verification is a baseline differential: the unpatched suite is captured as a
+  JUnit report, the patched suite is captured the same way, and the two are
+  compared. Pre-existing failures and environment errors are reported as such
+  instead of being counted as regressions, and a patch is blocked only by
+  regressions it actually introduced. When a report cannot be produced, the
+  verdict stays explicitly unverified rather than green.
 
 Phase 4 (live trace UI and human approval):
 

@@ -18,7 +18,11 @@ from app.agents.prompts import (
 )
 from app.agents.triage import code_evidence_for_state
 from app.orchestrator.state import IncidentState, TraceEvent
-from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
+from app.sandbox.project_detector import (
+    REPRO_ISOLATION_DIR,
+    ProjectRuntimeProfile,
+    detect_project_runtime,
+)
 from app.sandbox.runner import SandboxResult
 
 _ALLOWED_TEST_EXTENSIONS = frozenset(
@@ -149,6 +153,7 @@ class ReproducerAgent:
         target = repo / test_path
         target.parent.mkdir(parents=True, exist_ok=True)
         command = profile.repro_command(test_path)
+        repro_isolated = test_path.startswith(f"{REPRO_ISOLATION_DIR}/")
         expected_failure = plan.expected_failure or str(
             hypothesis.get("expected_failure_signature", "")
         )
@@ -202,7 +207,7 @@ class ReproducerAgent:
                         node="reproducer",
                         event_type="tool_call",
                         message=f"Generated reproduction test at {test_path}",
-                        data={"test_path": test_path},
+                        data={"test_path": test_path, "repro_isolated": repro_isolated},
                     )
                 )
             result = await services.sandbox.run(
@@ -236,6 +241,7 @@ class ReproducerAgent:
                     data={
                         "exit_code": result.exit_code,
                         "timed_out": result.timed_out,
+                        "repro_isolated": repro_isolated,
                         "stderr": result.stderr[:2000],
                     },
                 )
@@ -257,6 +263,7 @@ class ReproducerAgent:
             return {
                 "repro_verified": False,
                 "repro_script_path": test_path,
+                "repro_isolated": repro_isolated,
                 "repro_code": plan.test_code,
                 "repro_expected_failure": expected_failure,
                 "repro_stdout": result.stdout[: self._services.settings.agent_max_tool_chars],
@@ -278,6 +285,7 @@ class ReproducerAgent:
         return {
             "repro_verified": True,
             "repro_script_path": test_path,
+            "repro_isolated": repro_isolated,
             "repro_code": plan.test_code,
             "repro_expected_failure": expected_failure,
             "repro_stdout": result.stdout[: self._services.settings.agent_max_tool_chars],
@@ -302,10 +310,12 @@ def _safe_test_path(
 ) -> str | None:
     """Resolve a deterministic, incident-scoped path for the repro test.
 
-    The filename is derived from the incident id so a rerun reuses the same
-    path instead of leaving stale ``test_repro_2.py`` files behind. A
-    pre-existing repo file is never overwritten: an existing incident-scoped
-    path gets a numeric suffix.
+    Pytest reproductions are written to ``.verifix/repro/`` so the repo's own
+    ``tests/conftest.py`` never gates them (the repro command pins
+    ``--confcutdir``). The filename is derived from the incident id so a rerun
+    reuses the same path instead of leaving stale ``test_repro_2.py`` files
+    behind. A pre-existing file is never overwritten: an existing
+    incident-scoped path gets a numeric suffix.
     """
     path = PurePosixPath(value.replace("\\", "/"))
     if path.is_absolute() or ".." in path.parts or not path.parts:
@@ -314,30 +324,35 @@ def _safe_test_path(
         return None
     if any(part in _EXCLUDED_TEST_DIRS for part in path.parts):
         return None
-    if path.parts[0] not in _ALLOWED_TEST_DIRS:
-        allowed_root = profile.preferred_test_dir.strip("/")
-        if allowed_root not in {"", "."}:
-            prefix = allowed_root.split("/")[0]
-            if path.parts[0] != prefix:
-                return None
+    isolated = path.suffix.lower() == ".py"
+    if isolated:
+        scoped = PurePosixPath(REPRO_ISOLATION_DIR, _incident_scoped_test_name(path, incident_id))
+    else:
+        if path.parts[0] not in _ALLOWED_TEST_DIRS:
+            allowed_root = profile.preferred_test_dir.strip("/")
+            if allowed_root not in {"", "."}:
+                prefix = allowed_root.split("/")[0]
+                if path.parts[0] != prefix:
+                    return None
+        scoped = path.with_name(_incident_scoped_test_name(path, incident_id))
     root = repo.resolve()
-    scoped = path.with_name(_incident_scoped_test_name(path, incident_id))
     if scoped != path:
         # The incident-scoped name belongs to this incident, so a rerun reuses
         # (and rewrites) the same file instead of leaving ``_2``, ``_3`` copies
-        # of it behind. A pre-existing repo file is never touched: the scoped
-        # name is derived from the incident id.
-        candidate = scoped
-        target = root / candidate
+        # behind. A repo file is never touched: the name is derived from the
+        # incident id (and, for Python, from the isolation directory).
+        target = root / scoped
         try:
             resolved = target.resolve()
         except OSError:
             return None
-        if not resolved.is_relative_to(root):
+        if not resolved.is_relative_to(root) or target.is_symlink():
             return None
-        if target.is_symlink():
-            return None
-        return candidate.as_posix()
+        return scoped.as_posix()
+    return _first_free_path(root, scoped)
+
+
+def _first_free_path(root: Path, scoped: PurePosixPath) -> str | None:
     for attempt in range(1, 100):
         candidate = (
             scoped

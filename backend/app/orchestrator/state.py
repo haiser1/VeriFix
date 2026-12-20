@@ -68,6 +68,7 @@ class IncidentState(TypedDict, total=False):
     suspected_files: list[str]
     root_cause_hypothesis: dict[str, Any]
     repro_script_path: str | None
+    repro_isolated: bool
     repro_code: str | None
     repro_expected_failure: str
     repro_verified: bool
@@ -84,6 +85,10 @@ class IncidentState(TypedDict, total=False):
     baseline_output_hash: str
     baseline_stdout: str
     baseline_stderr: str
+    baseline_suite: dict[str, Any]
+    baseline_key: str
+    suite_diff: dict[str, Any]
+    verification_verified: bool
     test_passed: bool
     confidence_score: float
     confidence_components: dict[str, float]

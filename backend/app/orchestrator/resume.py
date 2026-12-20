@@ -113,11 +113,23 @@ def retry_state(
             }
         )
 
+    if stage == "verify":
+        state.update(
+            {
+                "test_passed": False,
+                "verification_verified": False,
+                "suite_diff": {},
+                "confidence_score": 0.0,
+                "confidence_components": {},
+            }
+        )
+
     if stage == "reproduce":
         state.update(
             {
                 "repro_verified": False,
                 "repro_script_path": None,
+                "repro_isolated": False,
                 "repro_code": None,
                 "repro_expected_failure": "",
                 "repro_stdout": "",
@@ -136,9 +148,6 @@ def retry_state(
                 "confidence_components": {},
             }
         )
-
-    if stage == "verify":
-        state.update({"test_passed": False, "confidence_score": 0.0, "confidence_components": {}})
 
     if stage == "open_pr":
         state.update({"test_passed": True, "status": "verifying"})

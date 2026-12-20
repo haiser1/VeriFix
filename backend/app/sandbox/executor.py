@@ -39,6 +39,7 @@ class ConfiguredSandboxRunner:
         timeout_seconds: int | None = None,
         labels: Mapping[str, str] | None = None,
         include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
     ) -> SandboxResult:
         image_tag = await self._resolve_image(workspace)
 
@@ -64,6 +65,7 @@ class ConfiguredSandboxRunner:
                 pids_limit=self._settings.sandbox_pids_limit,
                 max_output_chars=self._settings.sandbox_max_output_chars,
                 max_timeout_seconds=self._settings.sandbox_timeout_seconds,
+                artifact_paths=artifact_paths,
             )
         except ImageNotFound:
             image_tag = await self._resolve_image(workspace, force_rebuild=True)
@@ -78,6 +80,7 @@ class ConfiguredSandboxRunner:
                 pids_limit=self._settings.sandbox_pids_limit,
                 max_output_chars=self._settings.sandbox_max_output_chars,
                 max_timeout_seconds=self._settings.sandbox_timeout_seconds,
+                artifact_paths=artifact_paths,
             )
 
     async def _resolve_image(self, workspace: str, force_rebuild: bool = False) -> str:

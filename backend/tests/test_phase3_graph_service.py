@@ -567,10 +567,11 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
             sandbox_result(
                 1,
                 stdout=(
-                    "FAILED tests/test_verifix_repro_incidentsvc.py::test_repro "
+                    "FAILED .verifix/repro/test_verifix_repro_incidentsvc.py::test_repro "
                     "- AssertionError"
                 ),
             ),
+            sandbox_result(0),
             sandbox_result(0, stdout="5 passed"),
         ]
     )
@@ -644,9 +645,9 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
     assert result.confidence_score == 0.95
     assert result.pr_url == "https://github.com/acme/widgets/pull/12"
     assert len(llm.calls) == 4
-    assert len(sandbox.calls) == 4
+    assert len(sandbox.calls) == 5
     assert (repo / "app" / "orders.py").read_text(encoding="utf-8") == fixed_source
-    assert (repo / "tests" / "test_verifix_repro_incidentsvc.py").exists()
+    assert (repo / ".verifix" / "repro" / "test_verifix_repro_incidentsvc.py").exists()
     assert _FakePRClient.contexts[0].exception_type == "TypeError"
 
     async with session_factory() as session:
@@ -815,10 +816,11 @@ async def test_stop_pauses_run_and_resume_reuses_same_run(
             sandbox_result(
                 1,
                 stdout=(
-                    "FAILED tests/test_verifix_repro_incidentstop.py::test_repro "
+                    "FAILED .verifix/repro/test_verifix_repro_incidentstop.py::test_repro "
                     "- AssertionError"
                 ),
             ),
+            sandbox_result(0),
             sandbox_result(0, stdout="5 passed"),
         ]
     )
@@ -920,7 +922,7 @@ async def test_stop_pauses_run_and_resume_reuses_same_run(
         "PatchPlan",
         "PatchPlan",
     ]
-    assert len(sandbox.calls) == 4
+    assert len(sandbox.calls) == 5
     async with session_factory() as session:
         runs = list((await session.execute(select(RemediationRun))).scalars())
     assert len(runs) == 1

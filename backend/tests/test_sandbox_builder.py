@@ -828,6 +828,7 @@ async def test_configured_sandbox_runner_builds_and_executes_profile(
         "pids_limit": 128,
         "max_output_chars": 4321,
         "max_timeout_seconds": 30,
+        "artifact_paths": (),
     }
 
 

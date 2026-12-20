@@ -245,6 +245,28 @@ def test_build_pr_body_contains_audit_context() -> None:
     assert "Human review is required" in body
 
 
+def test_build_pr_body_reports_pre_existing_failures_honestly() -> None:
+    context = IncidentPRContext(
+        **{
+            **_context().__dict__,
+            "tests_passed": True,
+            "tests_verified": False,
+            "pre_existing_failures": 2,
+            "pre_existing_env_errors": 21,
+            "new_regressions": 0,
+            "verification_summary": "21 pre-existing environment errors remain unchanged.",
+        }
+    )
+
+    body = build_pr_body(context)
+
+    assert "| Tests passed | yes |" in body
+    assert "| Suite verified | no |" in body
+    assert "| New regressions | 0 |" in body
+    assert "| Pre-existing failures | 2 |" in body
+    assert "| Pre-existing environment errors | 21 |" in body
+
+
 @pytest.mark.asyncio
 async def test_create_incident_pr_uses_draft_policy() -> None:
     payloads: list[dict[str, Any]] = []

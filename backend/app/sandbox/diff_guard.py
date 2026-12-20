@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.config import Settings
+from app.sandbox.project_detector import ARTIFACT_DIR as ARTIFACT_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -161,11 +162,11 @@ class DiffGuard:
         return _reanchor_patch(repo, prepared)
 
     def _protected_path_violation(self, patch_diff: str) -> str | None:
-        if not self._protected_paths:
-            return None
         for path in sorted(_patch_target_paths(patch_diff)):
             if path in self._protected_paths:
                 return f"Protected path cannot be modified: {path}"
+            if PurePosixPath(path).parts[0] == ARTIFACT_DIR_NAME:
+                return f"Sandbox artifacts cannot be modified: {path}"
         return None
 
     def _validate(self, repo: Path, patch_diff: str) -> DiffValidation:
@@ -848,4 +849,6 @@ def _path_errors(files_changed: tuple[str, ...]) -> list[str]:
             continue
         if path.parts[0] == ".git" or ".git" in path.parts:
             errors.append(f"Git metadata cannot be modified: {filename}")
+        elif path.parts[0] == ARTIFACT_DIR_NAME:
+            errors.append(f"Sandbox artifacts cannot be modified: {filename}")
     return errors

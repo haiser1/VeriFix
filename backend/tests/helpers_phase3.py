@@ -67,6 +67,7 @@ class FakeSandbox:
         timeout_seconds: int | None = None,
         labels: dict[str, str] | None = None,
         include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
     ) -> SandboxResult:
         self.calls.append(
             {
@@ -75,6 +76,7 @@ class FakeSandbox:
                 "timeout_seconds": timeout_seconds,
                 "labels": dict(labels or {}),
                 "include_node_modules": include_node_modules,
+                "artifact_paths": list(artifact_paths),
             }
         )
         if not self._responses:
@@ -88,6 +90,7 @@ def sandbox_result(
     stderr: str = "",
     *,
     timed_out: bool = False,
+    artifacts: dict[str, str] | None = None,
 ) -> SandboxResult:
     return SandboxResult(
         exit_code=exit_code,
@@ -96,6 +99,7 @@ def sandbox_result(
         timed_out=timed_out,
         duration_seconds=0.1,
         container_id="fake-container",
+        artifacts=dict(artifacts or {}),
     )
 
 

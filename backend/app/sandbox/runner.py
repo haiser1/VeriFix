@@ -18,12 +18,13 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import posixpath
 import tarfile
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,9 @@ class SandboxResult:
     timed_out: bool
     duration_seconds: float
     container_id: str
+    # Text files requested with ``artifact_paths``, keyed by their sandbox path.
+    # A missing or truncated report is simply absent here.
+    artifacts: dict[str, str] = field(default_factory=dict)
 
 
 def _sandbox_ownership(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -112,6 +116,30 @@ def _workspace_archive(workspace: Path, *, include_node_modules: bool = False) -
     return buffer
 
 
+def _read_artifacts(
+    container: Any,
+    paths: Sequence[str],
+    max_chars: int,
+) -> dict[str, str]:
+    """Copy requested text files out of a finished container, best effort."""
+    found: dict[str, str] = {}
+    for path in paths:
+        try:
+            stream, _ = container.get_archive(posixpath.join(_SANDBOX_WORKDIR, path))
+            raw = b"".join(chunk for chunk in stream)
+        except Exception:  # noqa: BLE001 - a missing report must never fail a run
+            continue
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r") as archive:
+            for member in archive.getmembers():
+                if not member.isfile():
+                    continue
+                handle = archive.extractfile(member)
+                if handle is not None:
+                    found[path] = handle.read().decode("utf-8", errors="replace")[:max_chars]
+                break
+    return found
+
+
 class SandboxRunner:
     def __init__(
         self,
@@ -139,6 +167,7 @@ class SandboxRunner:
         timeout_seconds: int | None = None,
         labels: Mapping[str, str] | None = None,
         include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
     ) -> SandboxResult:
         workspace_path = Path(workspace).resolve()
         if not workspace_path.is_dir():
@@ -220,6 +249,9 @@ class SandboxRunner:
                 timed_out=timed_out,
                 duration_seconds=round(time.monotonic() - started_at, 3),
                 container_id=str(container.id),
+                artifacts=_read_artifacts(
+                    container, artifact_paths, self._settings.sandbox_max_output_chars
+                ),
             )
         finally:
             if container is not None:
@@ -246,6 +278,7 @@ async def run_in_sandbox(
     pids_limit: int = 256,
     max_output_chars: int = 200_000,
     max_timeout_seconds: int | None = None,
+    artifact_paths: Sequence[str] = (),
 ) -> SandboxResult:
     """Run one command in an ephemeral, offline, non-root container per call."""
     return await asyncio.to_thread(
@@ -261,6 +294,7 @@ async def run_in_sandbox(
         pids_limit,
         max_output_chars,
         max_timeout_seconds,
+        tuple(artifact_paths),
     )
 
 
@@ -276,6 +310,7 @@ def _run_in_sandbox_sync(
     pids_limit: int,
     max_output_chars: int,
     max_timeout_seconds: int | None,
+    artifact_paths: tuple[str, ...] = (),
 ) -> SandboxResult:
     workspace_path = Path(workspace_dir).resolve()
     if not workspace_path.is_dir():
@@ -350,6 +385,7 @@ def _run_in_sandbox_sync(
             timed_out=timed_out,
             duration_seconds=round(time.monotonic() - started_at, 3),
             container_id=str(container.id),
+            artifacts=_read_artifacts(container, artifact_paths, max_output_chars),
         )
     finally:
         if container is not None:

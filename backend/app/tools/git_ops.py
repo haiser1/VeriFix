@@ -24,8 +24,13 @@ from app.config import Settings
 from app.core.config_resolver import ResolvedProjectConfig
 from app.core.repo import RepoUrlError, repo_clone_url
 from app.ingestion.scrubber import scrub_text
+from app.sandbox.project_detector import ARTIFACT_DIR as ARTIFACT_DIR_NAME
 
 _BRANCH_PREFIX = "fix/sre-copilot-"
+# Sandbox artifacts (isolated reproduction test, JUnit reports) live here. The
+# per-run clone under ``workspace_root`` is ephemeral and never pushed, and this
+# directory is excluded from every commit and diff, so no cleanup is required.
+_ARTIFACT_DIR = f"{ARTIFACT_DIR_NAME}/"
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]{0,199}$")
 _SAFE_INCIDENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_BRANCH = re.compile(r"^(?:fix/sre-copilot-|fix/verifix-)[A-Za-z0-9._-]{1,80}$")
@@ -246,7 +251,9 @@ class GitOps:
         repo = self._workspace_repo(repo_dir)
         if not message.strip() or len(message) > 2000:
             raise GitError("Commit message is empty or too long")
-        await self._git(["-C", str(repo), "add", "-A"])
+        # `.verifix/` holds sandbox artifacts (the isolated reproduction test
+        # and JUnit reports); it must never reach a commit or a PR.
+        await self._git(["-C", str(repo), "add", "-A", "--", ".", f":(exclude){_ARTIFACT_DIR}"])
         await self._git(
             [
                 "-C",
@@ -265,7 +272,9 @@ class GitOps:
 
     async def diff(self, repo_dir: str | Path) -> str:
         repo = self._workspace_repo(repo_dir)
-        return await self._git(["-C", str(repo), "diff", "--no-ext-diff", "--", "."])
+        return await self._git(
+            ["-C", str(repo), "diff", "--no-ext-diff", "--", ".", f":(exclude){_ARTIFACT_DIR}"]
+        )
 
     async def reset_tracked(
         self,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shlex
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
@@ -30,6 +30,7 @@ class SandboxProtocol(Protocol):
         timeout_seconds: int | None = None,
         labels: dict[str, str] | None = None,
         include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
     ) -> SandboxResult: ...
 
 

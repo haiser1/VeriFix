@@ -153,9 +153,9 @@ async def test_reproducer_writes_failing_test_and_verifies_it(
 
     assert update["repro_verified"] is True
     assert update["status"] == "reproducing"
-    assert update["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
+    assert update["repro_script_path"] == ".verifix/repro/test_verifix_repro_incident1.py"
     assert (
-        (repo / "tests" / "test_verifix_repro_incident1.py")
+        (repo / ".verifix" / "repro" / "test_verifix_repro_incident1.py")
         .read_text(encoding="utf-8")
         .startswith("from app.orders")
     )
@@ -197,10 +197,12 @@ async def test_reproducer_avoids_overwriting_existing_test_path(tmp_path: Path) 
     update = await agent(state)
 
     assert update["repro_verified"] is True
-    assert update["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
+    assert update["repro_script_path"] == ".verifix/repro/test_verifix_repro_incident1.py"
     assert existing.read_text(encoding="utf-8") == "# existing regression test\n"
-    assert (repo / "tests" / "test_verifix_repro_incident1.py").exists()
-    assert sandbox.calls[0]["command"][-1].endswith("tests/test_verifix_repro_incident1.py")
+    assert (repo / ".verifix" / "repro" / "test_verifix_repro_incident1.py").exists()
+    assert sandbox.calls[0]["command"][-1].endswith(
+        ".verifix/repro/test_verifix_repro_incident1.py"
+    )
 
 
 @pytest.mark.asyncio
@@ -232,10 +234,10 @@ async def test_reproducer_reuses_the_incident_scoped_path_on_rerun(tmp_path: Pat
     first = await agent(state)
     second = await agent(cast(IncidentState, {**state, **first}))
 
-    assert first["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
+    assert first["repro_script_path"] == ".verifix/repro/test_verifix_repro_incident1.py"
     # A rerun reuses the same path instead of leaving a ``_2`` file behind.
-    assert second["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
-    assert not (repo / "tests" / "test_verifix_repro_incident1_2.py").exists()
+    assert second["repro_script_path"] == ".verifix/repro/test_verifix_repro_incident1.py"
+    assert not (repo / ".verifix" / "repro" / "test_verifix_repro_incident1_2.py").exists()
 
 
 @pytest.mark.asyncio
@@ -290,7 +292,9 @@ async def test_reproducer_repairs_invalid_reproduction_test(tmp_path: Path) -> N
     assert "Previous test code" in llm.calls[1]["user_prompt"]
     assert "ValidationError" in llm.calls[1]["user_prompt"]
     assert (
-        (repo / "tests" / "test_verifix_repro_incident1.py").read_text(encoding="utf-8")
+        (repo / ".verifix" / "repro" / "test_verifix_repro_incident1.py").read_text(
+            encoding="utf-8"
+        )
         == repaired.test_code
     )
     assert [call["labels"]["phase"] for call in sandbox.calls] == [
@@ -1046,7 +1050,9 @@ async def test_verifier_uses_profile_default_test_command(tmp_path: Path) -> Non
     update = await agent(state)
 
     assert update["test_passed"] is True
-    assert sandbox.calls[0]["command"] == ["python", "-m", "pytest", "-q"]
+    command = sandbox.calls[0]["command"]
+    assert command[:4] == ["python", "-m", "pytest", "-q"]
+    assert any(part.startswith("--junit-xml=") for part in command)
 
 
 @pytest.mark.asyncio
