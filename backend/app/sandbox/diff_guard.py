@@ -731,24 +731,36 @@ def _normalize_patch(patch_diff: str) -> str:
     lines = patch_diff.splitlines()
     normalized: list[str] = []
     header_pending = False
+    mode_seen = False
     for index, line in enumerate(lines):
         if line.startswith("diff --git "):
             header_pending = True
+            mode_seen = False
+        elif line.startswith(("new file mode ", "deleted file mode ")):
+            mode_seen = True
         elif (
             line.startswith("--- ")
             and index + 1 < len(lines)
             and lines[index + 1].startswith("+++ ")
         ):
+            old = line[4:].split("\t", 1)[0]
+            new = lines[index + 1][4:].split("\t", 1)[0]
+            old_path = old[2:] if old.startswith("a/") else old
+            new_path = new[2:] if new.startswith("b/") else new
             if not header_pending:
-                old = line[4:].split("\t", 1)[0]
-                new = lines[index + 1][4:].split("\t", 1)[0]
-                old_path = old[2:] if old.startswith("a/") else old
-                new_path = new[2:] if new.startswith("b/") else new
                 git_old = f"a/{new_path}" if old_path == "/dev/null" else f"a/{old_path}"
                 git_new = f"b/{old_path}" if new_path == "/dev/null" else f"b/{new_path}"
                 if git_old.startswith("a/") and git_new.startswith("b/"):
                     normalized.append(f"diff --git {git_old} {git_new}")
+            # git only reads /dev/null as a creation/deletion when the mode line
+            # says so, otherwise it looks for a file named dev/null
+            if not mode_seen:
+                if old_path == "/dev/null":
+                    normalized.append("new file mode 100644")
+                elif new_path == "/dev/null":
+                    normalized.append("deleted file mode 100644")
             header_pending = False
+            mode_seen = False
         normalized.append(line)
     result = "\n".join(normalized)
     return result if result.endswith("\n") else f"{result}\n"

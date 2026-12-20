@@ -330,6 +330,16 @@ def test_new_file_patch_passes_and_applies(repo: Path, guard: DiffGuard) -> None
     assert "assert 1 + 1 == 2" in (repo / "tests/test_smoke.py").read_text(encoding="utf-8")
 
 
+def test_new_file_patch_without_mode_line_passes(repo: Path, guard: DiffGuard) -> None:
+    patch = NEW_FILE_PATCH.replace("new file mode 100644\n", "")
+
+    validation = guard.validate(repo, patch)
+
+    assert validation.passed is True, validation.errors
+    guard.apply(repo, patch)
+    assert "assert 1 + 1 == 2" in (repo / "tests/test_smoke.py").read_text(encoding="utf-8")
+
+
 def test_path_traversal_is_rejected(repo: Path, guard: DiffGuard) -> None:
     validation = guard.validate(repo, TRAVERSAL_PATCH)
     assert validation.passed is False
