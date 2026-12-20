@@ -100,6 +100,7 @@ def _build_incident(
     settings: Settings,
     project_config: ResolvedProjectConfig | None = None,
     workspace_id: UUID | None = None,
+    sentry_snapshot: dict[str, Any] | None = None,
 ) -> Incident:
     repo_url = (
         project_config.repo_url
@@ -111,6 +112,8 @@ def _build_incident(
         service_name = project_config.service_name or service_name
     if workspace_id is None and project_config is not None:
         workspace_id = project_config.workspace_id
+    if sentry_snapshot:
+        scrubbed_payload = {**scrubbed_payload, "sentry_snapshot": sentry_snapshot}
     return Incident(
         incident_id=uuid4().hex,
         workspace_id=workspace_id,
@@ -138,6 +141,7 @@ async def process_ingest(
     settings: Settings,
     payload: dict[str, Any],
     project_config: ResolvedProjectConfig | None = None,
+    sentry_snapshot: dict[str, Any] | None = None,
 ) -> IngestOutcome:
     """Process one webhook payload. Raises PayloadParseError for bad input."""
     scrubbed = scrub_json(payload)
@@ -199,7 +203,13 @@ async def process_ingest(
             return outcome
 
     incident = _build_incident(
-        draft, fingerprint, scrubbed, settings, project_config, workspace_id
+        draft,
+        fingerprint,
+        scrubbed,
+        settings,
+        project_config,
+        workspace_id,
+        sentry_snapshot,
     )
     session.add(incident)
     try:

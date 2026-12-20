@@ -38,7 +38,11 @@ from app.integrations.github_app import (
     get_installation_token,
     normalize_private_key,
 )
-from app.integrations.sentry_app import SentryAppService, get_valid_sentry_token
+from app.integrations.sentry_app import (
+    SentryAppService,
+    get_valid_sentry_token,
+    sentry_token_provider,
+)
 from app.models import (
     Incident,
     LlmIntegration,
@@ -864,6 +868,63 @@ async def test_sentry_token_refresh_persists_encrypted_pair(
 
 
 @pytest.mark.asyncio
+async def test_sentry_token_provider_mints_fresh_token_for_workspace(
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, _ = await _make_workspace(session_factory, "sentry-provider")
+    async with session_factory() as session:
+        session.add(
+            ObservabilityIntegration(
+                workspace_id=workspace.id,
+                name="Sentry provider",
+                provider="sentry",
+                auth_mode="sentry_app",
+                installation_uuid="provider-uuid",
+                org_slug="acme",
+                encrypted_api_token=encrypt_secret("expired-access-token-0000"),
+                encrypted_refresh_token=encrypt_secret("refresh-token-0000"),
+                token_expires_at=datetime.now(UTC) - timedelta(minutes=10),
+            )
+        )
+        await session.commit()
+
+    refreshed: list[str] = []
+
+    async def fake_refresh(
+        self: SentryAppService, installation_uuid: str, refresh_token: str
+    ) -> dict[str, Any]:
+        refreshed.append(installation_uuid)
+        return {
+            "access_token": "fresh-access-token-3333",
+            "refresh_token": "fresh-refresh-token-4444",
+            "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+        }
+
+    monkeypatch.setattr(SentryAppService, "refresh_access_token", fake_refresh)
+    provider = sentry_token_provider(
+        session_factory, workspace.id, installation_uuid="provider-uuid"
+    )
+
+    assert await provider() == "fresh-access-token-3333"
+    assert refreshed == ["provider-uuid"]
+
+    # A second request reuses the freshly stored token without refreshing again.
+    assert await provider() == "fresh-access-token-3333"
+    assert refreshed == ["provider-uuid"]
+
+
+@pytest.mark.asyncio
+async def test_sentry_token_provider_returns_none_without_integration(
+    session_factory: SessionFactory,
+) -> None:
+    workspace, _ = await _make_workspace(session_factory, "sentry-no-provider")
+    provider = sentry_token_provider(session_factory, workspace.id)
+
+    assert await provider() is None
+
+
+@pytest.mark.asyncio
 async def test_sentry_public_webhook_routes_to_installation_workspace(
     client: httpx.AsyncClient,
     test_app: FastAPI,
@@ -958,7 +1019,7 @@ async def test_sentry_public_webhook_routes_to_installation_workspace(
 
 
 @pytest.mark.asyncio
-async def test_sentry_public_issue_webhook_fetches_latest_event(
+async def test_sentry_public_issue_webhook_stores_snapshot_without_api_call(
     client: httpx.AsyncClient,
     test_app: FastAPI,
     session_factory: SessionFactory,
@@ -1003,46 +1064,13 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
         **kwargs: object,
     ) -> dict[str, Any]:
         fetched.append(issue_id)
-        return {
-            "eventID": "abc123",
-            "culprit": "app/orders.py in create_order",
-            "dateCreated": "2026-12-07T10:15:30Z",
-            "platform": "python",
-            "metadata": {"type": "TypeError", "value": "not subscriptable"},
-            "tags": [
-                {"key": "service", "value": "orders-api"},
-                {"key": "environment", "value": "production"},
-            ],
-            "entries": [
-                {
-                    "type": "exception",
-                    "data": {
-                        "values": [
-                            {
-                                "type": "TypeError",
-                                "value": "'NoneType' object is not subscriptable",
-                                "stacktrace": {
-                                    "frames": [
-                                        {
-                                            "filename": "app/orders.py",
-                                            "function": "create_order",
-                                            "lineNo": 42,
-                                            "inApp": True,
-                                            "context": [
-                                                [41, "def create_order():"],
-                                                [42, "promo = request.promo['code']"],
-                                            ],
-                                        }
-                                    ]
-                                },
-                            }
-                        ]
-                    },
-                }
-            ],
-        }
+        raise AssertionError("the webhook handler must not call the Sentry API")
 
-    monkeypatch.setattr("app.api.webhooks.fetch_issue_latest_event", _fake_fetch)
+    monkeypatch.setattr(
+        "app.integrations.sentry_app.fetch_issue_latest_event",
+        _fake_fetch,
+        raising=False,
+    )
 
     payload = {
         "action": "created",
@@ -1052,6 +1080,7 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
                 "id": "123456",
                 "title": "TypeError",
                 "project": {"slug": "orders-project"},
+                "metadata": {"type": "TypeError", "value": "not subscriptable"},
             }
         },
     }
@@ -1067,7 +1096,7 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
         },
     )
     assert response.status_code == 202
-    assert fetched == ["123456"]
+    assert fetched == []
 
     async with session_factory() as session:
         incident = await session.get(Incident, response.json()["incident_id"])
@@ -1075,10 +1104,129 @@ async def test_sentry_public_issue_webhook_fetches_latest_event(
         assert incident.workspace_id == workspace.id
         assert incident.exception_type == "TypeError"
         assert incident.service_name == "orders-api"
-        assert incident.environment == "production"
-        assert incident.top_frames[0]["filename"] == "app/orders.py"
-        assert incident.top_frames[0]["lineno"] == 42
-        assert incident.top_frames[0]["context_line"] == "promo = request.promo['code']"
+        # An issue webhook carries no tags, so the environment stays unknown and
+        # the snapshot is marked for asynchronous enrichment.
+        assert incident.environment == "unknown"
+        snapshot = incident.scrubbed_payload.get("sentry_snapshot")
+        assert isinstance(snapshot, dict)
+        assert snapshot["issue_id"] == "123456"
+        assert snapshot["org_slug"] == "acme"
+        assert snapshot["resource"] == "issue"
+        assert snapshot["enrichment_required"] is True
+        assert snapshot["frames"] == []
+
+
+@pytest.mark.asyncio
+async def test_sentry_event_alert_webhook_stores_stacktrace_snapshot(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = test_app.state.settings
+    settings.sentry_client_secret = "sentry-webhook-client-secret"
+    workspace, _ = await _make_workspace(session_factory, "event-hook")
+
+    async with session_factory() as session:
+        integration = ObservabilityIntegration(
+            workspace_id=workspace.id,
+            name="Sentry",
+            provider="sentry",
+            api_url="https://sentry.io/api/0",
+            auth_mode="sentry_app",
+            installation_uuid="event-install",
+            org_slug="acme",
+            encrypted_api_token=encrypt_secret("token-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(integration)
+        await session.flush()
+        session.add(
+            Project(
+                workspace_id=workspace.id,
+                name="Orders",
+                repo_url="acme/orders",
+                service_name="orders-api",
+                observability_project_slug="orders-project",
+                observability_integration_id=integration.id,
+            )
+        )
+        await session.commit()
+
+    async def _fail_fetch(*args: object, **kwargs: object) -> dict[str, Any]:
+        raise AssertionError("the webhook handler must not call the Sentry API")
+
+    monkeypatch.setattr(
+        "app.integrations.sentry_app.fetch_issue_latest_event",
+        _fail_fetch,
+        raising=False,
+    )
+
+    payload = {
+        "action": "created",
+        "installation": {"uuid": "event-install"},
+        "data": {
+            "issue": {
+                "id": "123456",
+                "title": "TypeError",
+                "project": {"slug": "orders-project"},
+            },
+            "event": {
+                "event_id": "b" * 32,
+                "issue_id": "123456",
+                "title": "TypeError",
+                "culprit": "app/orders.py in create_order",
+                "release": "orders-api@1.4.2",
+                "tags": {"environment": "production"},
+                "exception": {
+                    "values": [
+                        {
+                            "type": "TypeError",
+                            "value": "'NoneType' object is not subscriptable",
+                            "stacktrace": {
+                                "frames": [
+                                    {
+                                        "filename": "app/orders.py",
+                                        "function": "create_order",
+                                        "lineno": 42,
+                                        "in_app": True,
+                                        "context_line": "promo = request.promo['code']",
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            }
+        },
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    signature = hmac.new(b"sentry-webhook-client-secret", raw, hashlib.sha256).hexdigest()
+    response = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": signature,
+            "Sentry-Hook-Resource": "event_alert",
+        },
+    )
+    assert response.status_code == 202
+
+    async with session_factory() as session:
+        incident = await session.get(Incident, response.json()["incident_id"])
+        assert incident is not None
+        snapshot = incident.scrubbed_payload.get("sentry_snapshot")
+        assert isinstance(snapshot, dict)
+        assert snapshot["resource"] == "event_alert"
+        assert snapshot["org_slug"] == "acme"
+        assert snapshot["issue_id"] == "123456"
+        assert snapshot["event_id"] == "b" * 32
+        assert snapshot["region"] == "sentry.io"
+        assert snapshot["api_base"] == "https://sentry.io"
+        assert snapshot["frames"][0]["filename"] == "app/orders.py"
+        assert snapshot["frames"][0]["lineno"] == 42
+        assert snapshot["enrichment_required"] is False
 
 
 @pytest.mark.asyncio

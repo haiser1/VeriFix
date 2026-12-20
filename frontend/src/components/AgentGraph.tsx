@@ -239,35 +239,73 @@ function phaseSubtitle(
   return PHASES.find((phase) => phase.id === phaseId)?.subtitle ?? "";
 }
 
+/** Server-reported phase duration for a completion event, if any. */
+function completionDurationMs(event: TraceEvent): number | null {
+  const duration = event.duration_ms;
+  if (typeof duration !== "number" || !Number.isFinite(duration) || duration < 0) {
+    return null;
+  }
+  return duration;
+}
+
+/** Duration reported for one attempt: node_end, else error/retry, else patch result. */
+function completionDurationFor(events: TraceEvent[]): number | null {
+  for (const type of ["node_end", "error", "retry", "tool_result"]) {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event.event_type !== type) continue;
+      const duration = completionDurationMs(event);
+      if (duration !== null) return duration;
+    }
+  }
+  return null;
+}
+
+/**
+ * Total time for a phase: server-reported durations for finished attempts,
+ * timestamp spans for attempts without one, and a live ticker for the
+ * attempt that is still running.
+ */
 function phaseTotalMs(
   events: TraceEvent[],
   state: PhaseState,
   nowMs: number,
 ): number | null {
   if (events.length === 0) return null;
-  const byAttempt = new Map<number, number[]>();
+  const byAttempt = new Map<number, TraceEvent[]>();
   for (const event of events) {
-    const timestamp = Date.parse(event.timestamp);
-    if (!Number.isFinite(timestamp)) continue;
     const list = byAttempt.get(event.attempt);
     if (list) {
-      list.push(timestamp);
+      list.push(event);
     } else {
-      byAttempt.set(event.attempt, [timestamp]);
+      byAttempt.set(event.attempt, [event]);
     }
   }
-  if (byAttempt.size === 0) return null;
   const latestAttempt = events[events.length - 1]?.attempt ?? 0;
   let total = 0;
-  for (const [attempt, timestamps] of byAttempt) {
-    const start = Math.min(...timestamps);
-    let end = Math.max(...timestamps);
-    if (attempt === latestAttempt && state === "active") {
-      end = Math.max(end, nowMs);
+  let measured = false;
+  for (const [attempt, attemptEvents] of byAttempt) {
+    const completion = completionDurationFor(attemptEvents);
+    if (completion !== null) {
+      total += completion;
+      measured = true;
+      continue;
     }
+    const timestamps = attemptEvents
+      .map((event) => Date.parse(event.timestamp))
+      .filter((timestamp) => Number.isFinite(timestamp))
+      .sort((left, right) => left - right);
+    if (timestamps.length === 0) continue;
+    const start = timestamps[0];
+    const end =
+      attempt === latestAttempt && state === "active"
+        ? Math.max(timestamps[timestamps.length - 1], nowMs)
+        : timestamps[timestamps.length - 1];
+    if (end === start && !(attempt === latestAttempt && state === "active")) continue;
     total += Math.max(0, end - start);
+    measured = true;
   }
-  return total;
+  return measured ? total : null;
 }
 
 export function AgentGraph({

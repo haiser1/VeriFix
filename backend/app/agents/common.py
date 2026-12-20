@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
@@ -40,6 +41,9 @@ class AgentServices:
     publisher: EventPublisher
     git: GitOps
     sandbox: SandboxProtocol
+    # Optional per-request Sentry bearer token minted by the worker; the
+    # 8-hour app token resolved at run start is reused when absent.
+    observability_token_provider: Callable[[], Awaitable[str | None]] | None = None
 
     def effective_verify_command(self, profile_command: list[str]) -> list[str]:
         if self.config.test_command_override:
@@ -79,7 +83,7 @@ class AgentServices:
 
 
 def elapsed_ms(started: float) -> int:
-    return int((time.monotonic() - started) * 1000)
+    return max(0, int((time.monotonic() - started) * 1000))
 
 
 def safe_relative_file(repo: str, value: str) -> str | None:

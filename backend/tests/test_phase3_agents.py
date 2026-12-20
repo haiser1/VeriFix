@@ -8,7 +8,13 @@ import pytest
 
 from app.agents.common import AgentError, AgentServices
 from app.agents.escalation import EscalationAgent
-from app.agents.models import PatchPlan, RegressionTestPlan, ReproPlan, RootCauseHypothesis
+from app.agents.models import (
+    PatchPlan,
+    RegressionTestPlan,
+    ReproPlan,
+    RootCauseHypothesis,
+    SearchReplaceEdit,
+)
 from app.agents.patcher import PatcherAgent
 from app.agents.pull_request import PullRequestAgent
 from app.agents.reproducer import ReproducerAgent, _looks_like_test_failure
@@ -147,11 +153,17 @@ async def test_reproducer_writes_failing_test_and_verifies_it(
 
     assert update["repro_verified"] is True
     assert update["status"] == "reproducing"
+    assert update["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
     assert (
-        (repo / "tests" / "test_repro.py").read_text(encoding="utf-8").startswith("from app.orders")
+        (repo / "tests" / "test_verifix_repro_incident1.py")
+        .read_text(encoding="utf-8")
+        .startswith("from app.orders")
     )
     assert sandbox.calls[0]["labels"]["phase"] == "reproducer"
     assert update["trace_events"][-1].event_type == "node_end"
+    completion = update["trace_events"][-1]
+    assert isinstance(completion.duration_ms, int)
+    assert completion.duration_ms >= 0
 
 
 @pytest.mark.asyncio
@@ -185,10 +197,45 @@ async def test_reproducer_avoids_overwriting_existing_test_path(tmp_path: Path) 
     update = await agent(state)
 
     assert update["repro_verified"] is True
-    assert update["repro_script_path"] == "tests/test_repro_2.py"
+    assert update["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
     assert existing.read_text(encoding="utf-8") == "# existing regression test\n"
-    assert (repo / "tests" / "test_repro_2.py").exists()
-    assert sandbox.calls[0]["command"][-1].endswith("tests/test_repro_2.py")
+    assert (repo / "tests" / "test_verifix_repro_incident1.py").exists()
+    assert sandbox.calls[0]["command"][-1].endswith("tests/test_verifix_repro_incident1.py")
+
+
+@pytest.mark.asyncio
+async def test_reproducer_reuses_the_incident_scoped_path_on_rerun(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    plan = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code=(
+            "from app.orders import create_order\n\n"
+            "def test_repro():\n    create_order(None)\n"
+        ),
+        summary="missing promo",
+    )
+    llm = FakeLLM([plan, plan])
+    sandbox = FakeSandbox(
+        [
+            sandbox_result(1, stdout="1 failed", stderr="TypeError"),
+            sandbox_result(1, stdout="1 failed", stderr="TypeError"),
+        ]
+    )
+    agent = ReproducerAgent(_services(tmp_path, llm, sandbox))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "error_summary": "TypeError",
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+    }
+
+    first = await agent(state)
+    second = await agent(cast(IncidentState, {**state, **first}))
+
+    assert first["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
+    # A rerun reuses the same path instead of leaving a ``_2`` file behind.
+    assert second["repro_script_path"] == "tests/test_verifix_repro_incident1.py"
+    assert not (repo / "tests" / "test_verifix_repro_incident1_2.py").exists()
 
 
 @pytest.mark.asyncio
@@ -242,7 +289,10 @@ async def test_reproducer_repairs_invalid_reproduction_test(tmp_path: Path) -> N
     assert len(llm.calls) == 2
     assert "Previous test code" in llm.calls[1]["user_prompt"]
     assert "ValidationError" in llm.calls[1]["user_prompt"]
-    assert (repo / "tests" / "test_repro.py").read_text(encoding="utf-8") == repaired.test_code
+    assert (
+        (repo / "tests" / "test_verifix_repro_incident1.py").read_text(encoding="utf-8")
+        == repaired.test_code
+    )
     assert [call["labels"]["phase"] for call in sandbox.calls] == [
         "reproducer",
         "reproducer",
@@ -1189,3 +1239,75 @@ async def test_escalation_agent_returns_human_review_reason(tmp_path: Path) -> N
     assert update["status"] == "escalated"
     assert update["failure_reason"] == "Unsafe patch"
     assert update["trace_events"][0].event_type == "node_end"
+
+
+@pytest.mark.asyncio
+async def test_patcher_applies_search_replace_edits(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                edits=[
+                    SearchReplaceEdit(
+                        path="app/orders.py",
+                        search='code = promo["code"]',
+                        replace='code = promo["code"] if promo else ""',
+                    )
+                ],
+                summary="default promo",
+                confidence=0.92,
+            )
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["files_changed"] == ["app/orders.py"]
+    assert update["patch_diff"] is not None
+    assert 'code = promo["code"] if promo else ""' in (
+        repo / "app" / "orders.py"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_patcher_rejects_unmatched_search_replace_edit(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    llm = FakeLLM(
+        [
+            PatchPlan(
+                edits=[
+                    SearchReplaceEdit(
+                        path="app/orders.py",
+                        search="this line does not exist",
+                        replace="replacement",
+                    )
+                ],
+                summary="bad edit",
+                confidence=0.4,
+            )
+        ]
+    )
+    agent = PatcherAgent(_services(tmp_path, llm, FakeSandbox([])))
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+
+    update = await agent(state)
+
+    assert update["patch_diff"] is None
+    assert "Search/replace patch rejected" in str(update["failure_reason"])
+    assert update["trace_events"][-1].event_type == "error"

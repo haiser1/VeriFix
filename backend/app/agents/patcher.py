@@ -22,6 +22,7 @@ from app.orchestrator.state import IncidentState, TraceEvent
 from app.sandbox.diff_guard import DiffGuard, DiffGuardError
 from app.sandbox.project_detector import ProjectRuntimeProfile, detect_project_runtime
 from app.sandbox.runner import SandboxResult
+from app.sandbox.search_replace import SearchReplaceError, search_replace_to_diff
 
 
 class PatcherAgent:
@@ -43,6 +44,16 @@ class PatcherAgent:
             )
         ]
         if attempt > max_attempts:
+            events.append(
+                await services.emit(
+                    state,
+                    node="patcher",
+                    event_type="error",
+                    message="Maximum patch attempts reached",
+                    attempt=attempt,
+                    duration_ms=elapsed_ms(started),
+                )
+            )
             return {
                 "attempt_count": attempt - 1,
                 "patch_diff": None,
@@ -109,6 +120,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patcher LLM failed: {exc}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                 )
             )
             raise AgentError("Patcher LLM failed") from exc
@@ -116,6 +128,36 @@ class PatcherAgent:
         new_test_diff = plan.test_diff or ""
         if not new_test_diff.strip():
             new_test_diff = ""
+        app_diff = plan.diff
+        if not app_diff.strip() and plan.edits:
+            try:
+                app_diff = search_replace_to_diff(repo, plan.edits)
+            except SearchReplaceError as exc:
+                events.append(
+                    await services.emit(
+                        state,
+                        node="patcher",
+                        event_type="error",
+                        message=f"Search/replace patch rejected: {exc}",
+                        attempt=attempt,
+                        duration_ms=elapsed_ms(started),
+                        data={"edits": [edit.path for edit in plan.edits]},
+                    )
+                )
+                return {
+                    **baseline_update,
+                    "attempt_count": attempt,
+                    "patch_diff": None,
+                    "test_diff": preserved_test_diff or None,
+                    "rejected_test_diff": "",
+                    "patch_summary": plan.summary,
+                    "files_changed": [],
+                    "last_stderr": str(exc),
+                    "failure_reason": f"Search/replace patch rejected: {exc}",
+                    "test_passed": False,
+                    "status": "patching",
+                    "trace_events": events,
+                }
         if repro_path and new_test_diff and _diff_touches_path(new_test_diff, str(repro_path)):
             new_test_diff = ""
         failing_tests = [
@@ -151,6 +193,7 @@ class PatcherAgent:
                         event_type="error",
                         message=f"Test repair LLM failed: {exc}",
                         attempt=attempt,
+                        duration_ms=elapsed_ms(started),
                     )
                 )
                 raise AgentError("Test repair LLM failed") from exc
@@ -170,7 +213,7 @@ class PatcherAgent:
                 )
             )
         effective_test_diff = new_test_diff or preserved_test_diff
-        app_validation = guard.validate(repo, plan.diff)
+        app_validation = guard.validate(repo, app_diff)
         test_validation = guard.validate(repo, effective_test_diff) if effective_test_diff else None
         validation_error = _validation_error(
             app_validation,
@@ -194,7 +237,7 @@ class PatcherAgent:
                 ),
                 "errors": validation_error.split("; "),
                 "failed_files": failed_files,
-                "diff": plan.diff[:4000],
+                "diff": app_diff[:4000],
                 "test_diff": effective_test_diff[:4000],
                 **reanchor_data,
             }
@@ -205,6 +248,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch rejected by DiffGuard: {validation_error}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                     data=error_data,
                 )
             )
@@ -235,7 +279,7 @@ class PatcherAgent:
             return rejected_update
 
         try:
-            canonical_app_diff = guard.apply(repo, plan.diff)
+            canonical_app_diff = guard.apply(repo, app_diff)
             canonical_test_diff = (
                 guard.apply(repo, effective_test_diff) if effective_test_diff else ""
             )
@@ -249,6 +293,7 @@ class PatcherAgent:
                     event_type="error",
                     message=f"Patch could not be applied: {exc}",
                     attempt=attempt,
+                    duration_ms=elapsed_ms(started),
                     data={
                         "reason": "apply_failed",
                         "errors": [str(exc)],

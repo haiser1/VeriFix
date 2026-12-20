@@ -32,8 +32,8 @@ from app.core.logging_config import request_log_fields, safe_error, safe_repo_sl
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
-from app.integrations.sentry_app import SentryAppError, fetch_issue_latest_event
 from app.models import ObservabilityIntegration, Project
+from app.observability.sentry_snapshot import extract_snapshot
 from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import IngestResponse
 
@@ -228,35 +228,72 @@ def verify_webhook_secret(
 
 
 async def _prepare_tenant_payload(
-    session: AsyncSession,
     payload: dict[str, Any],
     resource: str | None,
     integration: ObservabilityIntegration,
-) -> dict[str, Any] | None:
-    """Return the Sentry event payload to ingest, or None for non-error hooks.
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Return the payload to ingest and the Sentry snapshot to store.
 
-    Public Integration issue webhooks only carry issue metadata, so the full
-    event is fetched from the Sentry API before parsing.
+    Sentry expects the webhook to answer within a second, so no outbound
+    Sentry REST call happens here. The snapshot keeps the identifiers and the
+    stack trace the payload already carries; the remediation worker enriches
+    the rest asynchronously.
     """
     data = payload.get("data")
     data_dict = data if isinstance(data, dict) else {}
     if isinstance(data_dict.get("event"), dict):
-        return payload
-    error = data_dict.get("error")
-    if isinstance(error, dict):
-        return {"data": {"event": error}}
-    issue = data_dict.get("issue")
-    if isinstance(issue, dict):
-        if str(payload.get("action") or "created") != "created":
-            return None
-        issue_id = issue.get("id")
-        if not isinstance(issue_id, (str, int)) or not str(issue_id).strip():
-            raise PayloadParseError("Sentry issue webhook is missing the issue id")
-        event = await fetch_issue_latest_event(session, integration, str(issue_id).strip())
-        return {"data": {"event": event}}
-    if resource == "event_alert":
-        raise PayloadParseError("Sentry event alert webhook is missing the event payload")
-    return None
+        event_payload = payload
+    else:
+        error = data_dict.get("error")
+        issue = data_dict.get("issue")
+        if isinstance(error, dict):
+            event_payload = {"data": {"event": error}}
+        elif isinstance(issue, dict):
+            if str(payload.get("action") or "created") != "created":
+                return None, {}
+            issue_id = issue.get("id")
+            if not isinstance(issue_id, (str, int)) or not str(issue_id).strip():
+                raise PayloadParseError("Sentry issue webhook is missing the issue id")
+            event_payload = {"data": {"event": _issue_event(issue)}}
+        elif resource == "event_alert":
+            raise PayloadParseError("Sentry event alert webhook is missing the event payload")
+        else:
+            return None, {}
+
+    snapshot = extract_snapshot(
+        payload,
+        resource=resource,
+        installation_uuid=integration.installation_uuid,
+        org_slug=integration.org_slug,
+        api_url=integration.api_url,
+    )
+    return event_payload, snapshot
+
+
+def _issue_event(issue: dict[str, Any]) -> dict[str, Any]:
+    """Minimal event built from issue metadata (issue webhooks carry no stack)."""
+    raw_metadata = issue.get("metadata")
+    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+    title = issue.get("title") if isinstance(issue.get("title"), str) else ""
+    return {
+        "event_id": "",
+        "issue_id": issue.get("id"),
+        "title": title,
+        "culprit": issue.get("culprit") if isinstance(issue.get("culprit"), str) else "",
+        "metadata": {
+            "type": metadata.get("type") or "Error",
+            "value": metadata.get("value") or title,
+        },
+        "exception": {
+            "values": [
+                {
+                    "type": metadata.get("type") or "Error",
+                    "value": metadata.get("value") or title,
+                }
+            ]
+        },
+        "tags": {},
+    }
 
 
 @router.post(
@@ -318,22 +355,9 @@ async def ingest_webhook(
     )
     if integration is not None:
         try:
-            tenant_payload = await _prepare_tenant_payload(
-                session, payload, sentry_hook_resource, integration
+            tenant_payload, sentry_snapshot = await _prepare_tenant_payload(
+                payload, sentry_hook_resource, integration
             )
-        except SentryAppError as exc:
-            logger.warning(
-                "webhook.sentry_event_fetch_failed",
-                extra={
-                    "event": "webhook.sentry_event_fetch_failed",
-                    **webhook_fields,
-                    "error": safe_error(exc),
-                },
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=str(exc),
-            ) from exc
         except PayloadParseError as exc:
             logger.warning(
                 "webhook.payload_invalid",
@@ -359,7 +383,8 @@ async def ingest_webhook(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No project is linked to this Sentry installation",
             )
-
+    else:
+        sentry_snapshot = {}
     if project is not None:
         resolved_repo = project.repo_url
         resolved_service = tenant_service or resolved_service
@@ -444,6 +469,7 @@ async def ingest_webhook(
             settings=settings,
             payload=payload,
             project_config=project_config,
+            sentry_snapshot=sentry_snapshot or None,
         )
     except PayloadParseError as exc:
         logger.warning(

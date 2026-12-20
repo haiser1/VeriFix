@@ -48,6 +48,9 @@ verbatim from the current repository with accurate hunk headers; never
 abbreviate code or include the reproduction test in ``diff``. The reproduction test is
 authoritative: the patched behavior must satisfy its assertions exactly. Put
 application changes in ``diff`` and regression-test updates in ``test_diff``.
+Alternatively, put application changes in ``edits`` as exact search/replace
+blocks (``path``, ``search``, ``replace``); each ``search`` block must match the
+current file exactly once. Provide either ``diff`` or ``edits``, not both.
 When existing tests encode the old buggy behavior, update or remove those
 expectations in ``test_diff`` instead of preserving the bug. Failing test files
 named in the previous failure output appear under "(failing test)" in the code

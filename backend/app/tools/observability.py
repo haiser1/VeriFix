@@ -8,6 +8,8 @@ scrub every response again before it can reach an LLM.
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -22,6 +24,9 @@ from tenacity import (
 from app.config import Settings
 from app.core.config_resolver import ResolvedProjectConfig
 from app.ingestion.scrubber import scrub_json, scrub_text
+from app.observability.sentry_snapshot import build_event_url, merge_api_event
+
+logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -42,12 +47,17 @@ class ObservabilityTools:
         *,
         incident_payload: dict[str, Any] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        token_provider: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         self._settings = settings
         self._config = config
         self._payload = incident_payload or {}
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15.0))
+        # Optional hook that mints a fresh bearer token per request. Sentry app
+        # access tokens expire after 8 hours, so a long run must refresh rather
+        # than reuse the token resolved at run start.
+        self._token_provider = token_provider
         self._headers = {
             "Accept": "application/json",
             "User-Agent": "VeriFix-Agent",
@@ -100,6 +110,51 @@ class ObservabilityTools:
         text = json.dumps(self._payload, sort_keys=True, default=str)
         return scrub_text(text)[: self._settings.agent_max_tool_chars]
 
+    async def fetch_sentry_event(
+        self,
+        snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Enrich a Sentry webhook snapshot with the triggering event.
+
+        The webhook handler stores a baseline snapshot; this fills the gaps
+        (missing stack trace, clipped frames, breadcrumbs) from the Sentry
+        API. Any failure returns the snapshot unchanged.
+        """
+        org_slug = str(snapshot.get("org_slug") or "")
+        issue_id = str(snapshot.get("issue_id") or "")
+        api_base = str(snapshot.get("api_base") or "").strip()
+        if not org_slug or not issue_id or not api_base:
+            return dict(snapshot)
+        url = build_event_url(
+            api_base,
+            org_slug=org_slug,
+            issue_id=issue_id,
+            event_id=str(snapshot.get("event_id") or "") or None,
+        )
+        # A bare API base is never a valid target: the event URL always names
+        # an organization, an issue and an event.
+        if urlparse(url).path.rstrip("/") in ("", "/api/0"):
+            return dict(snapshot)
+        try:
+            response = await self._request(url, {})
+        except _TransientObservabilityError as exc:
+            logger.warning("sentry.enrichment_failed", extra={"error": str(exc)})
+            return dict(snapshot)
+        except ObservabilityError as exc:
+            logger.warning("sentry.enrichment_failed", extra={"error": str(exc)})
+            return dict(snapshot)
+        except httpx.HTTPError as exc:
+            logger.warning("sentry.enrichment_failed", extra={"error": str(exc)})
+            return dict(snapshot)
+        try:
+            payload = response.json()
+        except ValueError:
+            logger.warning("sentry.enrichment_non_json")
+            return dict(snapshot)
+        if not isinstance(payload, dict):
+            return dict(snapshot)
+        return merge_api_event(snapshot, payload)
+
     async def _fetch(self, params: dict[str, Any]) -> object | None:
         url = (self._config.observability.api_url or "").strip()
         if not url or urlparse(url).path.rstrip("/") == "/api/0":
@@ -126,7 +181,20 @@ class ObservabilityTools:
         url: str,
         params: dict[str, Any],
     ) -> httpx.Response:
-        response = await self._client.get(url, params=params, headers=self._headers)
+        # httpx replaces the URL query with ``params``, so merge by hand to keep
+        # a query the caller already put in the URL.
+        merged = dict(params)
+        query = urlparse(url).query
+        if query:
+            for pair in query.split("&"):
+                key, _, value = pair.partition("=")
+                merged.setdefault(key, value)
+        headers = self._headers
+        if self._token_provider is not None:
+            token = await self._token_provider()
+            if token:
+                headers = {**headers, "Authorization": f"Bearer {token}"}
+        response = await self._client.get(url, params=merged, headers=headers)
         if response.status_code in _RETRYABLE_STATUS:
             raise _TransientObservabilityError(f"HTTP {response.status_code}")
         if response.status_code >= 300:
