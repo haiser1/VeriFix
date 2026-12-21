@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
     Uuid,
@@ -136,16 +137,17 @@ class Project(TenantScopedMixin, Base):
     """Hub project linking one record from each integration spoke."""
 
     __tablename__ = "projects"
+    __table_args__ = (
+        # Unique per workspace: two tenants may both track "orders-api".
+        Index("uq_projects_workspace_service_name", "workspace_id", "service_name", unique=True),
+        Index("uq_projects_workspace_repo_url", "workspace_id", "repo_url", unique=True),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128))
-    repo_url: Mapped[str | None] = mapped_column(
-        String(255), unique=True, index=True, nullable=True
-    )
+    repo_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     default_branch: Mapped[str] = mapped_column(String(128), default="main")
-    service_name: Mapped[str | None] = mapped_column(
-        String(128), unique=True, index=True, nullable=True
-    )
+    service_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     observability_project_slug: Mapped[str | None] = mapped_column(String(255), nullable=True)
     sentry_project_slug = synonym("observability_project_slug")
     vcs_integration_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -179,6 +181,9 @@ class Project(TenantScopedMixin, Base):
     test_command_override: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     auto_remediate: Mapped[bool] = mapped_column(Boolean, default=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    # Demo projects carry the seeded scenarios and their trigger UI; real
+    # repo-connected projects keep production incident history clean.
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
     )

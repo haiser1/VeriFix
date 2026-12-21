@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Loader2,
   Settings,
-  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
@@ -20,10 +19,13 @@ import { DemoWalkthrough } from "@/components/DemoWalkthrough";
 import { DiffViewer } from "@/components/DiffViewer";
 import { HitlPanel } from "@/components/HitlPanel";
 import { IncidentHeader } from "@/components/IncidentHeader";
+import { VeriFixMark } from "@/components/VeriFixMark";
 import { IncidentList } from "@/components/IncidentList";
+import { PullRequestPanel } from "@/components/PullRequestPanel";
 import { SummaryPanel } from "@/components/SummaryPanel";
 import { ProjectSwitcher } from "@/components/ProjectSwitcher";
 import { TraceConsole } from "@/components/TraceConsole";
+import { DemoModeBadge } from "@/components/DemoModeBadge";
 import { useIncidentStream } from "@/hooks/useIncidentStream";
 import { ApiError, verifixApi } from "@/lib/api";
 import type {
@@ -104,6 +106,10 @@ export default function ProjectCommandCenterPage() {
   }, [runs, selectedRunId]);
 
   const graphStatus = selectedRun?.status ?? incident?.status ?? null;
+
+  // The seeded scenario injector belongs to demo projects only, so a real
+  // repo-connected project keeps its production incident history clean.
+  const showDemoControls = project?.is_demo === true;
 
   const loadIncidents = useCallback(async (silent = false) => {
     if (!silent) setLoadingIncidents(true);
@@ -454,8 +460,8 @@ export default function ProjectCommandCenterPage() {
             aria-label="VeriFix projects overview"
             className="flex items-center gap-3 transition hover:opacity-90"
           >
-            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
-              <ShieldCheck className="h-5 w-5" />
+            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-100">
+              <VeriFixMark className="h-7 w-7" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
             </span>
             <div>
@@ -475,6 +481,7 @@ export default function ProjectCommandCenterPage() {
             </div>
           </Link>
           <div className="flex flex-wrap items-center gap-2">
+            {project?.is_demo ? <DemoModeBadge /> : null}
             <span className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-slate-500 sm:inline-flex">
               <Activity className="h-3 w-3 text-emerald-400" />
               {incidents.length} in queue
@@ -487,7 +494,9 @@ export default function ProjectCommandCenterPage() {
               <Settings className="h-3 w-3" />
               Manage
             </Link>
-            <DemoControls busyScenario={demoBusy} onSimulate={handleDemo} />
+            {showDemoControls ? (
+              <DemoControls busyScenario={demoBusy} onSimulate={handleDemo} />
+            ) : null}
           </div>
         </div>
       </header>
@@ -536,6 +545,7 @@ export default function ProjectCommandCenterPage() {
           ) : !incident ? (
             <EmptyState
               demoBusy={demoBusy}
+              showDemoControls={showDemoControls}
               onDemo={handleDemo}
               onRefresh={() => void loadIncidents()}
             />
@@ -582,6 +592,14 @@ export default function ProjectCommandCenterPage() {
                     onDecision={(decision, reason) =>
                       void handleDecision(decision, reason)
                     }
+                  />
+                  <PullRequestPanel
+                    run={selectedRun}
+                    diffAvailable={trace.some(
+                      (event) =>
+                        typeof event.data.patch_diff === "string" &&
+                        event.data.patch_diff.trim().length > 0,
+                    )}
                   />
                   <DiffViewer events={trace} run={selectedRun} />
                 </div>
@@ -630,10 +648,12 @@ function Banner({
 
 function EmptyState({
   demoBusy,
+  showDemoControls,
   onDemo,
   onRefresh,
 }: {
   demoBusy: DemoScenario | null;
+  showDemoControls: boolean;
   onDemo: (scenario: DemoScenario) => void;
   onRefresh: () => void;
 }) {
@@ -646,13 +666,15 @@ function EmptyState({
         No incidents in this project
       </h2>
       <p className="mt-2 max-w-md text-sm leading-6 text-slate-500">
-        Inject one of the seeded orders-api failures to watch ingestion, triage,
-        reproduction, patching, verification, and the human approval gate in real
-        time.
+        {showDemoControls
+          ? "Inject one of the seeded orders-api failures to watch ingestion, triage, reproduction, patching, verification, and the human approval gate in real time."
+          : "Incidents arrive from the connected observability integration. Seeded demo scenarios are only available in the Demo Workspace."}
       </p>
-      <div className="mt-5">
-        <DemoControls busyScenario={demoBusy} onSimulate={onDemo} />
-      </div>
+      {showDemoControls ? (
+        <div className="mt-5">
+          <DemoControls busyScenario={demoBusy} onSimulate={onDemo} />
+        </div>
+      ) : null}
       <button
         type="button"
         onClick={onRefresh}

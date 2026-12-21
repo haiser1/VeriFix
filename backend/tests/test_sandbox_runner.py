@@ -149,6 +149,8 @@ def test_runner_enforces_isolation_limits(workspace: Path) -> None:
 
 
 def test_runner_streams_workspace_and_excludes_caches(workspace: Path) -> None:
+    (workspace / "pkg").mkdir()
+    (workspace / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
     (workspace / ".git").mkdir()
     (workspace / ".git" / "config").write_text("[core]\n", encoding="utf-8")
     (workspace / ".venv").mkdir()
@@ -163,8 +165,11 @@ def test_runner_streams_workspace_and_excludes_caches(workspace: Path) -> None:
     assert client.container.archive_bytes is not None
     with tarfile.open(fileobj=io.BytesIO(client.container.archive_bytes)) as archive:
         names = set(archive.getnames())
+        pkg = archive.getmember("pkg") if "pkg" in names else None
     assert "app.py" in names
     assert not any(name.startswith((".git/", ".venv/", "node_modules/")) for name in names)
+    assert pkg is not None and pkg.isdir()
+    assert (pkg.uid, pkg.gid) == (1000, 1000)
 
 
 def test_runner_scrubs_output(workspace: Path) -> None:

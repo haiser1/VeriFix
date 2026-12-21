@@ -30,7 +30,7 @@ from app.db import SessionFactory
 from app.models import Incident, RemediationEvent, RemediationRun
 from app.orchestrator.events import incident_channel
 from app.orchestrator.state import TraceEvent
-from app.schemas import RemediationEventRead, RemediationRunRead
+from app.schemas import RemediationEventRead, RemediationRunRead, remediation_run_read
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ async def stream_incident_trace(
     selected_run = await _resolve_run(factory, incident_id, run_id, tenant)
     cursor = last_event_id_header or last_event_id
     redis = getattr(request.app.state, "redis", None)
+    showcase = request.app.state.settings.validated_demo_showcase_pr_url
     return StreamingResponse(
         _trace_stream(
             factory=factory,
@@ -78,6 +79,7 @@ async def stream_incident_trace(
             incident_id=incident_id,
             run_id=selected_run.run_id,
             cursor=cursor,
+            showcase_pr_url=showcase,
         ),
         media_type="text/event-stream",
         headers={
@@ -140,6 +142,7 @@ async def _trace_stream(
     incident_id: str,
     run_id: str,
     cursor: str | None,
+    showcase_pr_url: str | None = None,
 ) -> AsyncGenerator[str, None]:
     seen: set[str] = set()
     last_timestamp: datetime | None = None
@@ -156,10 +159,10 @@ async def _trace_stream(
         run = await _run_snapshot(factory, run_id)
         run_status = str(run.status) if run is not None else "interrupted"
         if run is not None:
-            yield _status_event(run)
+            yield _status_event(run, showcase_pr_url)
         last_status = run_status
         if run_status in _TERMINAL_STATUSES:
-            yield await _done_event(factory, run_id)
+            yield await _done_event(factory, run_id, showcase_pr_url)
             return
 
         if redis is not None:
@@ -201,7 +204,7 @@ async def _trace_stream(
             run_status = str(run.status) if run is not None else "interrupted"
             if run is not None and run_status != last_status:
                 last_status = run_status
-                yield _status_event(run)
+                yield _status_event(run, showcase_pr_url)
             if run_status in _TERMINAL_STATUSES:
                 for event in await _load_events(
                     factory,
@@ -214,7 +217,7 @@ async def _trace_stream(
                     last_timestamp = event.timestamp
                     emitted = True
                     yield _format_event(event)
-                yield await _done_event(factory, run_id)
+                yield await _done_event(factory, run_id, showcase_pr_url)
                 return
 
             if not emitted and time.monotonic() - last_heartbeat >= _HEARTBEAT_SECONDS:
@@ -299,17 +302,25 @@ async def _run_snapshot(factory: SessionFactory, run_id: str) -> RemediationRunR
         return RemediationRunRead.model_validate(run)
 
 
-async def _done_event(factory: SessionFactory, run_id: str) -> str:
+async def _done_event(
+    factory: SessionFactory,
+    run_id: str,
+    showcase_pr_url: str | None = None,
+) -> str:
     async with factory() as session:
         run = await session.get(RemediationRun, run_id)
         if run is None:
             payload = {"run_id": run_id, "status": "interrupted"}
         else:
-            payload = RemediationRunRead.model_validate(run).model_dump(mode="json")
+            payload = remediation_run_read(
+                run, showcase_pr_url=showcase_pr_url
+            ).model_dump(mode="json")
     return _format_sse("done", payload)
 
 
-def _status_event(run: RemediationRunRead) -> str:
+def _status_event(run: RemediationRunRead, showcase_pr_url: str | None = None) -> str:
+    if run.pr_mode == "simulated" and showcase_pr_url:
+        run = run.model_copy(update={"showcase_pr_url": showcase_pr_url})
     return _format_sse("status", run.model_dump(mode="json"))
 
 

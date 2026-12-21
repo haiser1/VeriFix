@@ -7,10 +7,11 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.workspaces import DEMO_REPO_URL
 from app.core.auth import get_current_tenant
 from app.core.config_resolver import (
     ConfigResolutionError,
@@ -22,8 +23,8 @@ from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
-from app.models import Project
-from app.orchestrator.service import enqueue_remediation_run
+from app.models import Project, RemediationRun
+from app.orchestrator.service import ACTIVE_RUN_STATUSES, enqueue_remediation_run
 from app.schemas import DemoSimulationRequest, DemoSimulationResponse
 
 router = APIRouter(prefix="/demo", tags=["demo"])
@@ -58,6 +59,8 @@ async def simulate_demo_incident(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Remediation engine is not initialized",
         )
+    if body.auto_start and tenant.workspace.is_demo:
+        await _guard_demo_queue(session, tenant)
 
     project: Project | None = None
     repo_url: str | None = body.repo_url or settings.default_repo_url
@@ -125,6 +128,10 @@ async def simulate_demo_incident(
             status_code=422,
             detail=str(exc),
         ) from exc
+    if not config.repo_url and tenant.workspace.is_demo:
+        # The demo workspace has no GitHub App installation; it runs the
+        # bundled demo service through the environment fallback.
+        config = config.model_copy(update={"repo_url": DEMO_REPO_URL})
     if not config.repo_url:
         raise HTTPException(
             status_code=422,
@@ -180,6 +187,29 @@ async def simulate_demo_incident(
             else "Existing demo incident updated."
         ),
     )
+
+
+DEMO_QUEUE_BUSY_DETAIL = (
+    "A demo remediation is already queued or running in this workspace. Wait "
+    "for it to reach the review gate before injecting another scenario."
+)
+
+
+async def _guard_demo_queue(session: AsyncSession, tenant: TenantContext) -> None:
+    """Protect the single-concurrency demo queue (MAX_CONCURRENT_REMEDIATIONS=1)."""
+    active = await session.scalar(
+        select(func.count())
+        .select_from(RemediationRun)
+        .where(
+            RemediationRun.workspace_id == tenant.workspace_id,
+            RemediationRun.status.in_(ACTIVE_RUN_STATUSES),
+        )
+    )
+    if int(active or 0) > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=DEMO_QUEUE_BUSY_DETAIL,
+        )
 
 
 def build_demo_payload(

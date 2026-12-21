@@ -1,9 +1,15 @@
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Only a real GitHub pull request URL is accepted for the demo showcase link.
+_DEMO_SHOWCASE_PR_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+$"
+)
 
 
 class Settings(BaseSettings):
@@ -27,6 +33,16 @@ class Settings(BaseSettings):
     # revision chain in backend/migrations/versions.
     run_migrations_on_startup: bool = True
     enable_demo_endpoints: bool = False
+    # Outbound notification integrations (Slack/Discord/email/custom webhooks)
+    # are hidden until the skeleton is finished and tested.
+    enable_notification_integrations: bool = False
+    # Demo workspace dry-run policy: a demo workspace previews the pull request
+    # locally unless this is turned on, in which case a real PR is opened
+    # against the demo target repository.
+    demo_open_real_pr: bool = False
+    # Optional link to a real, previously recorded VeriFix pull request, shown
+    # next to simulated previews so reviewers can see a real PR.
+    demo_showcase_pr_url: str | None = None
 
     default_repo_url: str = ""
     default_base_commit: str = "HEAD"
@@ -105,6 +121,14 @@ class Settings(BaseSettings):
     @property
     def allowed_git_host_list(self) -> list[str]:
         return [host.strip().lower() for host in self.allowed_git_hosts.split(",") if host.strip()]
+
+    @property
+    def validated_demo_showcase_pr_url(self) -> str | None:
+        """The showcase PR link, or ``None`` when it is empty or not a GitHub PR."""
+        candidate = (self.demo_showcase_pr_url or "").strip()
+        if not candidate or not _DEMO_SHOWCASE_PR_RE.fullmatch(candidate):
+            return None
+        return candidate
 
 
 @dataclass(frozen=True)

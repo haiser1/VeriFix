@@ -90,6 +90,11 @@ class RemediationRunRead(BaseModel):
     attempt_count: int
     confidence_score: float
     pr_url: str | None
+    pr_mode: Literal["real", "simulated"] = "real"
+    pr_title: str | None = None
+    pr_body: str | None = None
+    is_draft: bool = False
+    showcase_pr_url: str | None = None
     branch_name: str | None
     failure_reason: str
     event_count: int
@@ -102,6 +107,18 @@ class RemediationRunRead(BaseModel):
 class RemediationRunListResponse(BaseModel):
     items: list[RemediationRunRead]
     total: int
+
+
+def remediation_run_read(
+    run: Any,
+    *,
+    showcase_pr_url: str | None = None,
+) -> RemediationRunRead:
+    """Serialize a run, attaching the configured demo showcase PR link."""
+    data = RemediationRunRead.model_validate(run)
+    if data.pr_mode != "simulated" or not showcase_pr_url:
+        return data
+    return data.model_copy(update={"showcase_pr_url": showcase_pr_url})
 
 
 class RemediationEventRead(BaseModel):
@@ -437,6 +454,7 @@ class ProjectRead(BaseModel):
     test_command_override: str | None
     auto_remediate: bool
     is_active: bool
+    is_demo: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -487,8 +505,16 @@ class HitlDecisionResponse(BaseModel):
     decision: Literal["approved", "rejected"]
     status: str
     pr_url: str | None
+    pr_mode: Literal["real", "simulated"] = "real"
     pr_closed: bool = False
     message: str
+
+
+class DemoWorkspaceResponse(BaseModel):
+    workspace_id: UUID
+    project_id: UUID
+    is_demo: bool = True
+    redirect_to: str
 
 
 class DemoSimulationRequest(_StrictModel):

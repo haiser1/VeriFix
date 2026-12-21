@@ -13,9 +13,13 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
+import { useIsDemoWorkspace } from "@/hooks/useIsDemoWorkspace";
+import { useNotificationsEnabled } from "@/hooks/useNotificationsEnabled";
+import { DemoModeNotice } from "@/components/DemoModeBadge";
 import { verifixApi } from "@/lib/api";
 import type {
   GitHubRepository,
+  IntegrationRecord,
   LlmIntegration,
   NotificationIntegration,
   ObservabilityIntegration,
@@ -127,6 +131,8 @@ function sourceClasses(source: string): string {
 
 export function ProjectManager() {
   const [projects, setProjects] = useState<Project[]>([]);
+  const isDemo = useIsDemoWorkspace();
+  const notificationsEnabled = useNotificationsEnabled();
   const [vcs, setVcs] = useState<VcsIntegration[]>([]);
   const [observability, setObservability] = useState<ObservabilityIntegration[]>([]);
   const [llm, setLlm] = useState<LlmIntegration[]>([]);
@@ -153,7 +159,9 @@ export function ProjectManager() {
           verifixApi.listIntegrations("vcs"),
           verifixApi.listIntegrations("observability"),
           verifixApi.listIntegrations("llm"),
-          verifixApi.listIntegrations("notifications"),
+          notificationsEnabled
+            ? verifixApi.listIntegrations("notifications")
+            : Promise.resolve([] as IntegrationRecord[]),
           verifixApi.listSandboxProfiles(),
         ]);
       setProjects(projectList);
@@ -168,7 +176,7 @@ export function ProjectManager() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, []);
+  }, [notificationsEnabled]);
 
   useEffect(() => {
     void load();
@@ -354,11 +362,22 @@ export function ProjectManager() {
             Link a repository to its integrations and sandbox profile.
           </p>
         </div>
-        <button type="button" onClick={openCreate} className={primaryButtonClass}>
+        <button
+          type="button"
+          onClick={openCreate}
+          disabled={isDemo}
+          className={`${primaryButtonClass} disabled:opacity-50`}
+        >
           <Plus className="h-3.5 w-3.5" />
           New project
         </button>
       </div>
+
+      {isDemo ? (
+        <div className="border-b border-slate-800/80 px-4 py-3">
+          <DemoModeNotice action="create repo-backed projects" />
+        </div>
+      ) : null}
 
       <div className="space-y-4 p-4">
         {error ? (
@@ -551,22 +570,24 @@ export function ProjectManager() {
                   <option value="__new_llm__">+ Add a new LLM integration…</option>
                 </select>
               </Field>
-              <Field label="Notification integration">
-                <select
-                  value={form.notification_integration_id}
-                  onChange={(event) =>
-                    update("notification_integration_id", event.target.value)
-                  }
-                  className={inputClass}
-                >
-                  <option value="">Use environment fallback</option>
-                  {notifications.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name} ({item.provider})
-                    </option>
-                  ))}
-                </select>
-              </Field>
+              {notificationsEnabled ? (
+                <Field label="Notification integration">
+                  <select
+                    value={form.notification_integration_id}
+                    onChange={(event) =>
+                      update("notification_integration_id", event.target.value)
+                    }
+                    className={inputClass}
+                  >
+                    <option value="">Use environment fallback</option>
+                    {notifications.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name} ({item.provider})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ) : null}
               <Field label="Sandbox profile">
                 <select
                   value={form.sandbox_profile_id}
@@ -664,10 +685,14 @@ export function ProjectManager() {
                   name: nameFor(observability, project.observability_integration_id),
                 },
                 { label: "LLM", name: nameFor(llm, project.llm_integration_id) },
-                {
-                  label: "Notify",
-                  name: nameFor(notifications, project.notification_integration_id),
-                },
+                ...(notificationsEnabled
+                  ? [
+                      {
+                        label: "Notify",
+                        name: nameFor(notifications, project.notification_integration_id),
+                      },
+                    ]
+                  : []),
                 {
                   label: "Sandbox",
                   name: nameFor(sandboxes, project.sandbox_profile_id),
@@ -788,7 +813,11 @@ export function ProjectManager() {
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                      <div className="mt-2 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                      <div
+                        className={`mt-2 grid gap-2 sm:grid-cols-2 ${
+                          notificationsEnabled ? "xl:grid-cols-4" : "xl:grid-cols-3"
+                        }`}
+                      >
                         {[
                           {
                             key: "vcs",
@@ -805,11 +834,15 @@ export function ProjectManager() {
                             provider: resolved.llm_provider ?? "unset",
                             configured: resolved.llm_configured,
                           },
-                          {
-                            key: "notification",
-                            provider: resolved.notification_provider,
-                            configured: resolved.notification_configured,
-                          },
+                          ...(notificationsEnabled
+                            ? [
+                                {
+                                  key: "notification",
+                                  provider: resolved.notification_provider,
+                                  configured: resolved.notification_configured,
+                                },
+                              ]
+                            : []),
                         ].map((entry) => {
                           const source = resolved.sources[entry.key] ?? "none";
                           return (

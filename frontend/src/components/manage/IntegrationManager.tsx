@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { useIsDemoWorkspace } from "@/hooks/useIsDemoWorkspace";
+import { useNotificationsEnabled } from "@/hooks/useNotificationsEnabled";
 import { verifixApi } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import {
@@ -28,6 +30,7 @@ import type {
   IntegrationRecord,
 } from "@/lib/types";
 import { StatusBadge } from "@/components/StatusBadge";
+import { DemoModeNotice } from "@/components/DemoModeBadge";
 import {
   Banner,
   Field,
@@ -183,6 +186,11 @@ export function IntegrationManager() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<IntegrationRecord | null>(null);
   const [form, setForm] = useState<Record<string, string>>(DEFAULTS.vcs);
+  const isDemo = useIsDemoWorkspace();
+  const notificationsEnabled = useNotificationsEnabled();
+  const categories = notificationsEnabled
+    ? CATEGORIES
+    : CATEGORIES.filter((entry) => entry.id !== "notifications");
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -198,11 +206,15 @@ export function IntegrationManager() {
   }, [category]);
 
   useEffect(() => {
+    if (category === "notifications" && !notificationsEnabled) {
+      setCategory("vcs");
+      return;
+    }
     setFormOpen(false);
     setEditing(null);
     setForm(DEFAULTS[category]);
     void load();
-  }, [category, load]);
+  }, [category, load, notificationsEnabled]);
 
   const openCreate = () => {
     setEditing(null);
@@ -336,7 +348,7 @@ export function IntegrationManager() {
           <button
             type="button"
             onClick={() => void connect("github")}
-            disabled={busy !== null}
+            disabled={busy !== null || isDemo}
             className={secondaryButtonClass}
           >
             {busy === "connect:github" ? (
@@ -349,7 +361,7 @@ export function IntegrationManager() {
           <button
             type="button"
             onClick={() => void connect("sentry")}
-            disabled={busy !== null}
+            disabled={busy !== null || isDemo}
             className={secondaryButtonClass}
           >
             {busy === "connect:sentry" ? (
@@ -359,15 +371,30 @@ export function IntegrationManager() {
             )}
             Connect Sentry
           </button>
-          <button type="button" onClick={openCreate} className={primaryButtonClass}>
+          <button
+            type="button"
+            onClick={openCreate}
+            disabled={isDemo}
+            className={`${primaryButtonClass} disabled:opacity-50`}
+          >
             <Plus className="h-3.5 w-3.5" />
             New integration
           </button>
         </div>
       </div>
 
-      <div className="grid gap-1 border-b border-slate-800/80 bg-slate-900/30 p-2 sm:grid-cols-4">
-        {CATEGORIES.map(({ id, label, detail, Icon }) => (
+      {isDemo ? (
+        <div className="border-b border-slate-800/80 px-4 py-3">
+          <DemoModeNotice />
+        </div>
+      ) : null}
+
+      <div
+        className={`grid gap-1 border-b border-slate-800/80 bg-slate-900/30 p-2 ${
+          categories.length === 4 ? "sm:grid-cols-4" : "sm:grid-cols-3"
+        }`}
+      >
+        {categories.map(({ id, label, detail, Icon }) => (
           <button
             key={id}
             type="button"
@@ -583,7 +610,7 @@ export function IntegrationManager() {
                   <button
                     type="button"
                     onClick={() => void test(item)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || isDemo}
                     className={secondaryButtonClass}
                   >
                     {busy === `test:${item.id}` ? (
@@ -596,7 +623,7 @@ export function IntegrationManager() {
                   <button
                     type="button"
                     onClick={() => openEdit(item)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || isDemo}
                     className={secondaryButtonClass}
                   >
                     <Pencil className="h-3.5 w-3.5" />
@@ -605,7 +632,7 @@ export function IntegrationManager() {
                   <button
                     type="button"
                     onClick={() => void remove(item)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || isDemo}
                     className={dangerButtonClass}
                   >
                     {busy === `delete:${item.id}` ? (

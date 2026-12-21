@@ -1,0 +1,109 @@
+{
+  "generated_from": "one completed bundled run (orders-api promo crash)",
+  "pr_mode": "simulated",
+  "showcase_pr_url": null,
+  "incident": {
+    "incident_id": "demo0000promo0000000000000000ab",
+    "fingerprint": "demo-promo-fingerprint",
+    "source": "sentry",
+    "service_name": "orders-api",
+    "environment": "production",
+    "exception_type": "TypeError",
+    "error_summary": "'NoneType' object is not subscriptable",
+    "trace_id": "demo0000promo0000000000000000tr",
+    "repo_url": "haiser1/verifix-demo-target",
+    "base_commit": "HEAD",
+    "occurrence_count": 3,
+    "status": "awaiting_approval",
+    "stack_trace": "Traceback (most recent call last):\n  File \"app/main.py\", line 44, in create_order_endpoint\n    return orders.create_order(request)\n  File \"app/orders.py\", line 23, in create_order\n    promo_code = request.promo[\"code\"]\nTypeError: 'NoneType' object is not subscriptable",
+    "top_frames": [
+      {
+        "filename": "app/main.py",
+        "function": "create_order_endpoint",
+        "lineno": 44,
+        "in_app": true,
+        "context_line": "return orders.create_order(request)"
+      },
+      {
+        "filename": "app/orders.py",
+        "function": "create_order",
+        "lineno": 23,
+        "in_app": true,
+        "context_line": "promo_code = request.promo[\"code\"]"
+      }
+    ]
+  },
+  "run": {
+    "run_id": "demo0000promo0000000000000000run",
+    "status": "awaiting_approval",
+    "attempt_count": 1,
+    "confidence_score": 0.91,
+    "pr_mode": "simulated",
+    "pr_url": null,
+    "branch_name": "fix/demo-promo000",
+    "pr_title": "fix: TypeError in incident demo0000",
+    "is_draft": false
+  },
+  "reproduction": {
+    "script_path": "tests/test_repro_promo.py",
+    "expected_failure": "TypeError: 'NoneType' object is not subscriptable",
+    "snippet": "from app.main import app\nfrom fastapi.testclient import TestClient\n\n\ndef test_order_without_promo_does_not_crash() -> None:\n    client = TestClient(app)\n    response = client.post(\n        \"/api/orders\",\n        json={\n            \"customer_id\": \"cust_42\",\n            \"currency\": \"USD\",\n            \"items\": [{\"sku\": \"sku_1\", \"unit_price_cents\": 1999, \"quantity\": 2}],\n            \"promo\": None,\n        },\n    )\n    assert response.status_code == 200\n    assert response.json()[\"discount_cents\"] == 0\n"
+  },
+  "patch_diff": "diff --git a/app/orders.py b/app/orders.py\n--- a/app/orders.py\n+++ b/app/orders.py\n@@ -20,7 +20,8 @@ def create_order(request: OrderDraft) -> OrderResult:\n     subtotal = sum(item.unit_price_cents * item.quantity for item in request.items)\n-    promo_code = request.promo[\"code\"]\n+    promo = request.promo or {}\n+    promo_code = promo.get(\"code\", \"\")\n     discount = promo_discount(subtotal, promo_code)\n     total = subtotal - discount\n",
+  "patch_summary": "Default the missing promo mapping to {} and read the code with .get(\"code\", \"\") so an order without a promo does not crash.",
+  "verification": {
+    "baseline_command": "pytest -q",
+    "exit_code": 0,
+    "tests_passed": 6,
+    "tests_failed": 0,
+    "new_regressions": 0,
+    "pre_existing_failures": 0,
+    "summary": "Baseline differential suite passed: the reproduction test fails before the patch and passes after it, with no new regressions against the captured baseline.",
+    "stdout": "6 passed in 1.68s"
+  },
+  "pr_body": "## VeriFix automated incident fix\n\n| Field | Value |\n| --- | --- |\n| Incident | `demo0000promo0000000000000000ab` |\n| Exception | `TypeError`: 'NoneType' object is not subscriptable |\n| Repro verified | yes |\n| Tests passed | yes |\n| Attempts | 1 |\n| Confidence | 0.91 |\n\n### Root cause hypothesis\n\n`request.promo` is optional in the order payload, but `create_order` indexes it directly, so an order without a promo code raises `TypeError`.\n\n### Reproduction\n\nRegression test `tests/test_repro_promo.py` failed before the patch and passes after it.\n\n### Patch summary\n\nDefault the missing promo mapping to `{}` and read the code with `.get(\"code\", \"\")`.\n\n### Files changed\n\n- `app/orders.py`\n- `tests/test_repro_promo.py`\n\n### Verification\n\nBaseline differential suite: no new regressions, the reproduction test passes.\n\n---\n\nThis is a **simulated** preview recorded by the Demo Workspace. No branch and no pull request were created on GitHub.\n",
+  "trace": [
+    {
+      "node": "ingest",
+      "event_type": "node_end",
+      "message": "Incident ingested, scrubbed, and deduplicated",
+      "duration_ms": 41
+    },
+    {
+      "node": "triage",
+      "event_type": "node_end",
+      "message": "Root cause hypothesis: promo is optional but indexed directly",
+      "duration_ms": 2180
+    },
+    {
+      "node": "reproducer",
+      "event_type": "node_end",
+      "message": "Reproduction test failed before the patch (isolated sandbox)",
+      "duration_ms": 5120
+    },
+    {
+      "node": "patcher",
+      "event_type": "node_end",
+      "message": "Patch applied to app/orders.py",
+      "duration_ms": 1640
+    },
+    {
+      "node": "verifier",
+      "event_type": "sandbox_output",
+      "message": "pytest: 6 passed, 0 failed",
+      "duration_ms": 4230
+    },
+    {
+      "node": "verifier",
+      "event_type": "node_end",
+      "message": "Baseline differential suite passed with no new regressions",
+      "duration_ms": 6110
+    },
+    {
+      "node": "open_pr",
+      "event_type": "node_end",
+      "message": "Simulated pull request preview ready locally; no branch or pull request was created on GitHub",
+      "duration_ms": 12
+    }
+  ]
+}

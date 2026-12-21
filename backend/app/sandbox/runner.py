@@ -105,7 +105,7 @@ def _workspace_archive(workspace: Path, *, include_node_modules: bool = False) -
             relative = path.relative_to(workspace)
             if any(part in excluded for part in relative.parts):
                 continue
-            if path.is_file():
+            if path.is_dir() or path.is_file():
                 archive.add(
                     path,
                     arcname=relative.as_posix(),

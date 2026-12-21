@@ -1,6 +1,6 @@
-import { ShieldCheck } from "lucide-react";
 import Link from "next/link";
 
+import { VeriFixMark } from "@/components/VeriFixMark";
 import { AuthCta } from "./AuthCta";
 import { GithubMark } from "./GithubMark";
 
@@ -23,8 +23,8 @@ export function Navbar() {
           aria-label="VeriFix home"
           className="group flex items-center gap-2.5"
         >
-          <span className="relative inline-flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-300/25 bg-gradient-to-br from-cyan-300/20 to-emerald-300/[0.04] text-cyan-200 transition group-hover:border-cyan-300/40">
-            <ShieldCheck className="h-4 w-4" />
+          <span className="relative inline-flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-300/25 bg-gradient-to-br from-cyan-300/20 to-emerald-300/[0.04] text-cyan-100 transition group-hover:border-cyan-300/40">
+            <VeriFixMark className="h-6 w-6" />
             <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
           </span>
           <span className="flex flex-col leading-none">

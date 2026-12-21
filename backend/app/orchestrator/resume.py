@@ -93,6 +93,10 @@ def retry_state(
             "last_error_hash": "",
             "test_passed": False,
             "pr_url": None,
+            "pr_mode": "real",
+            "pr_title": "",
+            "pr_body": "",
+            "is_draft": False,
             "status": _STAGE_STATUS[stage],
         }
     )
@@ -110,6 +114,7 @@ def retry_state(
                 "verification_stdout": "",
                 "verification_stderr": "",
                 "last_failed_tests": [],
+                "branch_name": "",
             }
         )
 

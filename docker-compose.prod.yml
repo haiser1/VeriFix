@@ -30,6 +30,11 @@ services:
       SANDBOX_NANO_CPUS: 1000000000
       SANDBOX_PIDS_LIMIT: 256
       SANDBOX_MAX_OUTPUT_CHARS: 200000
+      # Demo Workspace dry-run policy (local PR preview unless set to true).
+      DEMO_OPEN_REAL_PR: ${DEMO_OPEN_REAL_PR:-false}
+      DEMO_SHOWCASE_PR_URL: ${DEMO_SHOWCASE_PR_URL:-}
+      # Outbound notification integrations stay hidden until finished.
+      ENABLE_NOTIFICATION_INTEGRATIONS: ${ENABLE_NOTIFICATION_INTEGRATIONS:-false}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - workspace_data:/var/lib/verifix/workspaces

@@ -236,6 +236,38 @@ async def get_optional_workspace(
     return await _resolve_membership(session, user.id, requested, require=False)
 
 
+DEMO_WORKSPACE_FORBIDDEN = (
+    "This action is disabled in the demo workspace. Create a real workspace to "
+    "configure integrations or keys."
+)
+
+
+async def require_real_workspace(
+    tenant: Annotated[TenantContext, Depends(get_current_tenant)],
+) -> TenantContext:
+    """Reject external configuration mutations inside a demo workspace.
+
+    Demo workspaces are seeded and read-only for anything that reaches outside
+    the workspace (connectors, API keys, members, repo-backed projects). Core
+    evaluation flows - incidents, traces, and local approve/reject - stay open.
+    """
+    if tenant.workspace.is_demo:
+        raise AuthError(status.HTTP_403_FORBIDDEN, DEMO_WORKSPACE_FORBIDDEN)
+    return tenant
+
+
+async def require_real_workspace_pair(
+    workspace_pair: Annotated[
+        tuple[Workspace, WorkspaceMember], Depends(get_current_workspace)
+    ],
+) -> tuple[Workspace, WorkspaceMember]:
+    """Connector-install variant of :func:`require_real_workspace`."""
+    workspace, _ = workspace_pair
+    if workspace.is_demo:
+        raise AuthError(status.HTTP_403_FORBIDDEN, DEMO_WORKSPACE_FORBIDDEN)
+    return workspace_pair
+
+
 async def get_current_tenant(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],

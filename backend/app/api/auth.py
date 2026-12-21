@@ -306,10 +306,13 @@ async def read_current_user(
             "slug": workspace.slug,
             "plan_tier": workspace.plan_tier,
             "role": membership.role,
+            "is_demo": workspace.is_demo,
         }
         for workspace, membership in rows.all()
     ]
     active_workspace = workspace_pair[0] if workspace_pair is not None else None
+    active_membership = workspace_pair[1] if workspace_pair is not None else None
+    settings = _settings(request)
     has_projects = False
     if active_workspace is not None:
         has_projects = (
@@ -329,8 +332,22 @@ async def read_current_user(
         "active_workspace_id": (
             str(active_workspace.id) if active_workspace is not None else None
         ),
+        "has_workspace": bool(workspaces),
+        "active_workspace": (
+            {
+                "id": str(active_workspace.id),
+                "name": active_workspace.name,
+                "slug": active_workspace.slug,
+                "plan_tier": active_workspace.plan_tier,
+                "role": active_membership.role if active_membership is not None else None,
+                "is_demo": active_workspace.is_demo,
+            }
+            if active_workspace is not None
+            else None
+        ),
         "workspaces": workspaces,
         "has_projects": has_projects,
+        "notifications_enabled": settings.enable_notification_integrations,
     }
 
 
@@ -417,6 +434,7 @@ async def create_workspace(
             "slug": workspace.slug,
             "plan_tier": workspace.plan_tier,
             "role": "owner",
+            "is_demo": workspace.is_demo,
         },
     )
     set_session_cookie(
@@ -444,6 +462,7 @@ async def list_workspaces(
         "slug": workspace.slug,
         "plan_tier": workspace.plan_tier,
         "role": membership.role,
+        "is_demo": workspace.is_demo,
         "joined_at": membership.joined_at.isoformat(),
     }
 

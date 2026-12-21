@@ -19,6 +19,7 @@ from app.config import Settings
 from app.core.auth import (
     get_current_user,
     get_current_workspace,
+    require_real_workspace_pair,
     resolve_session_workspace,
 )
 from app.core.security import encrypt_secret, make_secret_hint
@@ -69,7 +70,7 @@ async def sentry_install_url(
     request: Request,
     user: Annotated[User, Depends(get_current_user)],
     workspace_pair: Annotated[
-        tuple[Workspace, WorkspaceMember], Depends(get_current_workspace)
+        tuple[Workspace, WorkspaceMember], Depends(require_real_workspace_pair)
     ],
     return_to: Annotated[str | None, Query(max_length=512)] = None,
 ) -> dict[str, Any]:

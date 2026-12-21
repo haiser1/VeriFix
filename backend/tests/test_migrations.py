@@ -115,7 +115,56 @@ async def test_chain_creates_the_full_schema(tmp_path: Path) -> None:
     } <= _columns(url, "observability_integrations")
     assert "workspace_id" in _columns(url, "projects")
     assert "workspace_id" in _columns(url, "incidents")
+    assert "is_demo" in _columns(url, "workspaces")
+    assert "is_demo" in _columns(url, "projects")
+    assert {"pr_mode", "pr_title", "pr_body", "is_draft"} <= _columns(url, "remediation_runs")
     assert "ix_projects_sandbox_profile_id" in _indexes(url, "projects")
+
+
+@pytest.mark.asyncio
+async def test_demo_revision_keeps_existing_rows_real(tmp_path: Path) -> None:
+    """A run written before the demo revision keeps pr_mode = 'real'."""
+    url = f"sqlite:///{tmp_path / 'demo_upgrade.db'}"
+    command.upgrade(alembic_config(url), "0003_legacy_integration_data")
+
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "INSERT INTO remediation_runs ("
+                    "run_id, incident_id, thread_id, status, attempt_count,"
+                    " confidence_score, failure_reason, event_count, created_at,"
+                    " updated_at, workspace_id) VALUES ('run-legacy',"
+                    " 'incident-1', 'thread-1', 'awaiting_approval', 1, 0.9, '',"
+                    " 2, '2026-01-01', '2026-01-01',"
+                    " '00000000000000000000000000000002')"
+                )
+            )
+    finally:
+        engine.dispose()
+
+    _upgrade(url)
+
+    engine = sa.create_engine(url)
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                sa.text(
+                    "SELECT pr_mode, pr_url, is_draft FROM remediation_runs"
+                    " WHERE run_id = 'run-legacy'"
+                )
+            ).one()
+            workspace_demo = connection.execute(
+                sa.text("SELECT is_demo FROM workspaces WHERE slug = 'default'")
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+    assert row[0] == "real"
+    assert row[1] is None
+    assert row[2] in (0, False)
+    assert workspace_demo in (0, False)
 
 
 @pytest.mark.asyncio
@@ -132,7 +181,7 @@ async def test_chain_is_idempotent(tmp_path: Path) -> None:
             ).scalar()
     finally:
         engine.dispose()
-    assert revision == "0003_legacy_integration_data"
+    assert revision == "0005_project_unique_scope"
 
 
 @pytest.mark.asyncio

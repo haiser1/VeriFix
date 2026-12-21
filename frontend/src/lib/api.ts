@@ -1,6 +1,7 @@
 import type {
   DemoScenario,
   DemoSimulationResponse,
+  DemoWorkspaceResponse,
   GitHubRepository,
   HitlDecisionResponse,
   Incident,
@@ -114,6 +115,11 @@ export const verifixApi = {
       method: "POST",
       body: JSON.stringify({ name }),
     });
+  },
+
+  /** Idempotent: creates (or reuses) the demo workspace and activates it. */
+  createDemoWorkspace(): Promise<DemoWorkspaceResponse> {
+    return request("/api/v1/workspaces/demo", { method: "POST" });
   },
 
   githubInstallUrl(returnTo?: string): Promise<{ install_url: string }> {

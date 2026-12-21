@@ -123,6 +123,31 @@ Phase 4 (live trace UI and human approval):
   It ingests a seeded promo, FX, or inventory payload, deduplicates through the
   existing path, and optionally queues remediation.
 
+Demo Workspace and the read-only `/demo` replay:
+
+- `POST /api/v1/workspaces/demo` idempotently creates one isolated Demo
+  Workspace per signed-in user: a `verifix-demo` project and a sample incident
+  already at the review gate, so the Command Center is never empty. The caller's
+  session switches to it and the response carries the Command Center URL.
+- Demo workspaces are read-only for anything that leaves the workspace
+  (GitHub/Sentry installs, BYOK keys, member invites, repo-backed projects):
+  those endpoints answer `403`. Incidents, traces, the seeded scenario injector,
+  and local `approve`/`reject` keep working.
+- `DEMO_OPEN_REAL_PR=false` (the default) makes the PR stage a **dry run**: no
+  branch, commit, PR, close-PR, or delete-branch call is made to GitHub. The run
+  persists a complete local preview (`pr_mode="simulated"`, `pr_url=NULL`, plus
+  `branch_name`, `pr_title`, `pr_body`, `is_draft`) built by the same title/body
+  builder a real PR uses. Set `DEMO_OPEN_REAL_PR=true` to open a real draft PR
+  against the configured demo target repo instead (`pr_mode="real"`).
+- `DEMO_SHOWCASE_PR_URL` optionally links a real, previously recorded PR
+  (`https://github.com/<owner>/<repo>/pull/<n>`); it is returned as
+  `showcase_pr_url` on simulated runs and is never written into `pr_url`.
+- `GET /demo` is a static, read-only replay of one completed run from a
+  checked-in JSON fixture. It needs no session, calls no API, and launches a
+  private interactive demo workspace through a `Sign in with GitHub` button.
+- The single-concurrency demo queue is protected: injecting a scenario while a
+  demo run is already `queued`/`running` answers `429`.
+
 Phase 5 (multi-tenant auth, connectors, and hardening):
 
 - Multi-tenant workspaces with GitHub OAuth2 login and an HS256 HttpOnly
@@ -497,6 +522,10 @@ root `.env` used by Compose):
 ```bash
 # .env / backend/.env
 ENABLE_DEMO_ENDPOINTS=true
+# Demo Workspace dry-run policy: local PR preview (default) or a real PR.
+DEMO_OPEN_REAL_PR=false
+# Optional link to a real recorded PR, shown next to simulated previews.
+DEMO_SHOWCASE_PR_URL=
 ```
 
 The buttons require an active project (or `DEFAULT_REPO_URL`) so remediation can
