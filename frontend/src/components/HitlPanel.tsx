@@ -88,8 +88,9 @@ export function HitlPanel({
             </button>
           </div>
           <p className="text-[10px] leading-4 text-amber-200/50">
-            Approval records an auditable decision. It does not merge the pull
-            request; merging remains a GitHub action.
+            {run.pr_mode === "simulated"
+              ? "Approval records an auditable decision against the local preview. Nothing is sent to GitHub in Demo Mode."
+              : "Approval records an auditable decision. It does not merge the pull request; merging remains a GitHub action."}
           </p>
         </div>
       </section>
@@ -106,7 +107,9 @@ export function HitlPanel({
         <p className="mt-2 text-xs leading-5 text-emerald-100/70">
           {run.failure_reason
             ? run.failure_reason
-            : "The remediation is approved. Review and merge the pull request on GitHub."}
+            : run.pr_mode === "simulated"
+              ? "The simulated remediation is approved. The local preview stays in the demo workspace; nothing was sent to GitHub."
+              : "The remediation is approved. Review and merge the pull request on GitHub."}
         </p>
       </section>
     );

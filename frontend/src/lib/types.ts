@@ -46,6 +46,11 @@ export interface RemediationRun {
   attempt_count: number;
   confidence_score: number;
   pr_url: string | null;
+  pr_mode: PrMode;
+  pr_title: string | null;
+  pr_body: string | null;
+  is_draft: boolean;
+  showcase_pr_url: string | null;
   branch_name: string | null;
   failure_reason: string;
   event_count: number;
@@ -54,6 +59,9 @@ export interface RemediationRun {
   finished_at: string | null;
   updated_at: string;
 }
+
+/** "real" is a GitHub pull request; "simulated" is a local demo preview. */
+export type PrMode = "real" | "simulated";
 
 export interface RemediationRunListResponse {
   items: RemediationRun[];
@@ -92,6 +100,7 @@ export interface HitlDecisionResponse {
   decision: "approved" | "rejected";
   status: IncidentStatus;
   pr_url: string | null;
+  pr_mode: PrMode;
   pr_closed: boolean;
   message: string;
 }
@@ -222,6 +231,7 @@ export interface Project {
   test_command_override: string | null;
   auto_remediate: boolean;
   is_active: boolean;
+  is_demo: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -315,6 +325,7 @@ export interface WorkspaceSummary {
   slug: string;
   plan_tier: string;
   role: string;
+  is_demo: boolean;
 }
 
 export interface SessionUser {
@@ -325,8 +336,18 @@ export interface SessionUser {
   avatar_url: string | null;
   created_at: string;
   active_workspace_id: string | null;
+  has_workspace: boolean;
+  active_workspace: WorkspaceSummary | null;
   workspaces: WorkspaceSummary[];
   has_projects: boolean;
+  notifications_enabled?: boolean;
+}
+
+export interface DemoWorkspaceResponse {
+  workspace_id: string;
+  project_id: string;
+  is_demo: boolean;
+  redirect_to: string;
 }
 
 export interface GitHubRepository {

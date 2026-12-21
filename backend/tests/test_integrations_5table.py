@@ -74,7 +74,7 @@ def test_security_helpers_hint_and_mask_detection() -> None:
 async def test_create_4_integrations_link_to_project_and_resolve(
     session_factory: SessionFactory,
 ) -> None:
-    settings = _settings()
+    settings = _settings(enable_notification_integrations=True)
     configure_encryption(settings)
     app = create_app(
         settings=settings,
@@ -322,7 +322,7 @@ async def test_connection_tester_updates_status_and_webhook_hmac(
     session_factory: SessionFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    settings = _settings()
+    settings = _settings(enable_notification_integrations=True)
     configure_encryption(settings)
     app = create_app(
         settings=settings,

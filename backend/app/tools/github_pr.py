@@ -79,6 +79,9 @@ class PullRequestResult:
     draft: bool
     head_branch: str
     base_branch: str
+    # Only the local preview fills these; the GitHub response does not echo them.
+    title: str = ""
+    body: str = ""
 
 
 def parse_repo_slug(repo_url: str) -> tuple[str, str]:
@@ -118,6 +121,11 @@ def should_open_as_draft(
     threshold: float = 0.85,
 ) -> bool:
     return confidence_score < threshold or touches_sensitive_files(files_changed)
+
+
+def incident_pr_title(context: IncidentPRContext) -> str:
+    """The deterministic PR title for one incident."""
+    return f"fix: {context.exception_type} in incident {context.incident_id[:8]}"
 
 
 def build_pr_body(
@@ -165,6 +173,36 @@ def build_pr_body(
     )
 
 
+def build_local_pr_preview(
+    context: IncidentPRContext,
+    settings: Settings,
+    config: ResolvedProjectConfig,
+    *,
+    head_branch: str,
+    base_branch: str | None = None,
+) -> PullRequestResult:
+    """Build the local preview of the PR a demo workspace would have opened.
+
+    It reuses the real title/body/draft policy so the preview matches what the
+    GitHub path produces, but it performs no network call. ``url`` is empty and
+    ``number`` is ``0`` because no pull request exists on GitHub.
+    """
+    is_draft, reasons = incident_draft_decision(
+        context,
+        settings,
+        threshold=config.confidence_threshold,
+    )
+    return PullRequestResult(
+        number=0,
+        url="",
+        draft=is_draft,
+        head_branch=head_branch,
+        base_branch=base_branch or config.default_branch or settings.github_pr_base_branch,
+        title=incident_pr_title(context),
+        body=build_pr_body(context, reasons),
+    )
+
+
 class GitHubPRClient:
     def __init__(
         self,
@@ -206,7 +244,7 @@ class GitHubPRClient:
             self._settings,
             threshold=self._config.confidence_threshold,
         )
-        title = f"fix: {context.exception_type} in incident {context.incident_id[:8]}"
+        title = incident_pr_title(context)
         body = build_pr_body(context, reasons)
         existing = await self.find_open_pull_request(repo_url, head_branch)
         if existing is not None:

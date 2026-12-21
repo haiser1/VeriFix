@@ -65,6 +65,10 @@ services:
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-4096}
       AGENT_MAX_TOOL_CHARS: ${AGENT_MAX_TOOL_CHARS:-12000}
       ENABLE_DEMO_ENDPOINTS: ${ENABLE_DEMO_ENDPOINTS:-true}
+      ENABLE_NOTIFICATION_INTEGRATIONS: ${ENABLE_NOTIFICATION_INTEGRATIONS:-false}
+      # Demo Workspace dry-run policy (local PR preview unless set to true).
+      DEMO_OPEN_REAL_PR: ${DEMO_OPEN_REAL_PR:-false}
+      DEMO_SHOWCASE_PR_URL: ${DEMO_SHOWCASE_PR_URL:-}
       # Multi-tenant sign-in and the 1-click connectors.
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-10080}

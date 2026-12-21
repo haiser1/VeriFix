@@ -15,7 +15,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
-from app.core.auth import get_current_user, get_current_workspace
+from app.core.auth import (
+    get_current_user,
+    get_current_workspace,
+    require_real_workspace_pair,
+)
 from app.db import get_db_session
 from app.integrations.github_app import GitHubAppError, GitHubAppService
 from app.models import User, VcsIntegration, Workspace, WorkspaceMember
@@ -58,7 +62,7 @@ async def github_install_url(
     request: Request,
     user: Annotated[User, Depends(get_current_user)],
     workspace_pair: Annotated[
-        tuple[Workspace, WorkspaceMember], Depends(get_current_workspace)
+        tuple[Workspace, WorkspaceMember], Depends(require_real_workspace_pair)
     ],
     return_to: Annotated[str | None, Query(max_length=512)] = None,
 ) -> dict[str, Any]:

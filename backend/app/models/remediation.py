@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -27,6 +27,13 @@ class RemediationRun(TenantScopedMixin, Base):
     confidence_score: Mapped[float] = mapped_column(Float, default=0.0)
     pr_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     branch_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # "real" for a GitHub pull request, "simulated" for the local preview a
+    # demo workspace persists without touching GitHub. pr_url stays NULL for a
+    # simulated PR.
+    pr_mode: Mapped[str] = mapped_column(String(16), default="real")
+    pr_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pr_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_draft: Mapped[bool] = mapped_column(Boolean, default=False)
     failure_reason: Mapped[str] = mapped_column(Text, default="")
     event_count: Mapped[int] = mapped_column(Integer, default=0)
 

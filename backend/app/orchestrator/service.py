@@ -294,6 +294,10 @@ class RemediationService:
             run.failure_reason = ""
             run.pr_url = None
             run.branch_name = None
+            run.pr_mode = "real"
+            run.pr_title = None
+            run.pr_body = None
+            run.is_draft = False
             run.attempt_count = 0
             run.confidence_score = 0.0
             run.started_at = None
@@ -591,6 +595,7 @@ class RemediationService:
                     pr_url=values.get("pr_url"),
                     branch_name=values.get("branch_name"),
                     failure_reason=str(values.get("failure_reason", "")),
+                    pr_values=_pr_values(values),
                 )
                 return RemediationResult(
                     incident_id=incident_id,
@@ -685,6 +690,7 @@ class RemediationService:
                     branch_name=values.get("branch_name"),
                     finished_at=None,
                     updated_at=now,
+                    **_pr_values(values),
                 )
             )
             await session.execute(
@@ -782,6 +788,7 @@ class RemediationService:
         pr_url: str | None,
         branch_name: str | None,
         failure_reason: str,
+        pr_values: dict[str, Any] | None = None,
     ) -> None:
         now = utcnow()
         async with self._session_factory() as session:
@@ -797,6 +804,7 @@ class RemediationService:
                     failure_reason=failure_reason[:8000],
                     finished_at=now,
                     updated_at=now,
+                    **(pr_values or {}),
                 )
             )
             await session.execute(
@@ -934,6 +942,16 @@ def _sentry_token_provider(
     )
 
 
+def _pr_values(values: dict[str, Any]) -> dict[str, Any]:
+    """The pull-request metadata a graph run persisted for the human gate."""
+    return {
+        "pr_mode": str(values.get("pr_mode") or "real"),
+        "pr_title": values.get("pr_title") or None,
+        "pr_body": values.get("pr_body") or None,
+        "is_draft": bool(values.get("is_draft", False)),
+    }
+
+
 def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:
     run_id = uuid4().hex
     return RemediationRun(
@@ -1034,6 +1052,10 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "confidence_components": {},
         "test_diff": None,
         "pr_url": None,
+        "pr_mode": "real",
+        "pr_title": "",
+        "pr_body": "",
+        "is_draft": False,
         "status": "triaging",
         "trace_events": [],
         "stack_trace": incident.stack_trace,

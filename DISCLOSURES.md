@@ -104,6 +104,13 @@ ok/error status; the webhook URL remains encrypted.
   environment or a per-project token stored Fernet-encrypted in PostgreSQL. Raw
   tokens are never logged or returned by the API; responses only contain masked
   values.
+- **Demo Workspace PR policy.** A demo workspace makes no GitHub write call
+  while `DEMO_OPEN_REAL_PR=false` (the default): the PR stage persists a local
+  preview (`pr_mode="simulated"`, `pr_url=NULL`) and never creates a branch,
+  commit, or pull request. `DEMO_SHOWCASE_PR_URL` is an optional display-only
+  link to a real recorded pull request; it is validated as a GitHub PR URL and is
+  never stored in `pr_url`. The static `/demo` replay page renders a checked-in
+  JSON fixture and calls no API.
 - **GitHub App** (`https://api.github.com/app/installations/<id>` and
   `.../access_tokens`) is used for the 1-click connector. The App's RSA private
   key signs a short-lived RS256 App JWT; the backend exchanges it for a
@@ -139,3 +146,14 @@ ok/error status; the webhook URL remains encrypted.
 - No model weights, training data, or proprietary datasets are bundled with this
   repository. Ingestion, patch validation, sandbox execution, and Git operations
   are deterministic and local.
+
+## Brand assets
+
+The VeriFix logo (mark, glyph, lockups, favicons, and PNG exports under
+`frontend/public/brand/` and `frontend/src/app/`) is original artwork authored
+for this repository. The mark is hand-built SVG geometry — an open verification
+ring (cyan to emerald) enclosing a check — and is not derived from any
+third-party icon set or logo. The wordmark is the project name set in **Noto
+Sans Bold** (SIL Open Font License 1.1, https://fonts.google.com/noto) and
+converted to SVG outlines, so the shipped logo carries no font dependency.
+

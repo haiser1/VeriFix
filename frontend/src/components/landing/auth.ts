@@ -33,12 +33,13 @@ export function useAuthState(): AuthState {
         }
         const session = (await response.json()) as {
           workspaces?: unknown[];
+          has_workspace?: boolean;
           has_projects?: boolean;
         };
-        const ready =
-          Array.isArray(session.workspaces) &&
-          session.workspaces.length > 0 &&
-          session.has_projects === true;
+        const hasWorkspace =
+          session.has_workspace === true ||
+          (Array.isArray(session.workspaces) && session.workspaces.length > 0);
+        const ready = hasWorkspace && session.has_projects === true;
         if (!cancelled) setState(ready ? "signed-in" : "needs-workspace");
       })
       .catch(() => {

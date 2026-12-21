@@ -95,6 +95,10 @@ class IncidentState(TypedDict, total=False):
     test_diff: str | None
     rejected_test_diff: str
     pr_url: str | None
+    pr_mode: Literal["real", "simulated"]
+    pr_title: str
+    pr_body: str
+    is_draft: bool
     resume_from: str
     status: AgentStatus
     trace_events: Annotated[list[TraceEvent], operator.add]

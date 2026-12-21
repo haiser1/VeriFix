@@ -5,7 +5,17 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -61,6 +71,16 @@ class Workspace(Base):
     """A tenant boundary owning projects, integrations, and sandbox profiles."""
 
     __tablename__ = "workspaces"
+    __table_args__ = (
+        # At most one demo workspace per owner (PostgreSQL only; the endpoint
+        # also re-reads on IntegrityError, which covers SQLite).
+        Index(
+            "uq_workspaces_owner_demo",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("is_demo = true"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128))
@@ -71,6 +91,9 @@ class Workspace(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
     )
+    # A demo workspace is seeded, read-only for external configuration, and
+    # never opens a real pull request unless DEMO_OPEN_REAL_PR is on.
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
     )

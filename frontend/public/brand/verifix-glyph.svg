@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="VeriFix">
+  <title>VeriFix</title>
+  <!--
+    Original VeriFix glyph, authored for this repository: an open verification
+    ring (cyan -> emerald) enclosing a check. The check inherits currentColor so
+    it can sit on the app's badge backgrounds. Not derived from any icon set.
+  -->
+  <defs>
+    <linearGradient id="vfRing" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <path d="M52.85 22.28A23 23 0 1 1 37.95 9.78" fill="none" stroke="url(#vfRing)" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M18.5 32.5l8.5 8.5L45.5 22.5" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

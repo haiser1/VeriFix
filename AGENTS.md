@@ -166,6 +166,31 @@ stop for human approval at each phase gate.
     - Sandbox containers receive only `app.sandbox.runner.SAFE_RUNTIME_ENV`;
       the GitHub token stays on the host-side HTTP client.
 
+## Demo Workspace rules
+
+1. **Isolation.** The Demo Workspace (`workspaces.is_demo`) is seeded, one per
+   owner, and read-only for anything that leaves the workspace. Guard those
+   endpoints with `require_real_workspace` (tenant endpoints) or
+   `require_real_workspace_pair` (connector install endpoints): connector
+   installs, BYOK keys/secrets, and repo-backed project mutations answer `403`.
+   Incidents, traces, the seeded scenario injector, and local `approve`/`reject`
+   stay open.
+2. **Dry-run PR policy.** With `DEMO_OPEN_REAL_PR=false` (the default) a demo
+   workspace MUST NOT call any GitHub write API (create ref/branch, commit,
+   push, create PR, close PR, delete branch). The PR stage reuses the real
+   title/body/draft builder, persists `pr_mode="simulated"` with
+   `pr_url=NULL`, and hands the incident to the human review gate. Every GitHub
+   write call must be behind `settings.demo_open_real_pr`, including `reject`'s
+   close-PR path.
+3. **Showcase link.** `DEMO_SHOWCASE_PR_URL` is display-only. Validate it as
+   `https://github.com/<owner>/<repo>/pull/<n>` and never store it in
+   `pr_url`; expose it as `showcase_pr_url` on simulated responses only.
+4. **Queue protection.** The demo queue is single-concurrency: refuse a new
+   seeded remediation with `429` while a demo run is `queued`/`running`.
+5. **Static replay.** `GET /demo` on the frontend renders a checked-in JSON
+   fixture. It must not call the API, read cookies, touch the database, or
+   expose sandbox triggers.
+
 ## Phase gate
 
 Phase 1 through Phase 4 are implemented. Phase 5 (hardening, deployment, and

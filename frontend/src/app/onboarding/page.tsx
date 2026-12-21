@@ -1,11 +1,13 @@
 "use client";
 
-import { Loader2, ShieldCheck } from "lucide-react";
+import { Loader2, ShieldCheck, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 
 import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
+import { VeriFixMark } from "@/components/VeriFixMark";
+import { useNotificationsEnabled } from "@/hooks/useNotificationsEnabled";
 import {
   Banner,
   Field,
@@ -35,6 +37,7 @@ type RepoOption = GitHubRepository & { vcsIntegrationId: string };
 
 export default function OnboardingPage() {
   const router = useRouter();
+  const notificationsEnabled = useNotificationsEnabled();
   const [session, setSession] = useState<SessionUser | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -42,6 +45,7 @@ export default function OnboardingPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [workspaceName, setWorkspaceName] = useState("");
+  const [choice, setChoice] = useState<"demo" | "real" | null>(null);
 
   const [projectName, setProjectName] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
@@ -89,7 +93,23 @@ export default function OnboardingPage() {
   }, []);
 
   const activeWorkspaceId = session?.active_workspace_id ?? null;
-  const needsWorkspace = session !== null && session.workspaces.length === 0;
+  const hasWorkspace = session?.has_workspace === true;
+  const hasProjects = session?.has_projects === true;
+  const activeIsDemo = session?.active_workspace?.is_demo === true;
+  // A demo workspace is read-only, so "Create a real workspace" must still
+  // walk through workspace + project setup instead of redirecting away.
+  const needsWorkspace = !hasWorkspace || activeIsDemo;
+
+  // A user who already has a real workspace goes straight to their dashboard.
+  useEffect(() => {
+    if (loadingSession || session === null) return;
+    if (hasWorkspace && hasProjects && !activeIsDemo) {
+      router.replace("/projects");
+    } else if (hasWorkspace && !activeIsDemo) {
+      // A workspace without a project continues the existing project flow.
+      setChoice("real");
+    }
+  }, [activeIsDemo, hasProjects, hasWorkspace, loadingSession, router, session]);
 
   useEffect(() => {
     if (!activeWorkspaceId) return;
@@ -99,7 +119,9 @@ export default function OnboardingPage() {
       verifixApi.listIntegrations("vcs"),
       verifixApi.listIntegrations("observability"),
       verifixApi.listIntegrations("llm"),
-      verifixApi.listIntegrations("notifications"),
+      notificationsEnabled
+        ? verifixApi.listIntegrations("notifications")
+        : Promise.resolve([]),
     ])
       .then(async ([vcsList, obsList, llmList, notifList]) => {
         if (cancelled) return;
@@ -144,7 +166,7 @@ export default function OnboardingPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeWorkspaceId]);
+  }, [activeWorkspaceId, notificationsEnabled]);
 
   useEffect(() => {
     if (!observabilityId) {
@@ -181,6 +203,9 @@ export default function OnboardingPage() {
           ? {
               ...current,
               active_workspace_id: workspace.id,
+              has_workspace: true,
+              has_projects: false,
+              active_workspace: workspace,
               workspaces: [...current.workspaces, workspace],
             }
           : current,
@@ -190,6 +215,19 @@ export default function OnboardingPage() {
     } catch (requestError) {
       setError(messageFromError(requestError));
     } finally {
+      setBusy(null);
+    }
+  };
+
+  const openDemoWorkspace = async () => {
+    setBusy("demo");
+    setError(null);
+    setNotice(null);
+    try {
+      const demo = await verifixApi.createDemoWorkspace();
+      router.push(demo.redirect_to);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
       setBusy(null);
     }
   };
@@ -325,8 +363,8 @@ export default function OnboardingPage() {
             aria-label="VeriFix projects overview"
             className="flex items-center gap-3 transition hover:opacity-90"
           >
-            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
-              <ShieldCheck className="h-5 w-5" />
+            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-100">
+              <VeriFixMark className="h-7 w-7" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
             </span>
             <div>
@@ -358,6 +396,62 @@ export default function OnboardingPage() {
 
           {loadingSession ? (
             <LoadingCard label="Loading your workspace…" />
+          ) : session === null ? (
+            <LoadingCard label="Redirecting to sign in…" />
+          ) : choice === null && needsWorkspace ? (
+            <section className="grid gap-4 sm:grid-cols-2">
+              <div className="flex flex-col rounded-2xl border border-cyan-500/30 bg-cyan-500/[0.05] p-6">
+                <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300">
+                  <Sparkles className="h-5 w-5" />
+                </span>
+                <h2 className="mt-4 text-lg font-semibold text-slate-100">
+                  Try Demo Workspace
+                </h2>
+                <p className="mt-2 flex-1 text-sm leading-6 text-slate-400">
+                  An isolated workspace with a seeded incident already at the
+                  review gate. Watch the full pipeline, approve or reject the
+                  patch, and inspect the local pull request preview. Nothing
+                  touches GitHub and no integration keys are needed.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void openDemoWorkspace()}
+                  disabled={busy !== null}
+                  className={`${primaryButtonClass} mt-5`}
+                >
+                  {busy === "demo" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {busy === "demo" ? "Preparing demo…" : "Open Demo Workspace"}
+                </button>
+              </div>
+
+              <div className="flex flex-col rounded-2xl border border-slate-800/80 bg-slate-950/60 p-6">
+                <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-700 bg-slate-900 text-slate-300">
+                  <ShieldCheck className="h-5 w-5" />
+                </span>
+                <h2 className="mt-4 text-lg font-semibold text-slate-100">
+                  Create Real Workspace
+                </h2>
+                <p className="mt-2 flex-1 text-sm leading-6 text-slate-500">
+                  Connect a GitHub repository, a Sentry project, and an LLM
+                  provider. VeriFix will open real pull requests for human
+                  review and keep your production incident history separate.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setChoice("real")}
+                  disabled={busy !== null}
+                  className={`${secondaryButtonClass} mt-5`}
+                >
+                  Create real workspace
+                </button>
+              </div>
+            </section>
+          ) : needsWorkspace && choice === "demo" ? (
+            <LoadingCard label="Preparing your demo workspace…" />
           ) : needsWorkspace ? (
             <section className="rounded-2xl border border-slate-800/80 bg-slate-950/60 p-6 sm:p-8">
               <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-cyan-300">
@@ -389,16 +483,26 @@ export default function OnboardingPage() {
                     className={inputClass}
                   />
                 </Field>
-                <button
-                  type="submit"
-                  disabled={busy !== null || !workspaceName.trim()}
-                  className={`${primaryButtonClass} mt-4`}
-                >
-                  {busy === "workspace" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : null}
-                  Create workspace
-                </button>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={busy !== null || !workspaceName.trim()}
+                    className={primaryButtonClass}
+                  >
+                    {busy === "workspace" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    Create workspace
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChoice(null)}
+                    disabled={busy !== null}
+                    className="text-xs text-slate-500 transition hover:text-slate-300"
+                  >
+                    Back to the demo option
+                  </button>
+                </div>
               </form>
             </section>
           ) : session ? (
@@ -536,23 +640,25 @@ export default function OnboardingPage() {
                     )}
                   </Field>
 
-                  <Field
-                    label="Notification integration"
-                    hint="Where VeriFix sends approval and remediation updates."
-                  >
-                    <select
-                      value={notificationId}
-                      onChange={(event) => setNotificationId(event.target.value)}
-                      className={inputClass}
+                  {notificationsEnabled ? (
+                    <Field
+                      label="Notification integration"
+                      hint="Where VeriFix sends approval and remediation updates."
                     >
-                      <option value="">Use environment fallback</option>
-                      {notifications.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name} ({item.provider})
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
+                      <select
+                        value={notificationId}
+                        onChange={(event) => setNotificationId(event.target.value)}
+                        className={inputClass}
+                      >
+                        <option value="">Use environment fallback</option>
+                        {notifications.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} ({item.provider})
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  ) : null}
                 </div>
 
                 <div>

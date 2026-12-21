@@ -14,7 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.sandboxes import _build_in_background
 from app.config import Settings
-from app.core.auth import get_current_tenant
+from app.core.auth import get_current_tenant, require_real_workspace
 from app.core.config_resolver import (
     ConfigResolutionError,
     resolve_project_config,
@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
+# Demo workspaces never create or edit repo-backed projects.
+RealTenantDep = Annotated[TenantContext, Depends(require_real_workspace)]
 
 
 async def _verify_fk_targets(
@@ -99,7 +101,7 @@ async def create_project(
     request: Request,
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> ProjectRead:
     await _verify_fk_targets(
         session,
@@ -213,7 +215,7 @@ async def update_project(
     request: Request,
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> ProjectRead:
     record = await session.scalar(
         select(Project).where(
@@ -297,7 +299,7 @@ async def update_project(
 async def delete_project(
     project_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await session.scalar(
         select(Project).where(

@@ -77,10 +77,10 @@ export default function LandingPage() {
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
               <AuthCta />
               <Link
-                href="/login"
+                href="/demo"
                 className="inline-flex items-center justify-center rounded-xl border border-white/10 bg-white/[0.03] px-5 py-3 text-sm font-medium text-slate-200 transition hover:border-cyan-300/30 hover:bg-white/[0.06]"
               >
-                Sign in manually
+                View read-only demo
               </Link>
             </div>
           </div>

@@ -23,6 +23,7 @@ from app.models import (
     Project,
     SandboxProfile,
     VcsIntegration,
+    Workspace,
 )
 
 ConfigSource = Literal["database", "env", "none"]
@@ -109,6 +110,9 @@ class ResolvedProjectConfig(BaseModel):
     confidence_threshold: float = 0.85
     test_command_override: str | None = None
     auto_remediate: bool = True
+    # True for a seeded demo tenant: pull requests are previewed locally
+    # instead of being opened on GitHub (see ``settings.demo_open_real_pr``).
+    is_demo: bool = False
 
     vcs: ResolvedVcsConfig = Field(default_factory=ResolvedVcsConfig)
     observability: ResolvedObservabilityConfig = Field(default_factory=ResolvedObservabilityConfig)
@@ -443,6 +447,7 @@ async def resolve_project_record(
         else effective.pr_confidence_threshold,
         test_command_override=project.test_command_override,
         auto_remediate=project.auto_remediate,
+        is_demo=project.is_demo or await _workspace_is_demo(db, project.workspace_id),
         vcs=await _resolve_vcs_with_tokens(
             project.vcs_integration, effective, sources, redis
         ),
@@ -458,6 +463,14 @@ async def resolve_project_record(
         sandbox=_resolve_project_sandbox(project),
         sources=sources,
     )
+
+
+async def _workspace_is_demo(db: AsyncSession | None, workspace_id: UUID | None) -> bool:
+    """True when the project belongs to a demo workspace."""
+    if db is None or workspace_id is None:
+        return False
+    workspace = await db.get(Workspace, workspace_id)
+    return bool(workspace is not None and workspace.is_demo)
 
 
 def resolve_env_fallback(
@@ -535,10 +548,13 @@ async def resolve_project_config(
         project = result.scalar_one_or_none()
 
     if project is None:
-        return resolve_env_fallback(
+        fallback = resolve_env_fallback(
             effective,
             repo_url=normalized_repo or repo_url or None,
             service_name=service_name,
         )
+        if await _workspace_is_demo(db, workspace_id):
+            return fallback.model_copy(update={"workspace_id": workspace_id, "is_demo": True})
+        return fallback
 
     return await resolve_project_record(project, effective, db=db, redis=redis)

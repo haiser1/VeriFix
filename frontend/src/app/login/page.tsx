@@ -1,9 +1,10 @@
 "use client";
 
-import { Loader2, ShieldCheck } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 
+import { VeriFixMark } from "@/components/VeriFixMark";
 import { API_BASE, verifixApi } from "@/lib/api";
 import type { SessionUser } from "@/lib/types";
 
@@ -47,8 +48,8 @@ function LoginPanel() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#060a11] px-4">
       <div className="w-full max-w-md rounded-2xl border border-slate-800/80 bg-slate-950/60 p-8 text-center">
-        <span className="relative mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
-          <ShieldCheck className="h-6 w-6" />
+        <span className="relative mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-100">
+          <VeriFixMark className="h-8 w-8" />
         </span>
         <h1 className="mt-5 text-xl font-semibold text-slate-100">
           Sign in to VeriFix

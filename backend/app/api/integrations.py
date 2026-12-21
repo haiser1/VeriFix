@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_tenant
+from app.core.auth import get_current_tenant, require_real_workspace
 from app.core.repo import RepoUrlError, normalize_repo_slug
 from app.core.security import (
     SecretDecryptionError,
@@ -52,8 +52,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
 TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
+RealTenantDep = Annotated[TenantContext, Depends(require_real_workspace)]
 
 IntegrationCategory = Literal["vcs", "observability", "llm", "notifications"]
+
+
+def require_notification_integrations(request: Request) -> None:
+    """Hide outbound notification endpoints while the feature flag is off."""
+    settings = request.app.state.settings
+    if not settings.enable_notification_integrations:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Feature not enabled",
+        )
 
 
 def _encrypt_pair(raw: str | None) -> tuple[str | None, str | None]:
@@ -160,7 +171,7 @@ async def list_vcs_integrations(
 async def create_vcs_integration(
     payload: VcsIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> VcsIntegrationRead:
     encrypted_token, token_hint = _encrypt_pair(payload.token)
     record = VcsIntegration(
@@ -194,7 +205,7 @@ async def update_vcs_integration(
     integration_id: UUID,
     payload: VcsIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> VcsIntegrationRead:
     record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration", tenant)
     if payload.name is not None:
@@ -218,7 +229,7 @@ async def update_vcs_integration(
 async def delete_vcs_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await _get_or_404(session, VcsIntegration, integration_id, "VCS integration", tenant)
     await session.delete(record)
@@ -251,7 +262,7 @@ async def list_observability_integrations(
 async def create_observability_integration(
     payload: ObservabilityIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> ObservabilityIntegrationRead:
     encrypted_token, token_hint = _encrypt_pair(payload.api_token)
     encrypted_webhook, _ = _encrypt_pair(payload.webhook_secret)
@@ -304,7 +315,7 @@ async def update_observability_integration(
     integration_id: UUID,
     payload: ObservabilityIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> ObservabilityIntegrationRead:
     record = await _get_or_404(
         session,
@@ -345,7 +356,7 @@ async def update_observability_integration(
 async def delete_observability_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await _get_or_404(
         session,
@@ -384,7 +395,7 @@ async def list_llm_integrations(
 async def create_llm_integration(
     payload: LlmIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> LlmIntegrationRead:
     encrypted_key, api_key_hint = _encrypt_pair(payload.api_key)
     record = LlmIntegration(
@@ -419,7 +430,7 @@ async def update_llm_integration(
     integration_id: UUID,
     payload: LlmIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> LlmIntegrationRead:
     record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration", tenant)
     if payload.name is not None:
@@ -445,7 +456,7 @@ async def update_llm_integration(
 async def delete_llm_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await _get_or_404(session, LlmIntegration, integration_id, "LLM integration", tenant)
     await session.delete(record)
@@ -457,7 +468,11 @@ async def delete_llm_integration(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/notifications", response_model=list[NotificationIntegrationRead])
+@router.get(
+    "/notifications",
+    response_model=list[NotificationIntegrationRead],
+    dependencies=[Depends(require_notification_integrations)],
+)
 async def list_notification_integrations(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
@@ -474,11 +489,12 @@ async def list_notification_integrations(
     "/notifications",
     response_model=NotificationIntegrationRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_notification_integrations)],
 )
 async def create_notification_integration(
     payload: NotificationIntegrationCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> NotificationIntegrationRead:
     encrypted_url, webhook_hint = _encrypt_pair(payload.webhook_url)
     record = NotificationIntegration(
@@ -497,6 +513,7 @@ async def create_notification_integration(
 @router.get(
     "/notifications/{integration_id}",
     response_model=NotificationIntegrationRead,
+    dependencies=[Depends(require_notification_integrations)],
 )
 async def get_notification_integration(
     integration_id: UUID,
@@ -516,16 +533,18 @@ async def get_notification_integration(
 @router.put(
     "/notifications/{integration_id}",
     response_model=NotificationIntegrationRead,
+    dependencies=[Depends(require_notification_integrations)],
 )
 @router.patch(
     "/notifications/{integration_id}",
     response_model=NotificationIntegrationRead,
+    dependencies=[Depends(require_notification_integrations)],
 )
 async def update_notification_integration(
     integration_id: UUID,
     payload: NotificationIntegrationUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> NotificationIntegrationRead:
     record = await _get_or_404(
         session,
@@ -552,11 +571,12 @@ async def update_notification_integration(
 @router.delete(
     "/notifications/{integration_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_notification_integrations)],
 )
 async def delete_notification_integration(
     integration_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await _get_or_404(
         session,
@@ -593,9 +613,11 @@ async def test_integration_connection(
     integration_id: UUID,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
     repo_url: Annotated[str | None, Query()] = None,
 ) -> IntegrationTestResponse:
+    if category == "notifications":
+        require_notification_integrations(request)
     now = utcnow()
     if category == "vcs":
         record = await _get_or_404(

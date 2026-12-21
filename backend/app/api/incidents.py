@@ -31,8 +31,8 @@ from app.schemas import (
     IncidentTraceResponse,
     RemediationEventRead,
     RemediationRunListResponse,
-    RemediationRunRead,
     RemediationStartResponse,
+    remediation_run_read,
 )
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -78,6 +78,7 @@ async def get_incident(
 @router.get("/{incident_id}/runs", response_model=RemediationRunListResponse)
 async def list_remediation_runs(
     incident_id: str,
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -94,8 +95,12 @@ async def list_remediation_runs(
         .order_by(RemediationRun.created_at.desc())
         .limit(limit)
     )
+    showcase = request.app.state.settings.validated_demo_showcase_pr_url
     return RemediationRunListResponse(
-        items=[RemediationRunRead.model_validate(run) for run in result.scalars()],
+        items=[
+            remediation_run_read(run, showcase_pr_url=showcase)
+            for run in result.scalars()
+        ],
         total=int(total or 0),
     )
 

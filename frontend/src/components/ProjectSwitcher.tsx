@@ -3,6 +3,7 @@
 import {
   Check,
   ChevronDown,
+  FlaskConical,
   FolderGit2,
   Loader2,
   LogOut,
@@ -105,6 +106,18 @@ export function ProjectSwitcher({
     } catch (requestError) {
       setError(messageFromError(requestError));
     } finally {
+      setBusy(null);
+    }
+  };
+
+  const openDemoWorkspace = async () => {
+    setBusy("demo");
+    setError(null);
+    try {
+      const demo = await verifixApi.createDemoWorkspace();
+      window.location.assign(demo.redirect_to);
+    } catch (requestError) {
+      setError(messageFromError(requestError));
       setBusy(null);
     }
   };
@@ -252,6 +265,21 @@ export function ProjectSwitcher({
                     Create a workspace first to add a project.
                   </p>
                 )}
+                {session.active_workspace?.is_demo !== true ? (
+                  <button
+                    type="button"
+                    onClick={() => void openDemoWorkspace()}
+                    disabled={busy !== null}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-xs text-slate-400 transition hover:bg-slate-900 hover:text-cyan-200 disabled:opacity-50"
+                  >
+                    {busy === "demo" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FlaskConical className="h-3.5 w-3.5 text-cyan-300/70" />
+                    )}
+                    Try Demo Workspace
+                  </button>
+                ) : null}
               </section>
 
               <section className="border-t border-slate-800 p-2">

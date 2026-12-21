@@ -25,6 +25,7 @@ from app.api import (
     sandboxes,
     stream,
     webhooks,
+    workspaces,
 )
 from app.config import Settings, get_settings
 from app.core.logging_config import (
@@ -143,6 +144,7 @@ def create_app(
     app.include_router(integrations.router, prefix="/api/v1")
     app.include_router(projects.router, prefix="/api/v1")
     app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(workspaces.router, prefix="/api/v1")
     app.include_router(integrations_github.router, prefix="/api/v1")
     app.include_router(integrations_sentry.router, prefix="/api/v1")
 

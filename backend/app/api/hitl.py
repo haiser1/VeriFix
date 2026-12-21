@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings
 from app.core.auth import get_current_tenant
 from app.core.config_resolver import ConfigResolutionError, resolve_project_config
+from app.core.notifications import dispatch_notification
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import Incident, RemediationEvent, RemediationRun, utcnow
@@ -97,7 +98,10 @@ async def _decide(
     pr_closed = False
     close_error = ""
 
-    if decision == "rejected" and run.pr_url:
+    # A demo workspace never calls GitHub: its PR is a local preview, and a
+    # missing GitHub App token must not fail the decision either.
+    demo_dry_run = tenant.workspace.is_demo and not request.app.state.settings.demo_open_real_pr
+    if decision == "rejected" and run.pr_url and not demo_dry_run:
         pr_closed, close_error = await _close_rejected_pr(
             session, request.app.state.settings, incident, run
         )
@@ -119,11 +123,12 @@ async def _decide(
         run_id=run.run_id,
         node="hitl",
         event_type="status",
-        message=_decision_message(decision, run.pr_url, pr_closed, close_error),
+        message=_decision_message(decision, run.pr_url, pr_closed, close_error, run.pr_mode),
         data={
             "decision": decision,
             "reason": reason,
             "pr_url": run.pr_url,
+            "pr_mode": run.pr_mode,
             "pr_closed": pr_closed,
             "pr_close_error": close_error,
         },
@@ -148,14 +153,34 @@ async def _decide(
 
     await RedisEventPublisher(getattr(request.app.state, "redis", None)).emit(event)
 
+    settings = request.app.state.settings
+    if settings.enable_notification_integrations:
+        try:
+            config = await resolve_project_config(
+                session,
+                incident.repo_url,
+                settings,
+                service_name=incident.service_name,
+                workspace_id=incident.workspace_id,
+            )
+        except ConfigResolutionError:
+            config = None
+        await dispatch_notification(
+            settings,
+            config=config,
+            message=_decision_message(decision, run.pr_url, pr_closed, close_error, run.pr_mode),
+            event=f"remediation.{new_status}",
+        )
+
     return HitlDecisionResponse(
         incident_id=incident_id,
         run_id=run.run_id,
         decision=decision,
         status=new_status,
         pr_url=run.pr_url,
+        pr_mode=run.pr_mode,
         pr_closed=pr_closed,
-        message=_decision_message(decision, run.pr_url, pr_closed, close_error),
+        message=_decision_message(decision, run.pr_url, pr_closed, close_error, run.pr_mode),
     )
 
 
@@ -219,12 +244,21 @@ def _decision_message(
     pr_url: str | None,
     pr_closed: bool,
     close_error: str,
+    pr_mode: str = "real",
 ) -> str:
     if decision == "approved":
+        if pr_mode == "simulated":
+            return (
+                "Human review approved the simulated remediation. No pull "
+                "request exists on GitHub; the preview stays local to the demo "
+                "workspace."
+            )
         return (
             "Human review approved the remediation. The pull request remains "
             "open for review and merge on GitHub."
         )
+    if pr_mode == "simulated":
+        return "Human review rejected the simulated remediation. No GitHub pull request exists."
     if not pr_url:
         return "Human review rejected the remediation before a pull request opened."
     if pr_closed:

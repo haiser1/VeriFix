@@ -4,12 +4,14 @@ import {
   Box,
   FolderGit2,
   GitBranch,
-  ShieldCheck,
 } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { ProjectSwitcher } from "@/components/ProjectSwitcher";
+import { VeriFixMark } from "@/components/VeriFixMark";
+import { DemoModeBadge } from "@/components/DemoModeBadge";
+import { useIsDemoWorkspace } from "@/hooks/useIsDemoWorkspace";
 import { IntegrationManager } from "@/components/manage/IntegrationManager";
 import { ProjectManager } from "@/components/manage/ProjectManager";
 import { SandboxManager } from "@/components/manage/SandboxManager";
@@ -33,6 +35,7 @@ function isTab(value: string | null): value is TabId {
 
 export default function ManagePage() {
   const [tab, setTab] = useState<TabId>("projects");
+  const isDemo = useIsDemoWorkspace();
 
   useEffect(() => {
     const requested = new URL(window.location.href).searchParams.get("tab");
@@ -57,8 +60,8 @@ export default function ManagePage() {
             aria-label="VeriFix projects overview"
             className="flex items-center gap-3 transition hover:opacity-90"
           >
-            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-300">
-              <ShieldCheck className="h-5 w-5" />
+            <span className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-gradient-to-br from-cyan-400/20 to-emerald-400/5 text-cyan-100">
+              <VeriFixMark className="h-7 w-7" />
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]" />
             </span>
             <div>
@@ -76,6 +79,7 @@ export default function ManagePage() {
             </div>
           </Link>
           <div className="flex flex-wrap items-center gap-2">
+            {isDemo ? <DemoModeBadge /> : null}
             <ProjectSwitcher />
           </div>
         </div>
