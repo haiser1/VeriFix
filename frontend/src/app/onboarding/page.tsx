@@ -329,7 +329,7 @@ export default function OnboardingPage() {
         name: projectName.trim(),
         repo_url: repoUrl.trim() || null,
         default_branch: defaultBranch.trim() || "main",
-        service_name: null,
+        service_name: projectName.trim() || null,
         observability_project_slug: sentrySlug || null,
         vcs_integration_id: vcsIntegrationId || null,
         observability_integration_id: observabilityId || null,

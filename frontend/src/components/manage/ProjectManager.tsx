@@ -433,9 +433,11 @@ export function ProjectManager() {
               <Field label="Repositories" hint="From the linked GitHub App install.">
                 <select
                   value={
-                    githubRepos.some((item) => item.html_url === form.repo_url)
-                      ? form.repo_url
-                      : ""
+                    githubRepos.find(
+                      (item) =>
+                        item.html_url === form.repo_url ||
+                        item.full_name === form.repo_url,
+                    )?.html_url ?? ""
                   }
                   onChange={(event) => {
                     if (event.target.value === "__connect_github__") {
@@ -445,7 +447,7 @@ export function ProjectManager() {
                     const repo = githubRepos.find(
                       (item) => item.html_url === event.target.value,
                     );
-                    update("repo_url", event.target.value);
+                    update("repo_url", repo ? repo.full_name : event.target.value);
                     if (repo) {
                       update("default_branch", repo.default_branch);
                       if (!form.name) {
@@ -486,18 +488,8 @@ export function ProjectManager() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Observability project slug">
-                <input
-                  value={form.observability_project_slug}
-                  onChange={(event) =>
-                    update("observability_project_slug", event.target.value)
-                  }
-                  placeholder="orders-api"
-                  className={inputClass}
-                />
-              </Field>
-              {sentryProjects.length > 0 ? (
-                <Field label="Sentry projects" hint="From the linked Sentry install.">
+              {form.observability_integration_id ? (
+                <Field label="Sentry project" hint="From the linked Sentry install.">
                   <select
                     value={form.observability_project_slug}
                     onChange={(event) =>
@@ -506,6 +498,14 @@ export function ProjectManager() {
                     className={inputClass}
                   >
                     <option value="">Select a Sentry project…</option>
+                    {form.observability_project_slug &&
+                    !sentryProjects.some(
+                      (project) => project.slug === form.observability_project_slug,
+                    ) ? (
+                      <option value={form.observability_project_slug}>
+                        {form.observability_project_slug} (not in this organization)
+                      </option>
+                    ) : null}
                     {sentryProjects.map((project) => (
                       <option key={project.id} value={project.slug}>
                         {project.name} ({project.slug})
@@ -513,7 +513,21 @@ export function ProjectManager() {
                     ))}
                   </select>
                 </Field>
-              ) : null}
+              ) : (
+                <Field
+                  label="Observability project slug"
+                  hint="Sentry project slug, not the organization slug."
+                >
+                  <input
+                    value={form.observability_project_slug}
+                    onChange={(event) =>
+                      update("observability_project_slug", event.target.value)
+                    }
+                    placeholder="orders-api"
+                    className={inputClass}
+                  />
+                </Field>
+              )}
               <Field label="Branch prefix">
                 <input
                   value={form.branch_prefix}

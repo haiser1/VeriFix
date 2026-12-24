@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from typing import Annotated, Any
 
 from fastapi import (
@@ -93,17 +94,34 @@ def _extract_installation_uuid(payload: dict[str, Any]) -> str | None:
     return None
 
 
+_SENTRY_PROJECT_URL = re.compile(r"/projects/([^/]+)/([^/]+)(?:/|$)")
+
+
 def _extract_sentry_project_slug(payload: dict[str, Any]) -> str | None:
-    """Read the Sentry project slug from the payload."""
+    """Read the Sentry project slug from the payload.
+
+    Issue webhooks carry ``data.issue.project.slug``; event alert and error
+    webhooks only carry it in the resource URL
+    (``/api/0/projects/<org>/<project>/events/<id>/``).
+    """
     data = payload.get("data")
-    if isinstance(data, dict):
-        issue = data.get("issue")
-        if isinstance(issue, dict):
-            project = issue.get("project")
-            if isinstance(project, dict):
-                slug = project.get("slug")
-                if isinstance(slug, str) and slug.strip():
-                    return slug.strip()
+    if not isinstance(data, dict):
+        return None
+    for key in ("issue", "event", "error"):
+        resource = data.get(key)
+        if not isinstance(resource, dict):
+            continue
+        project = resource.get("project")
+        if isinstance(project, dict):
+            slug = project.get("slug")
+            if isinstance(slug, str) and slug.strip():
+                return slug.strip()
+        for url_key in ("url", "web_url", "permalink", "issue_url"):
+            url = resource.get(url_key)
+            if isinstance(url, str):
+                match = _SENTRY_PROJECT_URL.search(url)
+                if match:
+                    return match.group(2)
     return None
 
 
