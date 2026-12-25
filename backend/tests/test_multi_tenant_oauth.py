@@ -1019,6 +1019,68 @@ async def test_sentry_public_webhook_routes_to_installation_workspace(
 
 
 @pytest.mark.asyncio
+async def test_sentry_event_alert_webhook_routes_by_project_url(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    """Event alert payloads carry the project slug only in the resource URL."""
+    settings = test_app.state.settings
+    settings.sentry_client_secret = "sentry-webhook-client-secret"
+    workspace, _ = await _make_workspace(session_factory, "url-hook")
+
+    async with session_factory() as session:
+        integration = ObservabilityIntegration(
+            workspace_id=workspace.id,
+            name="Sentry",
+            provider="sentry",
+            auth_mode="sentry_app",
+            installation_uuid="url-install",
+            org_slug="acme",
+            encrypted_api_token=encrypt_secret("token-1234"),
+            token_expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        session.add(integration)
+        await session.flush()
+        session.add(
+            Project(
+                workspace_id=workspace.id,
+                name="Orders",
+                repo_url="acme/orders",
+                service_name="orders-api",
+                observability_project_slug="orders-project",
+                observability_integration_id=integration.id,
+            )
+        )
+        await session.commit()
+
+    payload = make_sentry_payload()
+    payload["action"] = "triggered"
+    payload["installation"] = {"uuid": "url-install"}
+    payload["data"]["event"]["url"] = (
+        "https://sentry.io/api/0/projects/acme/orders-project/events/" + "a" * 32 + "/"
+    )
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    signature = hmac.new(b"sentry-webhook-client-secret", raw, hashlib.sha256).hexdigest()
+
+    response = await client.post(
+        "/api/v1/webhooks/sentry",
+        content=raw,
+        headers={
+            "content-type": "application/json",
+            "Sentry-Hook-Signature": signature,
+            "Sentry-Hook-Resource": "event_alert",
+        },
+    )
+    assert response.status_code == 202
+    async with session_factory() as session:
+        incident = await session.get(Incident, response.json()["incident_id"])
+        assert incident is not None
+        assert incident.workspace_id == workspace.id
+        assert incident.service_name == "orders-api"
+
+
+@pytest.mark.asyncio
 async def test_sentry_public_issue_webhook_stores_snapshot_without_api_call(
     client: httpx.AsyncClient,
     test_app: FastAPI,

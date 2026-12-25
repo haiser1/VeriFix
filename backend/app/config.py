@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
     log_json: bool = True
+    # Sentry reporting for this backend (errors, traces, logs). Disabled when empty.
+    sentry_dsn: str = ""
+    sentry_traces_sample_rate: float = 0.1
 
     database_url: str = "postgresql+asyncpg://verifix:verifix@localhost:55432/verifix"
     redis_url: str = "redis://localhost:6379/0"

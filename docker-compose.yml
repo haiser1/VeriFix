@@ -41,6 +41,10 @@ services:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: INFO
       LOG_JSON: "true"
+      # Backend's own Sentry project; separate from the demo target service's
+      # SENTRY_DSN so backend errors do not land in the monitored project.
+      SENTRY_DSN: ${BACKEND_SENTRY_DSN:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${BACKEND_SENTRY_TRACES_SAMPLE_RATE:-0.1}
       RUN_MIGRATIONS_ON_STARTUP: "true"
       SANDBOX_TIMEOUT_SECONDS: 30
       SANDBOX_MEM_LIMIT: 512m
