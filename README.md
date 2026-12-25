@@ -452,6 +452,21 @@ uv run alembic history               # list the chain
 uv run alembic check                 # detect schema drift against the models
 ```
 
+### Backend Sentry reporting
+
+The backend reports its own errors, traces, and INFO+ logs to Sentry. Set
+`SENTRY_DSN` (and optionally `SENTRY_TRACES_SAMPLE_RATE`, default `0.1`) in the
+backend environment; the Docker Compose backend reads `BACKEND_SENTRY_DSN` and
+`BACKEND_SENTRY_TRACES_SAMPLE_RATE` so the backend's errors do not land in the
+demo target service's Sentry project. Without a DSN, Sentry stays disabled.
+
+Standard library logs at INFO and above go to Sentry Logs, carrying the
+`request_id`, `incident_id`, `run_id`, and `component` bound to the current
+context, and unhandled request exceptions are captured as Sentry issues so
+issue webhook alerts fire. Every event and log is passed through the ingestion
+scrubber before it leaves the process, and request bodies and automatic user
+info collection are disabled.
+
 ### Upgrade and secret-rotation runbook
 
 1. Back up PostgreSQL and keep the existing `VERIFIX_ENCRYPTION_KEY` available.

@@ -20,6 +20,7 @@ dependencies = [
     "langgraph>=0.2",
     "langgraph-checkpoint-postgres>=2.0",
     "psycopg[binary]>=3.2",
+    "sentry-sdk>=3.0",
 ]
 
 [dependency-groups]

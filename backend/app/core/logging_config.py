@@ -81,6 +81,15 @@ _STANDARD_RECORD_ATTRS = frozenset(
 _request_logger = logging.getLogger("app.request")
 
 
+def current_log_context() -> dict[str, str]:
+    """The request/incident/run identifiers bound to the current context."""
+    return {
+        name: value
+        for name, var in _CONTEXT_VARS.items()
+        if (value := var.get()) is not None
+    }
+
+
 @contextlib.contextmanager
 def bind_log_context(**fields: str | None) -> Iterator[None]:
     """Attach request/incident/run identifiers to every log in this context."""

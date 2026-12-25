@@ -37,6 +37,7 @@ from app.core.logging_config import (
 from app.core.security import configure_encryption
 from app.db import SessionFactory, build_engine
 from app.db_migrations import upgrade_to_head
+from app.observability.sentry import capture_exception, configure_sentry
 from app.orchestrator.checkpointer import open_checkpointer
 from app.orchestrator.service import RemediationService, reconcile_interrupted_runs
 from app.schemas import HealthResponse
@@ -123,6 +124,7 @@ def create_app(
         app.state.redis = redis_client
 
     configure_logging(app_settings)
+    configure_sentry(app_settings)
     configure_encryption(app_settings)
 
     app.add_middleware(
@@ -166,6 +168,7 @@ def create_app(
             exc_info=exc,
             extra={"event": "http.unhandled_exception", **request_log_fields(request)},
         )
+        capture_exception(exc)
         return JSONResponse(
             status_code=500,
             content={"detail": "Internal Server Error"},
