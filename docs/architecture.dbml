@@ -1,0 +1,177 @@
+---
+diagram_type: arch
+---
+
+// VeriFix — Self-Healing SRE & Incident Triage Copilot
+// Generated from the repository source. Every element and link carries a
+// `source:` property pointing at the file and line it was read from.
+
+Browser "Operator Browser" as browser
+Internet "Public Internet" as internet
+
+Service "Next.js Frontend" as frontend [type: 'nodejs', source: 'frontend/package.json:14'] {
+  version: '15'
+  Note: 'Command center UI. Client-side fetch + EventSource only, no server-side data access.'
+}
+
+Service "FastAPI Backend" as backend [type: 'python', source: 'backend/app/main.py:48'] {
+  version: '3.12'
+  Note: 'Single process: REST API, webhook ingest, LangGraph orchestrator, SSE stream, sandbox driver.'
+}
+
+Proxy "Caddy TLS Proxy" as caddy [type: 'caddy', source: 'docker-compose.prod.yml:63'] {
+  Note: 'Production only. Terminates HTTPS, reverse-proxies to backend:8000 with flush_interval -1 so SSE is not buffered.'
+}
+
+Database "PostgreSQL" as postgres [type: 'postgres', source: 'docker-compose.yml:5'] {
+  version: '16-alpine'
+  Note: 'Incidents, remediation runs, durable events, workspaces, integrations, LangGraph checkpoints.'
+}
+
+Cache "Redis" as redis [type: 'redis', source: 'docker-compose.yml:22'] {
+  version: '7-alpine'
+  Note: 'Dedup gate, remediation distributed lock, trace pub/sub, OAuth and install state TTLs, GitHub token cache.'
+}
+
+Service "Docker Daemon" as docker [type: 'docker', source: 'docker-compose.yml:93'] {
+  Note: 'Reached over the mounted socket. Builds sandbox images and runs ephemeral containers.'
+}
+
+Agent "Triage Agent" as triage [source: 'backend/app/orchestrator/graph.py:35'] {
+  Note: 'Stage 1. Reads repo and observability evidence, asks the LLM for a root-cause hypothesis. Runs nothing in a sandbox.'
+}
+
+Agent "Reproducer Agent" as reproducer [source: 'backend/app/orchestrator/graph.py:36'] {
+  Note: 'Stage 2. LLM writes a regression test, runs it in the sandbox, confirms it fails for the right reason.'
+}
+
+Agent "Patch Architect" as patcher [source: 'backend/app/orchestrator/graph.py:37'] {
+  Note: 'Stage 3. Captures a test baseline in the sandbox, asks the LLM for a diff, applies it through DiffGuard.'
+}
+
+Agent "Verifier Agent" as verifier [source: 'backend/app/orchestrator/graph.py:38'] {
+  Note: 'Stage 4. Deterministic. Re-runs the repro and the full suite in the sandbox, diffs the JUnit reports.'
+}
+
+Agent "Pull Request Agent" as pull_request [source: 'backend/app/orchestrator/graph.py:39'] {
+  Note: 'Stage 5. Branches, commits, pushes, opens the PR. Simulated in a demo workspace unless DEMO_OPEN_REAL_PR.'
+}
+
+Agent "Escalation Agent" as escalation [source: 'backend/app/orchestrator/graph.py:40'] {
+  Note: 'Terminal. Emits the final trace event and dispatches the outbound notification.'
+}
+
+Container "Sandbox Container" as sandbox [type: 'docker', source: 'backend/app/sandbox/runner.py:197'] {
+  Note: 'network_mode=none, user=verifix, cap_drop=ALL, no-new-privileges, 512m, 1 CPU, 256 pids, tmpfs /tmp. Workspace is tar-streamed in, never a bind mount. Removed with force=True.'
+}
+
+Service "GitHub" as github [type: 'github', source: 'backend/app/config.py:97'] {
+  Note: 'REST API at api.github.com, plus git clone and push over HTTPS. GitHub App installation tokens minted from an RS256 App JWT.'
+}
+
+Service "Sentry" as sentry [type: 'sentry', source: 'backend/app/integrations/sentry_app.py:29'] {
+  Note: 'Public Integration at sentry.io/api/0. Access and refresh tokens stored only as Fernet ciphertext.'
+}
+
+Model "LLM Provider" as llm [type: 'openai', source: 'backend/app/agents/llm.py:213'] {
+  Note: 'OpenAI-compatible chat completions. Provider and model are per-project config, never hardcoded.'
+}
+
+Service "Notification Webhook" as notify [type: 'slack', source: 'backend/app/core/notifications.py:30'] {
+  Note: 'Slack-style webhook, called on escalation and on human reject.'
+}
+
+Service "Demo Target Service" as demo_target [type: 'python', source: 'demo-target-service/app/main.py:25'] {
+  Note: 'Deliberately buggy orders-api that produces the errors Sentry reports. Port 8001.'
+}
+
+Group "Edge" as edge {
+  browser
+  internet
+}
+
+Group "VeriFix Platform" as platform {
+  frontend
+  backend
+  caddy
+  postgres
+  redis
+  docker
+}
+
+Group "Incident Remediation Pipeline" as pipeline {
+  triage
+  reproducer
+  patcher
+  verifier
+  pull_request
+  escalation
+  sandbox
+}
+
+Group "External Systems" as external {
+  github
+  sentry
+  llm
+  notify
+  demo_target
+}
+
+// ---- Edge traffic -----------------------------------------------------------
+
+Link: browser > frontend [proto: HTTPS, source: 'frontend/src/lib/api.ts:55']
+Link: browser > backend [proto: 'text/event-stream', source: 'frontend/src/lib/api.ts:364']
+Link: internet > caddy [proto: HTTPS, source: 'docker-compose.prod.yml:68']
+Link: caddy > backend [proto: HTTP, host: 'backend:8000', source: 'Caddyfile:10']
+
+// ---- Inbound observability --------------------------------------------------
+
+Link: sentry <> backend [proto: HTTPS, source: 'backend/app/api/webhooks.py:323']
+Link: demo_target > backend [proto: HTTP, host: '/api/v1/webhooks/ingest', source: 'demo-target-service/scripts/simulate_incident.py:418']
+
+// ---- Connector callbacks (1-click installs) ---------------------------------
+// GitHub and Sentry both call the backend back (OAuth, app install) and the
+// backend calls their APIs out (REST, git clone/push). GitHub and Sentry each
+// get one link so the canvas stays readable; the callback paths are named on
+// the element notes above.
+
+Link: github <> backend [proto: HTTPS, source: 'backend/app/api/auth.py:192']
+
+// ---- Platform internals ------------------------------------------------------
+
+Link: backend <> postgres [proto: 'asyncpg', source: 'backend/app/db.py:41']
+Link: backend > redis [proto: RESP, source: 'backend/app/main.py:73']
+Link: backend > docker [proto: UNIX, source: 'backend/app/sandbox/builder.py:222']
+
+// ---- Outbound to third parties ----------------------------------------------
+
+Link: backend > llm [proto: HTTPS, host: '/chat/completions', source: 'backend/app/agents/llm.py:213']
+Link: backend > notify [proto: HTTPS, source: 'backend/app/core/notifications.py:30']
+
+// ---- Pipeline ----------------------------------------------------------------
+
+Link: backend > triage [source: 'backend/app/orchestrator/service.py:488']
+Link: triage > llm [proto: HTTPS, source: 'backend/app/agents/triage.py:191']
+Link: triage > sentry [proto: HTTPS, source: 'backend/app/agents/triage.py:266']
+Link: triage > reproducer [source: 'backend/app/orchestrator/graph.py:70']
+Link: reproducer > llm [proto: HTTPS, source: 'backend/app/agents/reproducer.py:115']
+Link: reproducer > sandbox [proto: 'docker exec', source: 'backend/app/agents/reproducer.py:213']
+Link: reproducer > patcher [source: 'backend/app/orchestrator/graph.py:75']
+Link: patcher > llm [proto: HTTPS, source: 'backend/app/agents/patcher.py:94']
+Link: patcher > sandbox [proto: 'docker exec', source: 'backend/app/agents/patcher.py:376']
+Link: patcher <> verifier [source: 'backend/app/orchestrator/graph.py:80']
+Link: verifier > sandbox [proto: 'docker exec', source: 'backend/app/agents/verifier.py:75']
+Link: verifier > pull_request [source: 'backend/app/orchestrator/graph.py:118']
+Link: pull_request > github [proto: HTTPS, host: 'api.github.com', source: 'backend/app/tools/github_pr.py:234']
+Link: pull_request > browser [proto: HTTPS, source: 'backend/app/api/hitl.py:33']
+Link: triage > escalation [source: 'backend/app/orchestrator/graph.py:70']
+Link: reproducer > escalation [source: 'backend/app/orchestrator/graph.py:75']
+Link: escalation > notify [proto: HTTPS, source: 'backend/app/core/notifications.py:30']
+
+// ---- Sandbox image build ------------------------------------------------------
+
+Link: docker > sandbox [proto: 'image build', source: 'backend/app/sandbox/builder.py:214']
+
+Note sbx_note {
+  'Sandbox images are built from a repo-aware SandboxProfile: base image from the ecosystem allowlist, dependency layer from the manifest fingerprint, tagged verifix-sbx-<project-slug>:<hash> and labelled managed_by=verifix. The GitHub token never enters the container; only SAFE_RUNTIME_ENV does.'
+}

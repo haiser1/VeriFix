@@ -25,7 +25,7 @@ and Phase 5 hardening (December 2026)._
 | docker | >=7.0 | Docker Engine SDK for ephemeral sandboxes | Apache-2.0 | https://github.com/docker/docker-py |
 | cryptography | >=42.0 | Fernet encryption for project integration secrets | Apache-2.0 OR BSD-3-Clause | https://github.com/pyca/cryptography |
 | pyjwt | >=2.8 | HS256 session JWT for the multi-tenant sign-in cookie | MIT | https://github.com/jpadilla/pyjwt |
-| sentry-sdk | >=3.0 | Optional Sentry error and log reporting in the demo target service | MIT | https://github.com/getsentry/sentry-python |
+| sentry-sdk | >=3.0 | Optional Sentry error, trace, and log reporting in the backend and the demo target service | MIT | https://github.com/getsentry/sentry-python |
 | langgraph | >=0.2 | Cyclic multi-agent state machine and checkpointing | MIT | https://github.com/langchain-ai/langgraph |
 | langgraph-checkpoint-postgres | >=2.0 | Durable LangGraph checkpoints in PostgreSQL | MIT | https://github.com/langchain-ai/langgraph |
 | psycopg[binary] | >=3.2 | PostgreSQL driver used by the LangGraph checkpointer | LGPL-3.0-only | https://github.com/psycopg/psycopg |
@@ -125,6 +125,18 @@ ok/error status; the webhook URL remains encrypted.
   Fernet-encrypted; the pair is refreshed automatically before the access
   token expires. Inbound hooks are verified with the HMAC-SHA256
   `Sentry-Hook-Signature` against the client secret.
+- **Backend Sentry reporting** (`sentry-sdk`) sends the VeriFix backend's own
+  errors, traces, and INFO-and-above standard-library logs to a user-supplied
+  `SENTRY_DSN`. It is opt-in: with no DSN the SDK is never initialized and
+  nothing leaves the process. The backend uses its own Sentry project
+  (`BACKEND_SENTRY_DSN` in Docker Compose) so backend errors do not land in the
+  monitored demo target service's project. Every event and log passes through
+  the ingestion scrubber before it is sent (`before_send` / `before_send_log`),
+  request bodies are disabled (`max_request_body_size="never"`), automatic
+  user-info collection is disabled (`data_collection={"user_info": False}`),
+  and the log context (`request_id`, `incident_id`, `run_id`, `component`) is
+  attached as attributes. The trace sample rate is user-configurable
+  (`BACKEND_SENTRY_TRACES_SAMPLE_RATE`, default `0.1`).
 - **Observability enrichment APIs** are read-only, bounded HTTP calls to a
   user-configured Sentry-compatible or OTLP-compatible endpoint. Responses are
   scrubbed again before they can reach an LLM. The endpoint and bearer token are
