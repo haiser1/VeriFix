@@ -146,6 +146,12 @@ class SandboxImageBuilder:
             "verifix.ecosystem": profile.ecosystem,
             "verifix.manifest_hash": profile.manifest_hash,
         }
+        # Release the pooled connection before the build. A Docker build takes
+        # minutes, and SQLAlchemy holds a database connection for as long as a
+        # transaction is open, so building inside an open transaction would tie
+        # up a connection for the whole build. The session keeps the loaded
+        # attributes (expire_on_commit is off), so the build still sees them.
+        await db.commit()
         try:
             await self._build_tag(tag, dockerfile, dict(profile.manifest_files or {}), labels)
         except SandboxBuildError:
@@ -244,7 +250,10 @@ class SandboxImageBuilder:
         if exclude_profile_id is not None:
             query = query.where(SandboxProfile.id != exclude_profile_id)
         others = await db.execute(query)
-        if others.first() is not None:
+        in_use = others.first() is not None
+        # Release the pooled connection before Docker I/O.
+        await db.commit()
+        if in_use:
             return False
         return await asyncio.to_thread(self._remove_image_sync, image_tag)
 
@@ -298,6 +307,8 @@ class SandboxImageBuilder:
         """Remove unreferenced managed images and prune dangling layers."""
         result = await db.execute(select(SandboxProfile.cached_image_tag))
         active_tags = {tag for (tag,) in result.all() if tag}
+        # Release the pooled connection before Docker I/O.
+        await db.commit()
         reclaimed = 0
         removed = 0
         try:
@@ -338,6 +349,9 @@ class SandboxImageBuilder:
             return profile.cached_image_tag if profile is not None else None
         if profile is None or not profile.is_repo_detected:
             return profile.cached_image_tag if profile is not None else None
+        # Release the pooled connection before the GitHub calls: a session keeps
+        # its connection for as long as a transaction is open.
+        await db.commit()
         analysis = await self._analyze_project(db, project, ref, settings)
         slug = analysis.project_slug.replace("/", "-")
         if analysis.manifest_hash != profile.manifest_hash or slug != profile.name:
@@ -375,6 +389,8 @@ class SandboxImageBuilder:
             settings=settings,
             workspace_id=getattr(project, "workspace_id", None),
         )
+        # Release the pooled connection before the GitHub API calls.
+        await db.commit()
         analyzer = GitHubRepoAnalyzer(config)
         try:
             return await analyzer.analyze(project.repo_url, ref)

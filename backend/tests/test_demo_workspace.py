@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from app.api.workspaces import DEMO_BASE_COMMIT, DEMO_FINGERPRINT
 from app.config import Settings
 from app.core.auth import create_session_token
 from app.db import SessionFactory
@@ -312,6 +313,57 @@ async def test_demo_simulate_queue_guard_returns_429(
     assert "already queued or running" in blocked.json()["detail"]
 
 
+@pytest.mark.asyncio
+async def test_demo_queued_run_starts_simulated_before_pr_stage(
+    client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    settings_override: Settings,
+) -> None:
+    from app.orchestrator.service import RemediationService
+
+    _, headers, _ = await _sign_in(session_factory)
+    created = await client.post(DEMO_URL, headers=headers)
+    workspace_id = UUID(created.json()["workspace_id"])
+    async with session_factory() as session:
+        for incident_id in ("demo-queued-sim", "demo-queued-real"):
+            session.add(
+                Incident(
+                    incident_id=incident_id,
+                    workspace_id=workspace_id,
+                    fingerprint=f"{incident_id}-fp",
+                    source="sentry",
+                    exception_type="TypeError",
+                    error_summary="pending",
+                    scrubbed_payload={},
+                    status="escalated",
+                )
+            )
+        await session.commit()
+
+    settings_override.demo_open_real_pr = False
+    service = RemediationService(
+        settings=settings_override, session_factory=session_factory, redis=None
+    )
+    try:
+        simulated_id, created_run = await service.enqueue_run("demo-queued-sim")
+        assert created_run is True and simulated_id is not None
+        async with session_factory() as session:
+            simulated = await session.get(RemediationRun, simulated_id)
+        assert simulated is not None
+        assert simulated.status == "queued"
+        assert simulated.pr_mode == "simulated"
+
+        settings_override.demo_open_real_pr = True
+        real_id, created_run = await service.enqueue_run("demo-queued-real")
+        assert created_run is True and real_id is not None
+        async with session_factory() as session:
+            real = await session.get(RemediationRun, real_id)
+        assert real is not None
+        assert real.pr_mode == "real"
+    finally:
+        service.close()
+
+
 class _NullService:
     """Minimal remediation service: the background task must not run a graph."""
 
@@ -362,6 +414,7 @@ async def test_showcase_pr_url_is_returned_for_simulated_runs_only(
     run = runs.json()["items"][0]
     assert run["pr_mode"] == "simulated"
     assert run["showcase_pr_url"] == showcase
+    assert run["queue_max_concurrent"] == test_app.state.settings.queue_max_concurrent
     # The showcase link is never written into pr_url.
     assert run["pr_url"] is None
     async with session_factory() as session:
@@ -445,3 +498,89 @@ def test_demo_repo_url_is_the_bundled_target() -> None:
 
     assert DEMO_SERVICE_NAME == "orders-api"
     assert DEMO_REPO_URL.endswith("verifix-demo-target")
+
+
+@pytest.mark.asyncio
+async def test_demo_workspace_repairs_a_stale_base_commit(
+    client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    settings_override: Settings,
+) -> None:
+    """A demo workspace seeded before the pin existed must repair itself.
+
+    The demo target's default branch has the seeded bug fixed, so an incident
+    pinned to HEAD reproduces nothing. The seed only runs once per workspace, so
+    the stale pin is repaired on access instead of in a data migration.
+    """
+    _, headers, _ = await _sign_in(session_factory)
+    created = await client.post(DEMO_URL, headers=headers)
+    assert created.status_code == 201, created.text
+    workspace_id = UUID(created.json()["workspace_id"])
+
+    # Simulate a workspace seeded by an older release.
+    async with session_factory() as session:
+        incident = await session.scalar(
+            select(Incident).where(
+                Incident.workspace_id == workspace_id,
+                Incident.fingerprint == DEMO_FINGERPRINT,
+            )
+        )
+        assert incident is not None
+        incident.base_commit = "HEAD"
+        await session.commit()
+
+    repaired = await client.post(DEMO_URL, headers=headers)
+    assert repaired.status_code == 201, repaired.text
+
+    async with session_factory() as session:
+        incident = await session.scalar(
+            select(Incident).where(
+                Incident.workspace_id == workspace_id,
+                Incident.fingerprint == DEMO_FINGERPRINT,
+            )
+        )
+
+    assert incident is not None
+    assert incident.base_commit != "HEAD"
+
+    # The repair is idempotent: a second call keeps the pinned commit.
+    again = await client.post(DEMO_URL, headers=headers)
+    assert again.status_code == 201
+    async with session_factory() as session:
+        incident = await session.scalar(
+            select(Incident).where(
+                Incident.workspace_id == workspace_id,
+                Incident.fingerprint == DEMO_FINGERPRINT,
+            )
+        )
+    assert incident is not None
+    assert incident.base_commit == DEMO_BASE_COMMIT
+
+
+@pytest.mark.asyncio
+async def test_demo_incident_is_pinned_to_the_commit_with_the_bug(
+    client: httpx.AsyncClient,
+    session_factory: SessionFactory,
+    settings_override: Settings,
+) -> None:
+    """The demo target's default branch has the seeded bug fixed.
+
+    Cloning HEAD would make the reproduction test pass instead of failing, so
+    the seeded incident must point at the commit that still has the bug.
+    """
+    _, headers, _ = await _sign_in(session_factory)
+    created = await client.post(DEMO_URL, headers=headers)
+    assert created.status_code == 201, created.text
+    workspace_id = UUID(created.json()["workspace_id"])
+
+    async with session_factory() as session:
+        incident = await session.scalar(
+            select(Incident).where(
+                Incident.workspace_id == workspace_id,
+                Incident.fingerprint == DEMO_FINGERPRINT,
+            )
+        )
+
+    assert incident is not None
+    assert incident.base_commit == DEMO_BASE_COMMIT
+    assert incident.base_commit != "HEAD"

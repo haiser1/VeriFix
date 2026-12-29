@@ -98,6 +98,7 @@ class RemediationRunRead(BaseModel):
     branch_name: str | None
     failure_reason: str
     event_count: int
+    queue_max_concurrent: int | None = None
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
@@ -113,12 +114,16 @@ def remediation_run_read(
     run: Any,
     *,
     showcase_pr_url: str | None = None,
+    queue_max_concurrent: int | None = None,
 ) -> RemediationRunRead:
-    """Serialize a run, attaching the configured demo showcase PR link."""
+    """Serialize a run with demo showcase and queue context."""
     data = RemediationRunRead.model_validate(run)
-    if data.pr_mode != "simulated" or not showcase_pr_url:
-        return data
-    return data.model_copy(update={"showcase_pr_url": showcase_pr_url})
+    updates: dict[str, Any] = {}
+    if data.pr_mode == "simulated" and showcase_pr_url:
+        updates["showcase_pr_url"] = showcase_pr_url
+    if queue_max_concurrent is not None:
+        updates["queue_max_concurrent"] = queue_max_concurrent
+    return data.model_copy(update=updates) if updates else data
 
 
 class RemediationEventRead(BaseModel):

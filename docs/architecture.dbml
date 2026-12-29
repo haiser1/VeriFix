@@ -19,7 +19,7 @@ Service "FastAPI Backend" as backend [type: 'python', source: 'backend/app/main.
   Note: 'Single process: REST API, webhook ingest, LangGraph orchestrator, SSE stream, sandbox driver.'
 }
 
-Proxy "Caddy TLS Proxy" as caddy [type: 'caddy', source: 'docker-compose.prod.yml:63'] {
+Proxy "Caddy TLS Proxy" as caddy [type: 'caddy', source: 'docker-compose.prod.yml:97'] {
   Note: 'Production only. Terminates HTTPS, reverse-proxies to backend:8000 with flush_interval -1 so SSE is not buffered.'
 }
 
@@ -28,9 +28,9 @@ Database "PostgreSQL" as postgres [type: 'postgres', source: 'docker-compose.yml
   Note: 'Incidents, remediation runs, durable events, workspaces, integrations, LangGraph checkpoints.'
 }
 
-Cache "Redis" as redis [type: 'redis', source: 'docker-compose.yml:22'] {
+Cache "Redis" as redis [type: 'redis', source: 'docker-compose.prod.yml:13'] {
   version: '7-alpine'
-  Note: 'Dedup gate, remediation distributed lock, trace pub/sub, OAuth and install state TTLs, GitHub token cache.'
+  Note: 'Dedup gate, remediation distributed lock, trace pub/sub, OAuth and install state TTLs, GitHub token cache, and durable Redis Streams remediation queue. Production runs Redis 7 self-hosted with AOF persistence and no published host port (docker-compose.yml:22 locally).'
 }
 
 Service "Docker Daemon" as docker [type: 'docker', source: 'docker-compose.yml:93'] {
@@ -121,7 +121,7 @@ Group "External Systems" as external {
 
 Link: browser > frontend [proto: HTTPS, source: 'frontend/src/lib/api.ts:55']
 Link: browser > backend [proto: 'text/event-stream', source: 'frontend/src/lib/api.ts:364']
-Link: internet > caddy [proto: HTTPS, source: 'docker-compose.prod.yml:68']
+Link: internet > caddy [proto: HTTPS, source: 'docker-compose.prod.yml:101']
 Link: caddy > backend [proto: HTTP, host: 'backend:8000', source: 'Caddyfile:10']
 
 // ---- Inbound observability --------------------------------------------------
@@ -140,7 +140,7 @@ Link: github <> backend [proto: HTTPS, source: 'backend/app/api/auth.py:192']
 // ---- Platform internals ------------------------------------------------------
 
 Link: backend <> postgres [proto: 'asyncpg', source: 'backend/app/db.py:41']
-Link: backend > redis [proto: RESP, source: 'backend/app/main.py:73']
+Link: backend > redis [proto: RESP, source: 'backend/app/lifecycle.py:196']
 Link: backend > docker [proto: UNIX, source: 'backend/app/sandbox/builder.py:222']
 
 // ---- Outbound to third parties ----------------------------------------------

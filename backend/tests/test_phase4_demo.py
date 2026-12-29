@@ -188,7 +188,37 @@ async def test_demo_auto_starts_remediation(
     assert body["status"] == "queued"
     assert body["run_id"] == "run-demo"
     assert service.enqueued == [body["incident_id"]]
-    assert service.ran == [(body["incident_id"], "run-demo")]
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id) for work in queued] == [
+        (body["incident_id"], "run-demo")
+    ]
+    assert service.ran == []
+
+
+@pytest.mark.asyncio
+async def test_demo_simulate_pins_the_incident_to_the_buggy_commit(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: SessionFactory,
+) -> None:
+    """A simulated incident must clone the commit that still has the bug."""
+    from app.api.workspaces import DEMO_BASE_COMMIT
+
+    test_app.state.settings.enable_demo_endpoints = True
+    test_app.state.remediation_service = FakeRemediationService()
+
+    response = await client.post(
+        "/api/v1/demo/simulate",
+        json={"scenario": "fx", "repo_url": REPO_URL, "auto_start": False},
+    )
+
+    assert response.status_code == 202, response.text
+    incident_id = response.json()["incident_id"]
+    async with session_factory() as session:
+        incident = await session.get(Incident, incident_id)
+
+    assert incident is not None
+    assert incident.base_commit == DEMO_BASE_COMMIT
 
 
 def test_demo_payloads_match_seeded_scenarios() -> None:

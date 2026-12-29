@@ -92,6 +92,7 @@ async def test_stream_replays_events_and_finishes_terminal_run(
     status_frame = next(frame for frame in body.split("\n\n") if "event: status" in frame)
     assert '"run_id":"run-stream"' in status_frame
     assert '"status":"resolved"' in status_frame
+    assert '"queue_max_concurrent":2' in status_frame
     assert "event: done" in body
     assert '"run_id":"run-stream"' in body
 

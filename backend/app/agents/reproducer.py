@@ -386,9 +386,6 @@ def _incident_scoped_test_name(path: PurePosixPath, incident_id: str) -> str:
 
 
 _INFRASTRUCTURE_FAILURE_MARKERS = (
-    "modulenotfounderror",
-    "importerror",
-    "no module named",
     "syntaxerror",
     "indentationerror",
     "error collecting",
@@ -404,6 +401,17 @@ _INFRASTRUCTURE_FAILURE_MARKERS = (
     "no such file or directory",
 )
 
+# A missing module can mean two very different things: a dependency the
+# sandbox image never installed (an environment problem), or an import the
+# generated test invented that the repository does not export (a bad test).
+# Only the second is worth repairing by rewriting the test, so the two are
+# separated instead of lumped together.
+_MISSING_MODULE_MARKERS = (
+    "modulenotfounderror",
+    "importerror",
+    "no module named",
+)
+
 
 _ENVIRONMENT_FAILURE_MARKERS = (
     "error at setup",
@@ -415,6 +423,34 @@ _ENVIRONMENT_FAILURE_MARKERS = (
     "could not connect to server",
     "unable to open database file",
 )
+
+# Third-party packages the sandbox image is expected to provide. A missing one
+# is an environment problem, not a mistake in the generated test.
+_SANDBOX_PROVIDED_MODULES = (
+    "sentry_sdk",
+    "pytest",
+    "httpx",
+    "fastapi",
+    "starlette",
+    "pydantic",
+    "uvicorn",
+    "sqlalchemy",
+    "docker",
+    "jwt",
+    "cryptography",
+    "anyio",
+)
+
+
+def _missing_sandbox_dependency(output: str) -> str | None:
+    """Return the sandbox-provided module named in a missing-module error."""
+    lowered = output.lower()
+    if not any(marker in lowered for marker in _MISSING_MODULE_MARKERS):
+        return None
+    for module in _SANDBOX_PROVIDED_MODULES:
+        if module in lowered:
+            return module
+    return None
 
 
 def _reproduction_mismatch(
@@ -430,6 +466,13 @@ def _reproduction_mismatch(
     if exit_code in (None, 0):
         return "Reproduction test did not fail before the patch"
     lowered = output.lower()
+    missing_dependency = _missing_sandbox_dependency(output)
+    if missing_dependency is not None:
+        return (
+            "Reproduction failed in the sandbox environment, not in application code "
+            f"(the sandbox image does not provide '{missing_dependency}'); "
+            "fix the sandbox environment before retrying"
+        )
     for marker in _ENVIRONMENT_FAILURE_MARKERS:
         if marker in lowered:
             return (
@@ -439,8 +482,16 @@ def _reproduction_mismatch(
     for marker in _INFRASTRUCTURE_FAILURE_MARKERS:
         if marker in lowered:
             return (
-                "Reproduction failed before reaching application code "
-                f"({marker}); fix the sandbox environment or test setup first"
+                "The generated reproduction test did not run, so it never reached "
+                f"application code ({marker}); check the test's imports and "
+                "fixtures against the repository"
+            )
+    for marker in _MISSING_MODULE_MARKERS:
+        if marker in lowered:
+            return (
+                "The generated reproduction test did not run, so it never reached "
+                f"application code ({marker}); check the test's imports against "
+                "the repository"
             )
     if not _looks_like_test_failure(output):
         return "Reproduction did not produce a test failure"

@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Pull new image and restart backend on Azure VM
+      - name: Pull new images and restart backend + Redis on Azure VM
         env:
           VM_HOST: ${{ secrets.VM_HOST }}
           VM_USER: ${{ secrets.VM_USER }}
@@ -91,4 +91,4 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | "${SSH[@]}" "$VM_USER@$VM_HOST" \
             "docker login ghcr.io -u '$ACTOR' --password-stdin"
           "${SSH[@]}" "$VM_USER@$VM_HOST" \
-            "set -e; cd '$APP_DIR'; export BACKEND_IMAGE='$IMAGE'; docker compose -f docker-compose.prod.yml pull backend; docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 300; docker compose -f docker-compose.prod.yml exec -T caddy caddy reload --config /etc/caddy/Caddyfile"
+            "set -e; cd '$APP_DIR'; export BACKEND_IMAGE='$IMAGE'; docker compose -f docker-compose.prod.yml config --quiet; docker compose -f docker-compose.prod.yml pull backend redis; docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 300; docker compose -f docker-compose.prod.yml exec -T caddy caddy reload --config /etc/caddy/Caddyfile"

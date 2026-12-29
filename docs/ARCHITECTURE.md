@@ -178,11 +178,11 @@ that reconnects resumes where it left off. Caddy sets `flush_interval -1` for
 `demo-target-service` (`docker-compose.yml`). The backend mounts the Docker
 socket, so sandbox containers run on the same host.
 
-**Production (Azure VM).** Only the backend and Caddy run on the VM;
-PostgreSQL is Neon and Redis is Upstash (`docker-compose.prod.yml:4`). Caddy
-terminates TLS and proxies to `backend:8000`. The frontend is on Vercel and
-rewrites `/api/*` to the API origin so the browser sees a single site
-(`frontend/next.config.ts:3`).
+**Production (Azure VM).** The backend, Caddy, and a self-hosted Redis 7
+container (AOF persistence, internal network only) run on the VM; PostgreSQL
+is Neon (`docker-compose.prod.yml`). Caddy terminates TLS and proxies to
+`backend:8000`. The frontend is on Vercel and rewrites `/api/*` to the API
+origin so the browser sees a single site (`frontend/next.config.ts:3`).
 
 **Demo workspace.** Read-only for anything that leaves the workspace:
 connector installs and BYOK keys answer 403. With `DEMO_OPEN_REAL_PR=false`

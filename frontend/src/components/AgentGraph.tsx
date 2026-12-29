@@ -189,6 +189,9 @@ function phaseSubtitle(
   events: TraceEvent[],
   status: string | null,
 ): string {
+  if (phaseId === "ingest" && status === "queued") {
+    return "queued for worker";
+  }
   if (phaseId === "triage") {
     const end = events.find(
       (event) => event.node === "triage" && event.event_type === "node_end",
