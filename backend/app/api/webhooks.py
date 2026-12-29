@@ -9,7 +9,6 @@ from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     Header,
     HTTPException,
@@ -35,6 +34,7 @@ from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
 from app.models import ObservabilityIntegration, Project
 from app.observability.sentry_snapshot import extract_snapshot
+from app.orchestrator.queue import enqueue_run_for_worker
 from app.orchestrator.service import enqueue_remediation_run
 from app.schemas import IngestResponse
 
@@ -329,7 +329,6 @@ def _issue_event(issue: dict[str, Any]) -> dict[str, Any]:
 async def ingest_webhook(
     request: Request,
     payload: dict[str, Any],
-    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     repo_url: Annotated[str | None, Query()] = None,
     service_name: Annotated[str | None, Query()] = None,
@@ -542,7 +541,7 @@ async def ingest_webhook(
                             "run_id": run_id,
                         },
                     )
-                    background_tasks.add_task(service.run, outcome.incident_id, run_id)
+                    await enqueue_run_for_worker(request, outcome.incident_id, run_id)
                 elif run_id is not None:
                     logger.info(
                         "webhook.remediation_already_active",

@@ -6,12 +6,12 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.workspaces import DEMO_REPO_URL
+from app.api.workspaces import DEMO_BASE_COMMIT, DEMO_REPO_URL
 from app.core.auth import get_current_tenant
 from app.core.config_resolver import (
     ConfigResolutionError,
@@ -24,6 +24,7 @@ from app.db import get_db_session
 from app.ingestion.parsers import PayloadParseError
 from app.ingestion.service import process_ingest
 from app.models import Project, RemediationRun
+from app.orchestrator.queue import enqueue_run_for_worker
 from app.orchestrator.service import ACTIVE_RUN_STATUSES, enqueue_remediation_run
 from app.schemas import DemoSimulationRequest, DemoSimulationResponse
 
@@ -41,7 +42,6 @@ Scenario = Literal["promo", "fx", "inventory"]
 )
 async def simulate_demo_incident(
     request: Request,
-    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     body: DemoSimulationRequest,
     tenant: TenantDep,
@@ -150,6 +150,7 @@ async def simulate_demo_incident(
             settings=settings,
             payload=payload,
             project_config=config,
+            base_commit=DEMO_BASE_COMMIT,
         )
     except PayloadParseError as exc:
         raise HTTPException(
@@ -163,7 +164,7 @@ async def simulate_demo_incident(
         assert service is not None
         run_id, created = await enqueue_remediation_run(service, outcome.incident_id)
         if run_id is not None and created:
-            background_tasks.add_task(service.run, outcome.incident_id, run_id)
+            await enqueue_run_for_worker(request, outcome.incident_id, run_id)
 
     queued = run_id is not None
     return DemoSimulationResponse(

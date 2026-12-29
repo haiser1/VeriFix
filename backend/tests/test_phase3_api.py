@@ -52,7 +52,13 @@ async def test_remediation_endpoint_queues_background_run(
     assert response.status_code == 202
     assert response.json()["status"] == "queued"
     assert response.json()["incident_id"] == "incident-api"
-    assert service.started == ["incident-api"]
+    # The run is handed to the worker queue instead of running inline, so the
+    # request does not hold a database connection for the whole pipeline.
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id) for work in queued] == [
+        ("incident-api", "run-incident-api")
+    ]
+    assert service.started == []
 
 
 @pytest.mark.asyncio

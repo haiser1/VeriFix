@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from app.config import Settings
 from app.orchestrator.state import IncidentState
@@ -78,6 +78,7 @@ def retry_state(
     repo_path: str,
     run_id: str,
     max_attempts: int,
+    pr_mode: Literal["real", "simulated"] = "real",
 ) -> IncidentState:
     """Copy prior evidence into a new run without carrying stale failures."""
     state = dict(values)
@@ -93,7 +94,7 @@ def retry_state(
             "last_error_hash": "",
             "test_passed": False,
             "pr_url": None,
-            "pr_mode": "real",
+            "pr_mode": pr_mode,
             "pr_title": "",
             "pr_body": "",
             "is_draft": False,

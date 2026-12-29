@@ -54,6 +54,7 @@ export interface RemediationRun {
   branch_name: string | null;
   failure_reason: string;
   event_count: number;
+  queue_max_concurrent?: number | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;

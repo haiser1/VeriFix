@@ -72,7 +72,7 @@ transitive packages (including `langchain-core`, `langsmith`, and
 | --- | --- | --- |
 | python:3.12-slim | Backend / demo service runtime base | Python Software Foundation License and Debian OSS licenses |
 | postgres:16-alpine | Primary datastore | PostgreSQL License |
-| redis:7-alpine | Deduplication / rate-limit state | BSD-3-Clause (Redis 7.2 and earlier) |
+| redis:7-alpine | Deduplication, rate limits, distributed locks, pub/sub, and remediation queue state (AOF in production) | BSD-3-Clause (Redis 7.2 and earlier) |
 | python:3.11-slim / python:3.12-slim | Allowlisted Python base images for configurable sandbox profiles | Python Software Foundation License and Debian OSS licenses |
 | node:20-alpine / node:22-alpine | Allowlisted Node.js base images for configurable sandbox profiles | MIT and Alpine OSS licenses |
 | golang:1.22-alpine / golang:1.23-alpine | Allowlisted Go base images for configurable sandbox profiles | BSD-3-Clause and Alpine OSS licenses |

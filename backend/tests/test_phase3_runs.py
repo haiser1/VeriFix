@@ -113,6 +113,103 @@ async def test_reconcile_marks_active_runs_interrupted(
 
 
 @pytest.mark.asyncio
+async def test_reconcile_leaves_queued_runs_for_the_queue(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-queued", status="queued")
+    await _add_incident(session_factory, "incident-running", status="running")
+    async with session_factory() as session:
+        session.add(_run("incident-queued", "run-queued", status="queued"))
+        session.add(_run("incident-running", "run-running", status="running"))
+        await session.commit()
+
+    count = await reconcile_interrupted_runs(session_factory)
+
+    async with session_factory() as session:
+        queued_run = await session.get(RemediationRun, "run-queued")
+        queued_incident = await session.get(Incident, "incident-queued")
+        running_run = await session.get(RemediationRun, "run-running")
+    assert count == 1
+    assert queued_run is not None
+    assert queued_run.status == "queued"
+    assert queued_run.finished_at is None
+    assert queued_incident is not None
+    assert queued_incident.status == "queued"
+    assert running_run is not None
+    assert running_run.status == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_remediate_endpoint_commits_run_before_enqueue(
+    client: httpx.AsyncClient,
+    test_app: FastAPI,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _add_incident(session_factory, "incident-commit")
+    service = RemediationService(
+        settings=Settings(
+            database_url="sqlite+aiosqlite://",
+            redis_url="redis://fake:6379/0",
+        ),
+        session_factory=session_factory,
+        redis=None,
+        sandbox_runner=cast(Any, _NoopSandbox()),
+    )
+    test_app.state.remediation_service = service
+    observed: list[str | None] = []
+
+    async def _record_enqueue(
+        request: Any, incident_id: str, run_id: str, **kwargs: Any
+    ) -> str:
+        async with session_factory() as check_session:
+            run = await check_session.get(RemediationRun, run_id)
+        observed.append(run.status if run is not None else None)
+        return "1-0"
+
+    monkeypatch.setattr("app.api.incidents.enqueue_run_for_worker", _record_enqueue)
+    try:
+        response = await client.post("/api/v1/incidents/incident-commit/remediate")
+    finally:
+        service.close()
+
+    assert response.status_code == 202
+    assert observed == ["queued"]
+
+
+@pytest.mark.asyncio
+async def test_queue_runner_returns_false_when_distributed_lock_is_held(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _add_incident(session_factory, "incident-lock")
+    async with session_factory() as session:
+        session.add(_run("incident-lock", "run-lock", status="queued"))
+        await session.commit()
+
+    redis = FakeRedis(decode_responses=True)
+    await redis.set("verifix:remediation:incident-lock", "another-worker")
+    service = RemediationService(
+        settings=Settings(
+            database_url="sqlite+aiosqlite://",
+            redis_url="redis://fake:6379/0",
+        ),
+        session_factory=session_factory,
+        redis=redis,
+        sandbox_runner=cast(Any, _NoopSandbox()),
+    )
+    from app.lifecycle import _queue_runner
+
+    runner = _queue_runner(service)
+    try:
+        result = await runner("incident-lock", "run-lock")
+    finally:
+        service.close()
+        await redis.aclose()
+
+    assert result is False
+
+
+@pytest.mark.asyncio
 async def test_enqueue_reuses_active_run_and_creates_new_terminal_run(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -297,7 +394,11 @@ async def test_retry_endpoint_queues_new_run(
 
     assert response.status_code == 202
     assert response.json()["run_id"] == "run-incident-retry"
-    assert service.runs == [("incident-retry", "run-incident-retry")]
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id) for work in queued] == [
+        ("incident-retry", "run-incident-retry")
+    ]
+    assert service.runs == []
 
 
 @pytest.mark.asyncio
@@ -332,10 +433,12 @@ async def test_retry_endpoint_requests_resume_and_remediate_does_not(
 
     assert retry_response.status_code == 202
     assert remediate_response.status_code == 202
-    assert service.runs == [
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id, work.resume) for work in queued] == [
         ("incident-resume", "run-incident-resume", True),
         ("incident-resume", "run-incident-resume", False),
     ]
+    assert service.runs == []
 
 
 @pytest.mark.asyncio
@@ -392,10 +495,12 @@ async def test_retry_full_stop_and_resume_endpoints(
     assert stop_response.json()["status"] == "pausing"
     assert resume_response.status_code == 202
     assert resume_response.json()["run_id"] == "run-controls"
-    assert service.runs == [
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id, work.resume, work.restart) for work in queued] == [
         ("incident-controls", "run-controls", False, False),
         ("incident-controls", "run-controls", True, False),
     ]
+    assert service.runs == []
     assert service.retry_modes == ["full"]
     assert service.stops == [("incident-controls", "run-controls")]
 

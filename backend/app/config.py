@@ -31,6 +31,35 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://verifix:verifix@localhost:55432/verifix"
     redis_url: str = "redis://localhost:6379/0"
+    # Recycle pooled connections before the provider drops them. Neon PgBouncer
+    # closes idle server-side connections, so a short recycle keeps the pool
+    # from handing out a dead connection.
+    db_pool_recycle_seconds: int = 300
+    # 5 + 10 = 15 pooled app connections stay available for HTTP requests and
+    # short worker DB blocks; the checkpointer owns a separate 4-connection pool.
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    # The LangGraph checkpointer keeps its own psycopg pool so it does not hold a
+    # single connection for the whole process lifetime.
+    checkpointer_pool_min_size: int = 1
+    checkpointer_pool_max_size: int = 4
+    checkpointer_pool_max_lifetime_seconds: int = 300
+    # Remediation queue: Redis Streams consumer group on a dedicated Redis
+    # client so a blocking XREADGROUP cannot starve request-path commands.
+    queue_consumer_group: str = "verifix-workers"
+    queue_consumer_name: str = ""
+    # Each concurrent remediation may run a 512m sandbox container, so the
+    # default stays at two run per backend process.
+    queue_max_concurrent: int = 2
+    # A blocking read costs one Redis command per block, and hosted Redis bills
+    # per command, so the block is long. It must stay under the worker client's
+    # 30s socket timeout.
+    queue_block_ms: int = 20_000
+    # An entry idle for less than 20 minutes is still assumed to be running.
+    queue_claim_min_idle_ms: int = 1_200_000
+    # XAUTOCLAIM is throttled to one command every five minutes when idle.
+    queue_claim_interval_seconds: float = 300.0
+    queue_max_len: int = 10_000
     dedup_ttl_seconds: int = 900
     # Runs "alembic upgrade head" on startup so the schema is owned by the
     # revision chain in backend/migrations/versions.
@@ -111,8 +140,10 @@ class Settings(BaseSettings):
     llm_reasoning_model: str | None = None
     llm_api_key: SecretStr | None = None
     llm_api_base: str = ""
-    llm_timeout_seconds: int = 60
-    llm_max_output_tokens: int = 4096
+    llm_timeout_seconds: int = 180
+    # Reasoning models bill reasoning tokens against max_tokens, so the budget
+    # must cover reasoning plus the structured answer.
+    llm_max_output_tokens: int = 16_384
     agent_max_tool_chars: int = 12_000
     notification_provider: str = "slack"
     notification_webhook_url: SecretStr | None = None
@@ -139,8 +170,8 @@ class LLMRuntime:
     """Non-credential LLM transport limits kept out of agent/tool code."""
 
     api_base: str = ""
-    timeout_seconds: int = 60
-    max_output_tokens: int = 4096
+    timeout_seconds: int = 180
+    max_output_tokens: int = 16_384
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "LLMRuntime":

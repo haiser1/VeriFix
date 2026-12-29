@@ -198,6 +198,12 @@ function IncidentCard({
           <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-400">
             {incident.error_summary || "No summary"}
           </p>
+          {incident.status === "queued" ? (
+            <p className="mt-1.5 flex items-center gap-1.5 text-[10px] leading-4 text-sky-300/80">
+              <Clock3 className="h-3 w-3 shrink-0" />
+              Waiting for a remediation worker slot
+            </p>
+          ) : null}
           <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500">
             <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 text-slate-400">
               {incident.service_name}

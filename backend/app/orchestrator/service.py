@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -24,7 +24,7 @@ from app.core.config_resolver import ResolvedProjectConfig, resolve_project_conf
 from app.core.logging_config import bind_log_context, safe_error, safe_repo_slug
 from app.db import SessionFactory
 from app.integrations.sentry_app import sentry_token_provider
-from app.models import Incident, Project, RemediationRun, utcnow
+from app.models import Incident, Project, RemediationRun, Workspace, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
 from app.orchestrator.graph import build_graph
@@ -55,6 +55,7 @@ BLOCKING_RUN_STATUSES = ACTIVE_RUN_STATUSES | {"awaiting_approval", "paused"}
 TERMINAL_RUN_STATUSES = frozenset(
     {"awaiting_approval", "resolved", "escalated", "failed", "interrupted"}
 )
+INTERRUPT_ON_RESTART_STATUSES = ACTIVE_RUN_STATUSES - {"queued"}
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,14 @@ class RemediationService:
     def close(self) -> None:
         return None
 
+    async def _initial_pr_mode(
+        self, session: Any, incident: Incident
+    ) -> Literal["real", "simulated"]:
+        if self._settings.demo_open_real_pr or incident.workspace_id is None:
+            return "real"
+        workspace = await session.get(Workspace, incident.workspace_id)
+        return "simulated" if workspace is not None and workspace.is_demo else "real"
+
     async def enqueue_run(self, incident_id: str) -> tuple[str | None, bool]:
         """Return ``(run_id, created)``, reusing any blocking run for the incident."""
         with bind_log_context(incident_id=incident_id, component="remediation"):
@@ -153,7 +162,11 @@ class RemediationService:
                         },
                     )
                     return active.run_id, False
-                run = _new_run(incident_id, incident.workspace_id)
+                run = _new_run(
+                    incident_id,
+                    incident.workspace_id,
+                    pr_mode=await self._initial_pr_mode(session, incident),
+                )
                 session.add(run)
                 incident.last_run_id = run.run_id
                 await session.commit()
@@ -247,6 +260,20 @@ class RemediationService:
                         },
                     )
 
+    async def is_run_queued(self, run_id: str) -> bool:
+        """Whether a run is still waiting to be picked up.
+
+        A queue entry can outlive the run it names: startup reconciliation marks
+        a crashed run ``interrupted`` while its stream entry is still pending,
+        and a second worker could claim an entry another worker already started.
+        Only a run still in ``queued`` should be executed.
+        """
+        async with self._session_factory() as session:
+            status = await session.scalar(
+                select(RemediationRun.status).where(RemediationRun.run_id == run_id)
+            )
+        return status == "queued"
+
     async def prepare_retry(
         self, incident_id: str, *, mode: str = "failed"
     ) -> tuple[str | None, str]:
@@ -282,7 +309,11 @@ class RemediationService:
                 return run.run_id, "not_retryable"
             now = utcnow()
             if mode == "full":
-                new_run = _new_run(incident_id, incident.workspace_id)
+                new_run = _new_run(
+                    incident_id,
+                    incident.workspace_id,
+                    pr_mode=await self._initial_pr_mode(session, incident),
+                )
                 session.add(new_run)
                 incident.status = "queued"
                 incident.failure_reason = ""
@@ -294,7 +325,7 @@ class RemediationService:
             run.failure_reason = ""
             run.pr_url = None
             run.branch_name = None
-            run.pr_mode = "real"
+            run.pr_mode = await self._initial_pr_mode(session, incident)
             run.pr_title = None
             run.pr_body = None
             run.is_draft = False
@@ -340,6 +371,7 @@ class RemediationService:
             if run.status != "paused":
                 return run.run_id, "not_paused"
             now = utcnow()
+            run.pr_mode = await self._initial_pr_mode(session, incident)
             run.status = "queued"
             run.failure_reason = ""
             run.finished_at = None
@@ -438,10 +470,10 @@ class RemediationService:
         try:
             if await self._stop_requested(run_id):
                 return await self._pause_run(incident_id, run_id, {})
+            # Build the repo-aware image first so the resolved config below
+            # carries the freshly built tag instead of a stale one.
+            await self._ensure_sandbox_image(incident.repo_url)
             async with self._session_factory() as session:
-                # Build the repo-aware image first so the resolved config below
-                # carries the freshly built tag instead of a stale one.
-                await self._ensure_sandbox_image(session, incident.repo_url)
                 config = await resolve_project_config(
                     session,
                     incident.repo_url,
@@ -504,7 +536,10 @@ class RemediationService:
                     base_commit=incident.base_commit,
                     config=config,
                 )
-                initial_state = _initial_state(incident, info.path, run_id)
+                run_pr_mode: Literal["real", "simulated"] = (
+                    "simulated" if run.pr_mode == "simulated" else "real"
+                )
+                initial_state = _initial_state(incident, info.path, run_id, pr_mode=run_pr_mode)
                 if retry_from is not None and retry_values:
                     effective_stage = await asyncio.to_thread(
                         hydrate_retry_repo,
@@ -532,6 +567,7 @@ class RemediationService:
                                 repo_path=info.path,
                                 run_id=run_id,
                                 max_attempts=int(retry_values.get("max_attempts") or 3),
+                                pr_mode=run_pr_mode,
                             )
                         )
                         await self._set_status(
@@ -723,24 +759,27 @@ class RemediationService:
             failure_reason=_PAUSED_REASON,
         )
 
-    async def _ensure_sandbox_image(self, session: Any, repo_url: str) -> None:
+    async def _ensure_sandbox_image(self, repo_url: str) -> None:
         """Refresh and build the project's repo-aware sandbox image when stale."""
-        project = await session.scalar(
-            select(Project)
-            .where(Project.repo_url == repo_url)
-            .options(selectinload(Project.sandbox_profile))
-            .limit(1)
-        )
-        if project is None:
-            return
-        profile = project.sandbox_profile
-        if profile is None or not profile.is_repo_detected:
-            return
-        builder = SandboxImageBuilder()
-        try:
-            await builder.ensure_project_sandbox_ready(session, project, settings=self._settings)
-        finally:
-            builder.close()
+        async with self._session_factory() as session:
+            project = await session.scalar(
+                select(Project)
+                .where(Project.repo_url == repo_url)
+                .options(selectinload(Project.sandbox_profile))
+                .limit(1)
+            )
+            if project is None:
+                return
+            profile = project.sandbox_profile
+            if profile is None or not profile.is_repo_detected:
+                return
+            builder = SandboxImageBuilder()
+            try:
+                await builder.ensure_project_sandbox_ready(
+                    session, project, settings=self._settings
+                )
+            finally:
+                builder.close()
 
     async def _persist_update(self, incident_id: str, run_id: str, update_payload: Any) -> None:
         if not isinstance(update_payload, dict):
@@ -910,7 +949,7 @@ async def run_remediation(
     *,
     resume: bool = False,
     restart: bool = False,
-) -> None:
+) -> Any:
     """Run a queued remediation, tolerating legacy services without new flags."""
     run = service.run
     parameters: set[str] = set()
@@ -924,7 +963,7 @@ async def run_remediation(
         kwargs["resume"] = True
     if restart and "restart" in parameters:
         kwargs["restart"] = True
-    await run(incident_id, run_id, **kwargs)
+    return await run(incident_id, run_id, **kwargs)
 
 
 def _sentry_token_provider(
@@ -952,7 +991,12 @@ def _pr_values(values: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> RemediationRun:
+def _new_run(
+    incident_id: str,
+    workspace_id: uuid.UUID | None = None,
+    *,
+    pr_mode: Literal["real", "simulated"] = "real",
+) -> RemediationRun:
     run_id = uuid4().hex
     return RemediationRun(
         run_id=run_id,
@@ -960,6 +1004,7 @@ def _new_run(incident_id: str, workspace_id: uuid.UUID | None = None) -> Remedia
         workspace_id=workspace_id,
         thread_id=run_id,
         status="queued",
+        pr_mode=pr_mode,
     )
 
 
@@ -971,7 +1016,9 @@ async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
         runs = (
             (
                 await session.execute(
-                    select(RemediationRun).where(RemediationRun.status.in_(ACTIVE_RUN_STATUSES))
+                    select(RemediationRun).where(
+                        RemediationRun.status.in_(INTERRUPT_ON_RESTART_STATUSES)
+                    )
                 )
             )
             .scalars()
@@ -995,7 +1042,7 @@ async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
             update(Incident)
             .where(
                 Incident.incident_id.in_(incident_ids),
-                Incident.status.in_(ACTIVE_RUN_STATUSES),
+                Incident.status.in_(INTERRUPT_ON_RESTART_STATUSES),
             )
             .values(
                 status="escalated",
@@ -1007,7 +1054,13 @@ async def reconcile_interrupted_runs(session_factory: SessionFactory) -> int:
         return len(run_ids)
 
 
-def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentState:
+def _initial_state(
+    incident: Incident,
+    repo_path: str,
+    run_id: str,
+    *,
+    pr_mode: Literal["real", "simulated"] = "real",
+) -> IncidentState:
     frames = incident.top_frames if isinstance(incident.top_frames, list) else []
     suspected = []
     for frame in frames:
@@ -1052,7 +1105,7 @@ def _initial_state(incident: Incident, repo_path: str, run_id: str) -> IncidentS
         "confidence_components": {},
         "test_diff": None,
         "pr_url": None,
-        "pr_mode": "real",
+        "pr_mode": pr_mode,
         "pr_title": "",
         "pr_body": "",
         "is_draft": False,

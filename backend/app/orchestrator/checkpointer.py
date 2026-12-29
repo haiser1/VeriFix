@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -51,7 +51,27 @@ async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
         yield InMemorySaver(serde=serde)
         return
 
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
+
     connection_url = psycopg_connection_url(settings.database_url)
-    async with AsyncPostgresSaver.from_conn_string(connection_url, serde=serde) as saver:
+    # A pooled saver hands each checkpoint operation its own connection, so the
+    # saver does not hold one connection for the whole process and concurrent
+    # runs no longer serialize on a single connection.
+    pool = AsyncConnectionPool(
+        connection_url,
+        min_size=settings.checkpointer_pool_min_size,
+        max_size=settings.checkpointer_pool_max_size,
+        max_lifetime=settings.checkpointer_pool_max_lifetime_seconds,
+        open=False,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    )
+    await pool.open(wait=True, timeout=30)
+    try:
+        # The saver accepts a pool but its annotation only covers a single
+        # connection, so the pool needs a cast.
+        saver = AsyncPostgresSaver(conn=cast(Any, pool), serde=serde)
         await saver.setup()
         yield saver
+    finally:
+        await pool.close()
