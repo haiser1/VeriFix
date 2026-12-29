@@ -85,7 +85,7 @@ flowchart TB
 
   subgraph I["Platform Infra"]
     direction LR
-    PG[("PostgreSQL 16<br/>State · Events · Checkpoints")] ~~~ Redis[("Redis 7<br/>Dedup · Lock · Pub/Sub")] ~~~ Docker["Ephemeral Docker Sandbox<br/>network_mode=none · non-root"]
+    PG[("PostgreSQL 16<br/>State · Events · Checkpoints")] ~~~ Redis[("Redis 7 · AOF in prod<br/>Streams Queue · Dedup · Locks · Pub/Sub")] ~~~ Docker["Ephemeral Docker Sandbox<br/>network_mode=none · non-root"]
   end
 
   subgraph X["External Services (called host-side only, never from sandbox)"]
@@ -152,8 +152,9 @@ flowchart TB
 ```
 
 > _Production note:_ Caddy terminates TLS in front of FastAPI (`flush_interval -1`
-> for SSE). Demo Workspaces keep `DEMO_OPEN_REAL_PR=false` (local PR previews
-> only). Outbound notification webhooks are disabled by default
+> for SSE). Redis 7 runs self-hosted on the VM with AOF persistence and no
+> published host port. Demo Workspaces keep `DEMO_OPEN_REAL_PR=false` (local PR
+> previews only). Outbound notification webhooks are disabled by default
 > (`ENABLE_NOTIFICATION_INTEGRATIONS=false`).
 
 ## Prerequisites
@@ -336,6 +337,7 @@ more capable than it is.
 | Area | Limitation / Behavior |
 | --- | --- |
 | Auto-remediate default | `auto_remediate` is **opt-out** (default `true`, toggled in **Settings → Integrations → Projects**). When on, a **newly accepted** incident is queued automatically by `backend/app/api/webhooks.py`; when off, it waits for `POST /api/v1/incidents/{id}/remediate`. Duplicates only bump the occurrence count. Either way, the **human review gate on the opened Draft PR still applies** — auto-remediate automates triage, patching, and verification, never merging. Demo projects seed with `auto_remediate=false` (runs start via explicit simulate/trigger). |
+| Remediation concurrency | `QUEUE_MAX_CONCURRENT` (default `2`, per backend process) caps simultaneously running remediations; additional runs wait in the Redis queue, and the UI shows queue wait plus the configured limit. The cap protects host CPU/memory and Docker sandbox capacity, avoids burst LLM/GitHub API usage, and keeps run latency predictable. |
 | Language coverage | Repo-aware `verifix-sbx-*` base-image allowlist covers **Python, Node, and Go**; **Rust and Java** currently have integration-test fixture images only. Ruby, PHP, Elixir, .NET, C/C++, Swift, and Dart are **detected only** (injected into prompts, no offline dependency fixture or per-ecosystem image), so remediation there needs a project-provided image. |
 | Java tooling | The Java fixture uses `javac` with a custom command. Maven and Gradle are installed in the fixture image and detection is unit-tested, but there is no offline Maven/Gradle dependency fixture yet. |
 | Bun | `bun.lockb` is detected but not installed during image build (`project_dependencies.py` returns no install plan for it). |

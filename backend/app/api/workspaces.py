@@ -7,6 +7,7 @@ never empty on first load. Nothing here calls GitHub or a sandbox.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
@@ -32,6 +33,8 @@ from app.models import (
 from app.orchestrator.state import TraceEventType, make_event
 from app.schemas import DemoWorkspaceResponse
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
 DEMO_WORKSPACE_NAME = "Demo Workspace"
@@ -40,6 +43,15 @@ DEMO_SERVICE_NAME = "orders-api"
 DEMO_REPO_URL = "haiser1/verifix-demo-target"
 DEMO_BRANCH_NAME = "fix/demo-promo000"
 DEMO_CONFIDENCE = 0.91
+# Fingerprint of the seeded demo incident. It identifies the seeded row, so a
+# demo workspace seeded by an older release can be repaired in place.
+DEMO_FINGERPRINT = "demo-promo-fingerprint"
+# The seeded bugs (optional promo, Decimal * float, empty inventory) live at
+# this commit of the demo target. Newer commits fixed them, so a demo run
+# pinned to HEAD would clone code that no longer has the bug and the
+# reproduction test would pass instead of failing. Pinning the commit keeps
+# the demo reproducible.
+DEMO_BASE_COMMIT = "14d95c496bd1a5be22af03da279a48d40db752b8"
 
 DEMO_PATCH_DIFF = (
     "diff --git a/app/orders.py b/app/orders.py\n"
@@ -169,6 +181,8 @@ async def create_demo_workspace(
         if found is None:
             found = await _seed_demo_project(session, workspace)
             await session.commit()
+        else:
+            await _repair_demo_incident(session, workspace.id)
         project = found
 
     settings = request.app.state.settings
@@ -202,6 +216,8 @@ async def ensure_demo_workspace(
         if project is None:
             project = await _seed_demo_project(session, workspace)
             await session.commit()
+        else:
+            await _repair_demo_incident(session, workspace.id)
         return workspace, project
 
     workspace = Workspace(
@@ -221,6 +237,37 @@ async def ensure_demo_workspace(
     await session.refresh(workspace)
     await session.refresh(project)
     return workspace, project
+
+
+async def _repair_demo_incident(session: AsyncSession, workspace_id: UUID) -> bool:
+    """Point a seeded demo incident at the commit that still has the bug.
+
+    The demo target's default branch has since been fixed, so an incident
+    seeded before the pin existed would clone code without the bug and the
+    reproduction test would pass instead of failing. The seed runs only once
+    per workspace, so the stale pin is repaired here on every access instead
+    of in a data migration.
+    """
+    incident = await session.scalar(
+        select(Incident).where(
+            Incident.workspace_id == workspace_id,
+            Incident.fingerprint == DEMO_FINGERPRINT,
+        )
+    )
+    if incident is None or incident.base_commit == DEMO_BASE_COMMIT:
+        return False
+    logger.info(
+        "demo.incident_base_commit_repaired",
+        extra={
+            "event": "demo.incident_base_commit_repaired",
+            "incident_id": incident.incident_id,
+            "previous_base_commit": incident.base_commit,
+            "base_commit": DEMO_BASE_COMMIT,
+        },
+    )
+    incident.base_commit = DEMO_BASE_COMMIT
+    await session.commit()
+    return True
 
 
 async def _find_demo_workspace(session: AsyncSession, user_id: UUID) -> Workspace | None:
@@ -280,7 +327,7 @@ async def _seed_demo_project(session: AsyncSession, workspace: Workspace) -> Pro
         Incident(
             incident_id=incident_id,
             workspace_id=workspace.id,
-            fingerprint="demo-promo-fingerprint",
+            fingerprint=DEMO_FINGERPRINT,
             source="sentry",
             service_name=DEMO_SERVICE_NAME,
             environment="production",
@@ -299,7 +346,7 @@ async def _seed_demo_project(session: AsyncSession, workspace: Workspace) -> Pro
             ],
             trace_id="demo0000promo0000000000000000tr",
             repo_url=DEMO_REPO_URL,
-            base_commit="HEAD",
+            base_commit=DEMO_BASE_COMMIT,
             scrubbed_payload=_DEMO_PAYLOAD,
             occurrence_count=3,
             status="awaiting_approval",

@@ -2,6 +2,7 @@
 
 import {
   ChevronDown,
+  Clock3,
   ExternalLink,
   GitBranch,
   GitPullRequest,
@@ -61,6 +62,7 @@ export function IncidentHeader({
   detailReady: boolean;
 }) {
   const [retryOpen, setRetryOpen] = useState(false);
+  const [clockNow, setClockNow] = useState<number | null>(null);
   const retryMenuRef = useRef<HTMLDivElement>(null);
   const status = selectedRun?.status ?? incident.status;
   const hasBlockingRun = runs.some(
@@ -92,6 +94,23 @@ export function IncidentHeader({
         selectedRun.finished_at ?? new Date().toISOString(),
       ).getTime() - new Date(selectedRun.started_at).getTime()
     : null;
+  const isQueued = status === "queued";
+  const queueLimit = selectedRun?.queue_max_concurrent ?? null;
+  const queuedAt = selectedRun ? Date.parse(selectedRun.created_at) : Number.NaN;
+  const queuedForMs =
+    isQueued && clockNow !== null && Number.isFinite(queuedAt)
+      ? Math.max(0, clockNow - queuedAt)
+      : null;
+
+  useEffect(() => {
+    if (!isQueued) {
+      setClockNow(null);
+      return;
+    }
+    setClockNow(Date.now());
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isQueued]);
 
   useEffect(() => {
     if (!retryOpen) return;
@@ -287,9 +306,23 @@ export function IncidentHeader({
           detail="durable audit records"
         />
         <Metric
-          label="Elapsed"
-          value={elapsed === null ? "—" : formatDuration(Math.max(0, elapsed))}
-          detail={selectedRun ? shortId(selectedRun.run_id, 10) : "no run"}
+          label={isQueued ? "Queue wait" : "Elapsed"}
+          value={
+            isQueued
+              ? formatQueueWait(queuedForMs)
+              : elapsed === null
+                ? "—"
+                : formatDuration(Math.max(0, elapsed))
+          }
+          detail={
+            isQueued
+              ? queueLimit !== null
+                ? `${queueLimit} concurrent runs max`
+                : "waiting for a worker"
+              : selectedRun
+                ? shortId(selectedRun.run_id, 10)
+                : "no run"
+          }
         />
       </div>
 
@@ -351,6 +384,24 @@ export function IncidentHeader({
         </span>
       </div>
 
+      {isQueued ? (
+        <div className="border-t border-sky-500/20 bg-sky-500/[0.06] px-5 py-3 text-sky-100">
+          <p className="flex items-center gap-2 text-sm font-medium">
+            <Clock3 className="h-4 w-4 text-sky-300" />
+            Waiting in the remediation queue
+          </p>
+          <p className="mt-1 text-xs leading-5 text-sky-200/70">
+            This run starts automatically when a worker slot opens. You can
+            leave this page; it continues in the background.
+            {queueLimit !== null
+              ? ` Up to ${queueLimit} remediation runs execute at once.`
+              : ""}
+            {queuedForMs !== null
+              ? ` Waiting ${formatQueueWait(queuedForMs)}.`
+              : ""}
+          </p>
+        </div>
+      ) : null}
       {status === "escalated" || status === "failed" ? (
         <div className="border-t border-rose-500/20 bg-rose-500/[0.06] px-5 py-3 text-sm text-rose-200">
           {selectedRun?.failure_reason || incident.failure_reason || "Remediation escalated."}
@@ -368,6 +419,21 @@ export function IncidentHeader({
       ) : null}
     </section>
   );
+}
+
+function formatQueueWait(milliseconds: number | null): string {
+  if (milliseconds === null) {
+    return "—";
+  }
+  const seconds = Math.floor(milliseconds / 1000);
+  if (seconds < 60) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return `${minutes}m ${seconds % 60}s`;
+  }
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
 function Metric({

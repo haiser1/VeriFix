@@ -101,6 +101,7 @@ def _build_incident(
     project_config: ResolvedProjectConfig | None = None,
     workspace_id: UUID | None = None,
     sentry_snapshot: dict[str, Any] | None = None,
+    base_commit: str | None = None,
 ) -> Incident:
     repo_url = (
         project_config.repo_url
@@ -127,7 +128,7 @@ def _build_incident(
         top_frames=[frame.model_dump() for frame in draft.frames],
         trace_id=draft.trace_id[:64] if draft.trace_id else None,
         repo_url=repo_url,
-        base_commit=settings.default_base_commit or "HEAD",
+        base_commit=base_commit or settings.default_base_commit or "HEAD",
         scrubbed_payload=scrubbed_payload,
         occurrence_count=1,
         status="triaging",
@@ -142,8 +143,14 @@ async def process_ingest(
     payload: dict[str, Any],
     project_config: ResolvedProjectConfig | None = None,
     sentry_snapshot: dict[str, Any] | None = None,
+    base_commit: str | None = None,
 ) -> IngestOutcome:
-    """Process one webhook payload. Raises PayloadParseError for bad input."""
+    """Process one webhook payload. Raises PayloadParseError for bad input.
+
+    ``base_commit`` pins the revision the remediation clones. The demo flows
+    pass the commit that still carries the seeded bug, so a run against a repo
+    whose default branch has since been fixed still reproduces it.
+    """
     scrubbed = scrub_json(payload)
     if not isinstance(scrubbed, dict):
         raise PayloadParseError("Webhook payload must be a JSON object")
@@ -210,6 +217,7 @@ async def process_ingest(
         project_config,
         workspace_id,
         sentry_snapshot,
+        base_commit,
     )
     session.add(incident)
     try:

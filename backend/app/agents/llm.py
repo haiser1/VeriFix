@@ -162,19 +162,9 @@ class OpenAICompatibleLLM:
         ]
         last_error = "LLM returned no usable structured output"
         max_tokens = self._max_output_tokens
+        corrections: list[str] = []
         for attempt in range(1, self._max_attempts + 1):
-            attempt_messages = list(messages)
-            if attempt > 1:
-                attempt_messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous response was empty or did not match "
-                            "the required JSON Schema. Return one non-empty JSON "
-                            "object only, with every required field populated."
-                        ),
-                    }
-                )
+            attempt_messages = [*messages, *({"role": "user", "content": c} for c in corrections)]
             payload = {
                 "model": self._model,
                 "messages": attempt_messages,
@@ -182,22 +172,47 @@ class OpenAICompatibleLLM:
                 "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
             }
+            content = ""
             try:
                 data = await self._request(payload)
                 content = _extract_content(data)
                 return response_model.model_validate_json(_strip_json_fence(content))
             except _OutputTruncated as exc:
                 last_error = str(exc)
-                max_tokens = min(
-                    max_tokens * 2,
-                    max(_MAX_OUTPUT_TOKEN_LIMIT, self._max_output_tokens),
+                max_tokens = _grow_token_budget(max_tokens, self._max_output_tokens)
+                corrections.append(
+                    "Your previous response was cut off mid-JSON. Emit a shorter "
+                    "JSON object with only the required fields."
                 )
             except _InvalidLLMOutput as exc:
                 last_error = str(exc)
-            except (ValidationError, ValueError, json.JSONDecodeError):
-                last_error = "LLM returned invalid structured output"
+                corrections.append(
+                    "Your previous response was not a usable JSON object. "
+                    "Return one non-empty JSON object only."
+                )
+            except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+                last_error = f"LLM returned invalid structured output: {exc}"
+                if content and not _is_complete_json(content):
+                    # Gateways can report finish_reason="stop" on output they
+                    # cut mid-JSON, so only the token budget can recover it.
+                    max_tokens = _grow_token_budget(max_tokens, self._max_output_tokens)
+                    corrections.append(
+                        "Your previous response was cut off mid-JSON. Emit a "
+                        "shorter JSON object with only the required fields."
+                    )
+                else:
+                    corrections.append(
+                        "Your previous response did not satisfy the JSON Schema. "
+                        f"Here is the validation error:\n{exc}\n"
+                        "Return a corrected JSON object with every required field "
+                        "populated and no extra keys."
+                    )
             except _TransientLLMError as exc:
                 last_error = f"LLM unavailable after transport retries: {exc}"
+                corrections.append(
+                    "The previous request failed in transit. Return one non-empty "
+                    "JSON object only."
+                )
             if attempt < self._max_attempts:
                 await asyncio.sleep(min(0.4 * attempt, 2.0))
         raise LLMError(last_error)
@@ -213,7 +228,7 @@ class OpenAICompatibleLLM:
             response = await self._client.post("/chat/completions", json=payload)
         except httpx.HTTPError as exc:
             raise _TransientLLMError(str(exc)) from exc
-        if response.status_code in {408, 409, 429, 500, 502, 503, 504}:
+        if response.status_code in {408, 409, 429, 500, 502, 503, 504, 520, 521, 522, 524}:
             raise _TransientLLMError(f"HTTP {response.status_code}")
         if response.status_code >= 400:
             raise LLMError(
@@ -256,3 +271,17 @@ def _strip_json_fence(content: str) -> str:
     if start == -1 or end <= start:
         raise ValueError("No JSON object found in LLM response")
     return text[start : end + 1]
+
+
+def _is_complete_json(content: str) -> bool:
+    """True when the content parses as a complete JSON object."""
+    try:
+        json.loads(_strip_json_fence(content))
+    except (ValueError, json.JSONDecodeError):
+        return False
+    return True
+
+
+def _grow_token_budget(current: int, configured: int) -> int:
+    """Grow the token budget, capped so a retry cannot run away."""
+    return min(current * 2, max(_MAX_OUTPUT_TOKEN_LIMIT, configured))

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from app.agents.common import AgentError, AgentServices
 from app.agents.escalation import EscalationAgent
+from app.agents.llm import LLMError, OpenAICompatibleLLM
 from app.agents.models import (
     PatchPlan,
     RegressionTestPlan,
@@ -400,6 +403,105 @@ async def test_reproducer_reports_sandbox_setup_failure_as_environment(
     assert update["repro_verified"] is False
     assert "sandbox environment" in reason
     assert "not the incident's" not in reason
+
+
+@pytest.mark.asyncio
+async def test_reproducer_blames_the_generated_test_not_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    """A test that never ran is a bad test, not a broken sandbox."""
+    repo = make_repo(tmp_path)
+    plan = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code="def test_repro():\n    assert False\n",
+        summary="repro",
+    )
+    sandbox = FakeSandbox(
+        [
+            sandbox_result(
+                1,
+                stdout=(
+                    "ERROR collecting .verifix/repro/test_repro.py\n"
+                    "ModuleNotFoundError: No module named 'app.orders'"
+                ),
+            )
+        ]
+    )
+    agent = ReproducerAgent(_services(tmp_path, FakeLLM([plan]), sandbox))
+
+    update = await agent(
+        {
+            "incident_id": "incident-collection-error",
+            "repo_path": str(repo),
+            "exception_type": "TypeError",
+            "root_cause_hypothesis": _hypothesis().model_dump(),
+        }
+    )
+
+    reason = str(update["failure_reason"])
+    assert update["repro_verified"] is False
+    # The old wording pointed at the sandbox, which sent people to fix an
+    # environment that was fine.
+    assert "sandbox" not in reason
+    assert "generated reproduction test did not run" in reason
+    assert "imports" in reason
+
+
+@pytest.mark.asyncio
+async def test_reproducer_reports_no_tests_ran_as_a_generated_test_problem(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path)
+    plan = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code="def test_repro():\n    assert False\n",
+        summary="repro",
+    )
+    sandbox = FakeSandbox([sandbox_result(5, stdout="no tests ran in 0.01s")])
+    agent = ReproducerAgent(_services(tmp_path, FakeLLM([plan]), sandbox))
+
+    update = await agent(
+        {
+            "incident_id": "incident-no-tests",
+            "repo_path": str(repo),
+            "exception_type": "TypeError",
+            "root_cause_hypothesis": _hypothesis().model_dump(),
+        }
+    )
+
+    reason = str(update["failure_reason"])
+    assert "sandbox" not in reason
+    assert "generated reproduction test did not run" in reason
+
+
+@pytest.mark.asyncio
+async def test_reproducer_blames_the_sandbox_for_a_missing_dependency(
+    tmp_path: Path,
+) -> None:
+    """A dependency the image never installed is an environment problem."""
+    repo = make_repo(tmp_path)
+    plan = ReproPlan(
+        test_path="tests/test_repro.py",
+        test_code="def test_repro():\n    assert False\n",
+        summary="repro",
+    )
+    sandbox = FakeSandbox(
+        [sandbox_result(1, stdout="ModuleNotFoundError: No module named 'sentry_sdk'")]
+    )
+    agent = ReproducerAgent(_services(tmp_path, FakeLLM([plan]), sandbox))
+
+    update = await agent(
+        {
+            "incident_id": "incident-missing-dep",
+            "repo_path": str(repo),
+            "exception_type": "TypeError",
+            "root_cause_hypothesis": _hypothesis().model_dump(),
+        }
+    )
+
+    reason = str(update["failure_reason"])
+    assert "sandbox environment" in reason
+    assert "sentry_sdk" in reason
 
 
 @pytest.mark.asyncio
@@ -1317,3 +1419,248 @@ async def test_patcher_rejects_unmatched_search_replace_edit(tmp_path: Path) -> 
     assert update["patch_diff"] is None
     assert "Search/replace patch rejected" in str(update["failure_reason"])
     assert update["trace_events"][-1].event_type == "error"
+
+
+@pytest.mark.asyncio
+async def test_llm_surfaces_structured_validation_detail(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": '{"diff": ""}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    client = OpenAICompatibleLLM(
+        api_key="test-key",
+        model="test-model",
+        base_url="http://localhost/v1",
+        timeout_seconds=30,
+        max_output_tokens=4096,
+        http_client=httpx.AsyncClient(
+            base_url="http://localhost/v1",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    try:
+        await client.complete_json(
+            system_prompt="Return JSON.",
+            user_prompt="say hi",
+            response_model=PatchPlan,
+        )
+    except LLMError as exc:
+        assert "invalid structured output" in str(exc)
+        assert "summary" in str(exc)
+        assert "confidence" in str(exc)
+    else:
+        raise AssertionError("expected LLMError")
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_llm_feeds_validation_error_back_into_the_retry() -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": '{"diff": ""}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    client = OpenAICompatibleLLM(
+        api_key="test-key",
+        model="test-model",
+        base_url="http://localhost/v1",
+        timeout_seconds=30,
+        max_output_tokens=4096,
+        http_client=httpx.AsyncClient(
+            base_url="http://localhost/v1",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    try:
+        await client.complete_json(
+            system_prompt="Return JSON.",
+            user_prompt="say hi",
+            response_model=PatchPlan,
+        )
+    except LLMError:
+        pass
+    else:
+        raise AssertionError("expected LLMError")
+    finally:
+        await client.aclose()
+
+    assert len(payloads) == 3
+    retry_messages = payloads[1]["messages"]
+    correction = str(retry_messages[-1]["content"])
+    assert "validation error" in correction
+    assert "summary" in correction
+
+
+@pytest.mark.asyncio
+async def test_llm_grows_token_budget_when_json_is_truncated() -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        payloads.append(body)
+        if len(payloads) == 1:
+            # Cut mid-string but reported as a normal stop.
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": '{"diff": "--- a/app/orders.py\n'},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"diff": "x", "summary": "ok", "confidence": 0.5}'
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    client = OpenAICompatibleLLM(
+        api_key="test-key",
+        model="test-model",
+        base_url="http://localhost/v1",
+        timeout_seconds=30,
+        max_output_tokens=4096,
+        http_client=httpx.AsyncClient(
+            base_url="http://localhost/v1",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    try:
+        plan = await client.complete_json(
+            system_prompt="Return JSON.",
+            user_prompt="say hi",
+            response_model=PatchPlan,
+        )
+    finally:
+        await client.aclose()
+
+    assert plan.summary == "ok"
+    assert payloads[1]["max_tokens"] > payloads[0]["max_tokens"]
+
+
+@pytest.mark.asyncio
+async def test_llm_retries_gateway_timeout_status() -> None:
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(524, text="<html>timeout</html>")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"diff": "x", "summary": "ok", "confidence": 0.5}'
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    client = OpenAICompatibleLLM(
+        api_key="test-key",
+        model="test-model",
+        base_url="http://localhost/v1",
+        timeout_seconds=30,
+        max_output_tokens=4096,
+        http_client=httpx.AsyncClient(
+            base_url="http://localhost/v1",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    try:
+        plan = await client.complete_json(
+            system_prompt="Return JSON.",
+            user_prompt="say hi",
+            response_model=PatchPlan,
+        )
+    finally:
+        await client.aclose()
+
+    assert plan.summary == "ok"
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_patcher_surfaces_validation_detail_on_invalid_output(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": '{"diff": ""}'},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    settings = phase3_settings(tmp_path)
+    repo = make_repo(tmp_path)
+    llm = OpenAICompatibleLLM(
+        api_key="test-key",
+        model="test-model",
+        base_url="http://localhost/v1",
+        timeout_seconds=30,
+        max_output_tokens=4096,
+        http_client=httpx.AsyncClient(
+            base_url="http://localhost/v1",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    services = AgentServices(
+        settings=settings,
+        config=fake_config(),
+        llm=llm,
+        publisher=RecordingPublisher(),
+        git=GitOps(settings),
+        sandbox=FakeSandbox([]),
+    )
+    agent = PatcherAgent(services)
+    state: IncidentState = {
+        "incident_id": "incident-1",
+        "repo_path": str(repo),
+        "root_cause_hypothesis": _hypothesis().model_dump(),
+        "attempt_count": 0,
+        "max_attempts": 3,
+        "baseline_captured": True,
+    }
+    with pytest.raises(AgentError, match="Patcher LLM failed"):
+        await agent(state)

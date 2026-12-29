@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     HTTPException,
     Query,
@@ -19,11 +18,11 @@ from app.core.auth import get_current_tenant
 from app.core.tenancy import TenantContext, scope_to_workspace
 from app.db import get_db_session
 from app.models import Incident, Project, RemediationEvent, RemediationRun
+from app.orchestrator.queue import enqueue_run_for_worker
 from app.orchestrator.service import (
     enqueue_remediation_run,
     prepare_resume_run,
     prepare_retry_run,
-    run_remediation,
 )
 from app.schemas import (
     IncidentListResponse,
@@ -51,9 +50,7 @@ async def list_incidents(
     scope = scope_to_workspace(Incident.workspace_id, tenant)
     if project_id is not None:
         scope &= await _project_incident_filter(session, tenant, project_id)
-    total = await session.scalar(
-        select(func.count()).select_from(Incident).where(scope)
-    )
+    total = await session.scalar(select(func.count()).select_from(Incident).where(scope))
     result = await session.execute(
         select(Incident)
         .where(scope)
@@ -96,9 +93,10 @@ async def list_remediation_runs(
         .limit(limit)
     )
     showcase = request.app.state.settings.validated_demo_showcase_pr_url
+    queue_limit = request.app.state.settings.queue_max_concurrent
     return RemediationRunListResponse(
         items=[
-            remediation_run_read(run, showcase_pr_url=showcase)
+            remediation_run_read(run, showcase_pr_url=showcase, queue_max_concurrent=queue_limit)
             for run in result.scalars()
         ],
         total=int(total or 0),
@@ -152,12 +150,11 @@ async def get_incident_trace(
 async def start_remediation(
     incident_id: str,
     request: Request,
-    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
 ) -> RemediationStartResponse:
     await _incident_or_404(session, incident_id, tenant)
-    return await _queue_remediation(incident_id, request, background_tasks)
+    return await _queue_remediation(incident_id, request)
 
 
 @router.post(
@@ -168,7 +165,6 @@ async def start_remediation(
 async def retry_remediation(
     incident_id: str,
     request: Request,
-    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
     mode: Annotated[Literal["failed", "full"], Query()] = "failed",
@@ -195,9 +191,8 @@ async def retry_remediation(
                 "Another remediation run is active for this incident; following the existing run."
             ),
         )
-    background_tasks.add_task(
-        run_remediation,
-        service,
+    await enqueue_run_for_worker(
+        request,
         incident_id,
         run_id,
         resume=mode == "failed",
@@ -268,7 +263,6 @@ async def stop_remediation(
 async def resume_remediation(
     incident_id: str,
     request: Request,
-    background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     tenant: TenantDep,
 ) -> RemediationStartResponse:
@@ -299,9 +293,8 @@ async def resume_remediation(
                 "Another remediation run is active for this incident; following the existing run."
             ),
         )
-    background_tasks.add_task(
-        run_remediation,
-        service,
+    await enqueue_run_for_worker(
+        request,
         incident_id,
         run_id,
         resume=True,
@@ -327,7 +320,6 @@ def _remediation_service(request: Request) -> Any:
 async def _queue_remediation(
     incident_id: str,
     request: Request,
-    background_tasks: BackgroundTasks,
     *,
     resume: bool = False,
 ) -> RemediationStartResponse:
@@ -339,13 +331,7 @@ async def _queue_remediation(
             detail="Incident not found",
         )
     if created:
-        background_tasks.add_task(
-            run_remediation,
-            service,
-            incident_id,
-            run_id,
-            resume=resume,
-        )
+        await enqueue_run_for_worker(request, incident_id, run_id, resume=resume)
     return RemediationStartResponse(
         incident_id=incident_id,
         run_id=run_id,

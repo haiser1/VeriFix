@@ -72,6 +72,7 @@ async def stream_incident_trace(
     cursor = last_event_id_header or last_event_id
     redis = getattr(request.app.state, "redis", None)
     showcase = request.app.state.settings.validated_demo_showcase_pr_url
+    queue_limit = request.app.state.settings.queue_max_concurrent
     return StreamingResponse(
         _trace_stream(
             factory=factory,
@@ -80,6 +81,7 @@ async def stream_incident_trace(
             run_id=selected_run.run_id,
             cursor=cursor,
             showcase_pr_url=showcase,
+            queue_max_concurrent=queue_limit,
         ),
         media_type="text/event-stream",
         headers={
@@ -143,6 +145,7 @@ async def _trace_stream(
     run_id: str,
     cursor: str | None,
     showcase_pr_url: str | None = None,
+    queue_max_concurrent: int | None = None,
 ) -> AsyncGenerator[str, None]:
     seen: set[str] = set()
     last_timestamp: datetime | None = None
@@ -156,13 +159,15 @@ async def _trace_stream(
             last_timestamp = event.timestamp
             yield _format_event(event)
 
-        run = await _run_snapshot(factory, run_id)
+        run = await _run_snapshot(factory, run_id, queue_max_concurrent=queue_max_concurrent)
         run_status = str(run.status) if run is not None else "interrupted"
         if run is not None:
             yield _status_event(run, showcase_pr_url)
         last_status = run_status
         if run_status in _TERMINAL_STATUSES:
-            yield await _done_event(factory, run_id, showcase_pr_url)
+            yield await _done_event(
+                factory, run_id, showcase_pr_url, queue_max_concurrent=queue_max_concurrent
+            )
             return
 
         if redis is not None:
@@ -200,7 +205,7 @@ async def _trace_stream(
                 emitted = True
                 yield _format_event(event)
 
-            run = await _run_snapshot(factory, run_id)
+            run = await _run_snapshot(factory, run_id, queue_max_concurrent=queue_max_concurrent)
             run_status = str(run.status) if run is not None else "interrupted"
             if run is not None and run_status != last_status:
                 last_status = run_status
@@ -217,7 +222,9 @@ async def _trace_stream(
                     last_timestamp = event.timestamp
                     emitted = True
                     yield _format_event(event)
-                yield await _done_event(factory, run_id, showcase_pr_url)
+                yield await _done_event(
+                    factory, run_id, showcase_pr_url, queue_max_concurrent=queue_max_concurrent
+                )
                 return
 
             if not emitted and time.monotonic() - last_heartbeat >= _HEARTBEAT_SECONDS:
@@ -294,18 +301,22 @@ async def _load_events(
         ]
 
 
-async def _run_snapshot(factory: SessionFactory, run_id: str) -> RemediationRunRead | None:
+async def _run_snapshot(
+    factory: SessionFactory, run_id: str, *, queue_max_concurrent: int | None = None
+) -> RemediationRunRead | None:
     async with factory() as session:
         run = await session.get(RemediationRun, run_id)
         if run is None:
             return None
-        return RemediationRunRead.model_validate(run)
+        return remediation_run_read(run, queue_max_concurrent=queue_max_concurrent)
 
 
 async def _done_event(
     factory: SessionFactory,
     run_id: str,
     showcase_pr_url: str | None = None,
+    *,
+    queue_max_concurrent: int | None = None,
 ) -> str:
     async with factory() as session:
         run = await session.get(RemediationRun, run_id)
@@ -313,7 +324,9 @@ async def _done_event(
             payload = {"run_id": run_id, "status": "interrupted"}
         else:
             payload = remediation_run_read(
-                run, showcase_pr_url=showcase_pr_url
+                run,
+                showcase_pr_url=showcase_pr_url,
+                queue_max_concurrent=queue_max_concurrent,
             ).model_dump(mode="json")
     return _format_sse("done", payload)
 

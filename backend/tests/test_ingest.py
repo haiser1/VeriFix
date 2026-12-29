@@ -82,7 +82,11 @@ async def test_webhook_auto_remediates_accepted_incidents_by_default(
     assert first.status_code == 202
     assert second.json()["status"] == "duplicate"
     assert service.enqueued == [first.json()["incident_id"]]
-    assert service.ran == [(first.json()["incident_id"], "run-auto")]
+    queued = await test_app.state.remediation_queue.entries()
+    assert [(work.incident_id, work.run_id) for work in queued] == [
+        (first.json()["incident_id"], "run-auto")
+    ]
+    assert service.ran == []
 
 
 async def test_webhook_query_service_name_maps_to_project_service(
