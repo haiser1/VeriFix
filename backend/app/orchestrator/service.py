@@ -27,7 +27,7 @@ from app.integrations.sentry_app import sentry_token_provider
 from app.models import Incident, Project, RemediationRun, Workspace, utcnow
 from app.orchestrator.checkpointer import incident_state_serde
 from app.orchestrator.events import DurableEventPublisher
-from app.orchestrator.graph import build_graph
+from app.orchestrator.graph import AgentNodes, Node, build_default_nodes, build_graph
 from app.orchestrator.resume import hydrate_retry_repo, resume_stage, retry_state
 from app.orchestrator.state import IncidentState, TraceEventType, make_event
 from app.sandbox.builder import SandboxImageBuilder
@@ -517,7 +517,22 @@ class RemediationService:
                         self._session_factory, config
                     ),
                 )
-                graph = build_graph(services, checkpointer=self._checkpointer)
+                async def set_stage(status: str) -> None:
+                    await self._set_status(incident_id, status, run_id=run_id)
+
+                base_nodes = build_default_nodes(services)
+                graph = build_graph(
+                    services,
+                    checkpointer=self._checkpointer,
+                    nodes=AgentNodes(
+                        triage=_with_status(base_nodes.triage, "triaging", set_stage),
+                        reproduce=_with_status(base_nodes.reproduce, "reproducing", set_stage),
+                        patch=_with_status(base_nodes.patch, "patching", set_stage),
+                        verify=_with_status(base_nodes.verify, "verifying", set_stage),
+                        open_pr=base_nodes.open_pr,
+                        escalate=base_nodes.escalate,
+                    ),
+                )
                 retry_values: dict[str, Any] = {}
                 retry_from: str | None = None
                 if resume and not restart:
@@ -909,6 +924,18 @@ class RemediationService:
             message=message,
         )
         await self._publisher.emit(event)
+
+
+def _with_status(
+    node: Node,
+    status: str,
+    set_status: Callable[[str], Awaitable[None]],
+) -> Node:
+    async def wrapped(state: IncidentState) -> dict[str, Any]:
+        await set_status(status)
+        return await node(state)
+
+    return wrapped
 
 
 async def enqueue_remediation_run(service: Any, incident_id: str) -> tuple[str | None, bool]:

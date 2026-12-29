@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { DemoModeNotice } from "@/components/DemoModeBadge";
+import { useIsDemoWorkspace } from "@/hooks/useIsDemoWorkspace";
 import { verifixApi } from "@/lib/api";
 import { relativeTime, shortId } from "@/lib/format";
 import type {
@@ -99,6 +101,7 @@ function toPayload(form: SandboxFormState): SandboxProfilePayload {
 }
 
 export function SandboxManager() {
+  const isDemo = useIsDemoWorkspace();
   const [profiles, setProfiles] = useState<SandboxProfile[]>([]);
   const [presets, setPresets] = useState<SandboxPreset[]>([]);
   const [loading, setLoading] = useState(true);
@@ -267,11 +270,22 @@ export function SandboxManager() {
             Built images run offline as non-root with fixed resource limits.
           </p>
         </div>
-        <button type="button" onClick={openCreate} className={primaryButtonClass}>
+        <button
+          type="button"
+          onClick={openCreate}
+          disabled={isDemo}
+          className={primaryButtonClass}
+        >
           <Plus className="h-3.5 w-3.5" />
           New profile
         </button>
       </div>
+
+      {isDemo ? (
+        <div className="border-b border-slate-800/80 px-4 py-3">
+          <DemoModeNotice action="create sandbox profiles" />
+        </div>
+      ) : null}
 
       <div className="space-y-4 p-4">
         {error ? (
@@ -291,7 +305,8 @@ export function SandboxManager() {
                 key={preset.key}
                 type="button"
                 onClick={() => applyPreset(preset)}
-                className="rounded-full border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-[10px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200"
+                disabled={isDemo}
+                className="rounded-full border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-[10px] text-slate-400 transition hover:border-cyan-500/40 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {preset.name}
               </button>
@@ -299,7 +314,7 @@ export function SandboxManager() {
           </div>
         ) : null}
 
-        {formOpen ? (
+        {!isDemo && formOpen ? (
           <form
             onSubmit={(event) => void save(event)}
             className="rounded-xl border border-cyan-500/20 bg-cyan-500/[0.03] p-4"
@@ -425,7 +440,11 @@ export function SandboxManager() {
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              <button type="submit" disabled={busy !== null} className={primaryButtonClass}>
+              <button
+                type="submit"
+                disabled={busy !== null || isDemo}
+                className={primaryButtonClass}
+              >
                 {busy === "save" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 {editing ? "Save changes" : "Create profile"}
               </button>
@@ -445,7 +464,9 @@ export function SandboxManager() {
               No sandbox profiles
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Start from a preset or create a custom ecosystem image.
+              {isDemo
+                ? "Sandbox profiles are read-only in the Demo Workspace."
+                : "Start from a preset or create a custom ecosystem image."}
             </p>
           </div>
         ) : (
@@ -517,7 +538,7 @@ export function SandboxManager() {
                     <button
                       type="button"
                       onClick={() => void build(profile)}
-                      disabled={busy !== null || building}
+                      disabled={busy !== null || building || isDemo}
                       className={secondaryButtonClass}
                     >
                       {busy === `build:${profile.id}` || building ? (
@@ -534,7 +555,7 @@ export function SandboxManager() {
                     <button
                       type="button"
                       onClick={() => openEdit(profile)}
-                      disabled={busy !== null}
+                      disabled={busy !== null || isDemo}
                       className={secondaryButtonClass}
                     >
                       <Pencil className="h-3.5 w-3.5" />
@@ -543,7 +564,7 @@ export function SandboxManager() {
                     <button
                       type="button"
                       onClick={() => void remove(profile)}
-                      disabled={busy !== null}
+                      disabled={busy !== null || isDemo}
                       className={dangerButtonClass}
                     >
                       {busy === `delete:${profile.id}` ? (

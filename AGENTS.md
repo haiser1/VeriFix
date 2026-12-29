@@ -172,7 +172,8 @@ stop for human approval at each phase gate.
    owner, and read-only for anything that leaves the workspace. Guard those
    endpoints with `require_real_workspace` (tenant endpoints) or
    `require_real_workspace_pair` (connector install endpoints): connector
-   installs, BYOK keys/secrets, and repo-backed project mutations answer `403`.
+   installs, BYOK keys/secrets, sandbox profile mutations, and repo-backed
+   project mutations answer `403`.
    Incidents, traces, the seeded scenario injector, and local `approve`/`reject`
    stay open.
 2. **Dry-run PR policy.** With `DEMO_OPEN_REAL_PR=false` (the default) a demo

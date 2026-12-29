@@ -210,6 +210,21 @@ async def test_demo_workspace_blocks_external_configuration(
             {"name": "slack", "provider": "slack", "webhook_url": "https://hooks.example/x"},
         ),
         ("POST", "/api/v1/projects", {"name": "real-project", "repo_url": "acme/widgets"}),
+        ("PUT", f"/api/v1/projects/{uuid4()}", {"name": "changed"}),
+        ("DELETE", f"/api/v1/projects/{uuid4()}", None),
+        (
+            "POST",
+            "/api/v1/sandboxes",
+            {
+                "name": "demo-profile",
+                "ecosystem": "python",
+                "base_image": "python:3.12-slim",
+                "default_test_command": "python -m pytest -q",
+            },
+        ),
+        ("PUT", f"/api/v1/sandboxes/{uuid4()}", {"name": "changed"}),
+        ("DELETE", f"/api/v1/sandboxes/{uuid4()}", None),
+        ("POST", f"/api/v1/sandboxes/{uuid4()}/build", None),
         ("GET", "/api/v1/integrations/github/install-url", None),
         ("GET", "/api/v1/integrations/sentry/install-url", None),
     ]
@@ -218,8 +233,10 @@ async def test_demo_workspace_blocks_external_configuration(
         assert response.status_code == 403, f"{method} {path}: {response.status_code}"
         assert "demo workspace" in response.json()["detail"].lower()
 
-    # Core evaluation flows stay open in the demo workspace.
+    # Core evaluation flows and read-only sandbox visibility stay open.
     assert (await client.get("/api/v1/projects", headers=headers)).status_code == 200
+    assert (await client.get("/api/v1/sandboxes", headers=headers)).status_code == 200
+    assert (await client.get("/api/v1/sandboxes/presets")).status_code == 200
     incidents = await client.get("/api/v1/incidents", headers=headers)
     assert incidents.status_code == 200
     assert incidents.json()["total"] == 1
