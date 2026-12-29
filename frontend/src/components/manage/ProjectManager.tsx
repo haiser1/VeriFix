@@ -387,7 +387,7 @@ export function ProjectManager() {
           <Banner tone="success" message={notice} onDismiss={() => setNotice(null)} />
         ) : null}
 
-        {formOpen ? (
+        {!isDemo && formOpen ? (
           <form
             onSubmit={(event) => void save(event)}
             className="rounded-xl border border-cyan-500/20 bg-cyan-500/[0.03] p-4"
@@ -667,7 +667,11 @@ export function ProjectManager() {
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              <button type="submit" disabled={busy !== null} className={primaryButtonClass}>
+              <button
+                type="submit"
+                disabled={busy !== null || isDemo}
+                className={primaryButtonClass}
+              >
                 {busy === "save" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                 {editing ? "Save changes" : "Create project"}
               </button>
@@ -771,7 +775,7 @@ export function ProjectManager() {
                       <button
                         type="button"
                         onClick={() => openEdit(project)}
-                        disabled={busy !== null}
+                        disabled={busy !== null || isDemo}
                         className={secondaryButtonClass}
                       >
                         <Pencil className="h-3.5 w-3.5" />
@@ -780,7 +784,7 @@ export function ProjectManager() {
                       <button
                         type="button"
                         onClick={() => void remove(project)}
-                        disabled={busy !== null}
+                        disabled={busy !== null || isDemo}
                         className={dangerButtonClass}
                       >
                         {busy === `delete:${project.id}` ? (

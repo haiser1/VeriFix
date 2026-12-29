@@ -277,6 +277,13 @@ export default function ProjectCommandCenterPage() {
         ? { ...current, status: run.status }
         : current,
     );
+    setIncidents((current) =>
+      current.map((item) =>
+        item.incident_id === run.incident_id
+          ? { ...item, status: run.status }
+          : item,
+      ),
+    );
   }, []);
 
   const streamState = useIncidentStream({

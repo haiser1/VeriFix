@@ -348,7 +348,7 @@ more capable than it is.
 | Sentry integration | The integration token cannot mutate app settings, so rotating the webhook URL/secret or fully uninstalling from Sentry still requires the Sentry UI (VeriFix disconnect clears local credentials and ignores orphaned hooks). |
 | Legacy schema | The legacy `project_integrations` table is unused at runtime and intentionally retained after migration to the hub/spoke schema; dropping it is a separate cleanup step. |
 | Host security | The backend mounts `/var/run/docker.sock`, which is effectively root-equivalent on the host. Run the stack only on a trusted machine. |
-| Demo workspace | Read-only for anything leaving the workspace: connector installs, BYOK keys, and member invites answer `403`. With `DEMO_OPEN_REAL_PR=false` no GitHub write API is called, and the demo queue is single-concurrency (`429` while a demo run is `queued`/`running`). |
+| Demo workspace | Read-only for anything leaving the workspace: connector installs, BYOK keys, sandbox profile mutations, and member invites answer `403`. With `DEMO_OPEN_REAL_PR=false` no GitHub write API is called, and the demo queue is single-concurrency (`429` while a demo run is `queued`/`running`). |
 | Payload size | Ingest bodies over `MAX_PAYLOAD_BYTES` (1 MB default) are rejected. |
 
 ## Hackathon requirement map

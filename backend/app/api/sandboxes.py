@@ -19,7 +19,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.core.auth import get_current_tenant
+from app.core.auth import get_current_tenant, require_real_workspace
 from app.core.logging_config import bind_log_context, safe_error
 from app.core.tenancy import TenantContext
 from app.db import SessionFactory, get_db_session
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
 
 TenantDep = Annotated[TenantContext, Depends(get_current_tenant)]
+RealTenantDep = Annotated[TenantContext, Depends(require_real_workspace)]
 
 _BUILD_FIELDS = frozenset({"ecosystem", "base_image", "system_packages", "language_packages"})
 
@@ -269,7 +270,7 @@ async def list_sandbox_profiles(
 async def create_sandbox_profile(
     payload: SandboxProfileCreate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> SandboxProfileResponse:
     config_hash = compute_config_hash(
         payload.ecosystem,
@@ -313,7 +314,7 @@ async def update_sandbox_profile(
     profile_id: UUID,
     payload: SandboxProfileUpdate,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> SandboxProfileResponse:
     record = await _profile_or_404(session, profile_id, tenant, mutable=True)
 
@@ -354,7 +355,7 @@ async def update_sandbox_profile(
 async def delete_sandbox_profile(
     profile_id: UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
 ) -> None:
     record = await _profile_or_404(session, profile_id, tenant, mutable=True)
     await session.delete(record)
@@ -391,7 +392,7 @@ async def build_sandbox_profile(
     background_tasks: BackgroundTasks,
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    tenant: TenantDep,
+    tenant: RealTenantDep,
     force: bool = False,
 ) -> SandboxProfileResponse:
     record = await _profile_or_404(session, profile_id, tenant, mutable=True)

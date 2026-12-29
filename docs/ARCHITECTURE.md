@@ -185,7 +185,7 @@ is Neon (`docker-compose.prod.yml`). Caddy terminates TLS and proxies to
 origin so the browser sees a single site (`frontend/next.config.ts:3`).
 
 **Demo workspace.** Read-only for anything that leaves the workspace:
-connector installs and BYOK keys answer 403. With `DEMO_OPEN_REAL_PR=false`
+connector installs, BYOK keys, and sandbox profile mutations answer 403. With `DEMO_OPEN_REAL_PR=false`
 (the default) the PR stage reuses the real title/body builder but persists
 `pr_mode="simulated"` with `pr_url=NULL`, and no GitHub write API is called at
 all.

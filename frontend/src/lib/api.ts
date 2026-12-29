@@ -51,7 +51,11 @@ function redirectToLogin(): void {
   window.location.assign(`/login?next=${encodeURIComponent(next)}`);
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { redirectOnUnauthorized?: boolean },
+): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
@@ -82,7 +86,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the HTTP fallback when the body is not JSON.
     }
-    if (response.status === 401) {
+    if (response.status === 401 && options?.redirectOnUnauthorized !== false) {
       redirectToLogin();
     }
     throw new ApiError(detail, response.status);
@@ -96,7 +100,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const verifixApi = {
   me(): Promise<SessionUser> {
-    return request("/api/v1/auth/me");
+    // Single-tenant installs return 401 here; callers handle that silently.
+    return request("/api/v1/auth/me", undefined, {
+      redirectOnUnauthorized: false,
+    });
   },
 
   logout(): Promise<{ status: string }> {
