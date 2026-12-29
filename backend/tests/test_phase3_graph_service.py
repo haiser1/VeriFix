@@ -29,6 +29,7 @@ from app.orchestrator.graph import (
 from app.orchestrator.resume import hydrate_retry_repo
 from app.orchestrator.service import RemediationService
 from app.orchestrator.state import IncidentState, make_event
+from app.sandbox.runner import SandboxResult
 from app.tools.git_ops import RepositoryInfo
 from tests.helpers_phase3 import (
     FakeLLM,
@@ -48,6 +49,45 @@ def _event(node: str) -> Any:
         event_type="node_end",
         message=f"{node} done",
     )
+
+
+class _StatusRecordingSandbox(FakeSandbox):
+    def __init__(
+        self,
+        responses: Sequence[SandboxResult],
+        session_factory: async_sessionmaker[AsyncSession],
+    ) -> None:
+        super().__init__(responses)
+        self._session_factory = session_factory
+        self.statuses: list[tuple[str, str, str]] = []
+
+    async def run(
+        self,
+        workspace: str,
+        command: list[str],
+        timeout_seconds: int | None = None,
+        labels: dict[str, str] | None = None,
+        include_node_modules: bool = False,
+        artifact_paths: Sequence[str] = (),
+    ) -> SandboxResult:
+        async with self._session_factory() as session:
+            incident = await session.get(Incident, "incident-svc")
+            run = await session.scalar(
+                select(RemediationRun).order_by(RemediationRun.created_at.desc())
+            )
+        assert incident is not None
+        assert run is not None
+        self.statuses.append(
+            ((labels or {}).get("phase", ""), str(incident.status), str(run.status))
+        )
+        return await super().run(
+            workspace,
+            command,
+            timeout_seconds,
+            labels,
+            include_node_modules,
+            artifact_paths,
+        )
 
 
 @pytest.mark.asyncio
@@ -557,7 +597,7 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
             PatchPlan(diff=second_patch, summary="fixed", confidence=0.95),
         ]
     )
-    sandbox = FakeSandbox(
+    sandbox = _StatusRecordingSandbox(
         [
             sandbox_result(1, stdout="1 failed"),
             sandbox_result(
@@ -573,7 +613,8 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
             ),
             sandbox_result(0),
             sandbox_result(0, stdout="5 passed"),
-        ]
+        ],
+        session_factory,
     )
 
     async def fake_clone(
@@ -646,6 +687,13 @@ async def test_remediation_service_runs_full_cycle_and_persists_status(
     assert result.pr_url == "https://github.com/acme/widgets/pull/12"
     assert len(llm.calls) == 4
     assert len(sandbox.calls) == 5
+    assert sandbox.statuses == [
+        ("reproducer", "reproducing", "reproducing"),
+        ("baseline", "patching", "patching"),
+        ("verify-repro", "verifying", "verifying"),
+        ("verify-repro", "verifying", "verifying"),
+        ("verifier", "verifying", "verifying"),
+    ]
     assert (repo / "app" / "orders.py").read_text(encoding="utf-8") == fixed_source
     assert (repo / ".verifix" / "repro" / "test_verifix_repro_incidentsvc.py").exists()
     assert _FakePRClient.contexts[0].exception_type == "TypeError"
