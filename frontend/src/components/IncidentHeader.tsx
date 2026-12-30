@@ -6,6 +6,7 @@ import {
   ExternalLink,
   GitBranch,
   GitPullRequest,
+  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -95,6 +96,9 @@ export function IncidentHeader({
       ).getTime() - new Date(selectedRun.started_at).getTime()
     : null;
   const isQueued = status === "queued";
+  const isRunning = ["triaging", "reproducing", "patching", "verifying"].includes(
+    status,
+  );
   const queueLimit = selectedRun?.queue_max_concurrent ?? null;
   const queuedAt = selectedRun ? Date.parse(selectedRun.created_at) : Number.NaN;
   const queuedForMs =
@@ -135,12 +139,7 @@ export function IncidentHeader({
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 px-5 py-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge
-              status={status}
-              pulse={["queued", "triaging", "reproducing", "patching", "verifying"].includes(
-                status,
-              )}
-            />
+            <StatusBadge status={status} pulse={isQueued || isRunning} />
             <span className="rounded-full border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] uppercase tracking-wider text-slate-500">
               {incident.source}
             </span>
@@ -384,19 +383,29 @@ export function IncidentHeader({
         </span>
       </div>
 
-      {isQueued ? (
+      {isQueued || isRunning ? (
         <div className="border-t border-sky-500/20 bg-sky-500/[0.06] px-5 py-3 text-sky-100">
           <p className="flex items-center gap-2 text-sm font-medium">
-            <Clock3 className="h-4 w-4 text-sky-300" />
-            Waiting in the remediation queue
+            {isQueued ? (
+              <Clock3 className="h-4 w-4 text-sky-300" />
+            ) : (
+              <Loader2 className="h-4 w-4 animate-spin text-sky-300" />
+            )}
+            {isQueued
+              ? "Waiting in the remediation queue"
+              : "Remediation is running"}
           </p>
           <p className="mt-1 text-xs leading-5 text-sky-200/70">
-            This run starts automatically when a worker slot opens. You can
-            leave this page; it continues in the background.
-            {queueLimit !== null
+            {isQueued
+              ? "This run starts automatically when a worker slot opens."
+              : "This may take a few minutes while the agents work through the pipeline."}{" "}
+            You can leave this page or close the browser; it continues in the
+            background on the server and the results will be here when you
+            return.
+            {isQueued && queueLimit !== null
               ? ` Up to ${queueLimit} remediation runs execute at once.`
               : ""}
-            {queuedForMs !== null
+            {isQueued && queuedForMs !== null
               ? ` Waiting ${formatQueueWait(queuedForMs)}.`
               : ""}
           </p>
